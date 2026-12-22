@@ -93,9 +93,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let Some(process) = self.process_asked(message, query) else {
             return self.refuse_statistics(message, "the process isn't one known here", out);
         };
-        // A process with no address space has sent the card nothing.
-        let space = self.spaces.get(&process).copied();
-        let ran = space.and_then(|space| self.backend.engine_time(Some(space), node)).unwrap_or(0);
+        // A process without an address space has sent nothing. For a live space,
+        // a shared device counter alone cannot say how long this process ran.
+        let Some(&space) = self.spaces.get(&process) else {
+            return node_statistics(0, out);
+        };
+        let Some(ran) = self.backend.engine_time(Some(space), node) else {
+            return self.refuse_statistics(message, "no per-process engine time is available", out);
+        };
         node_statistics(ran / RUNNING_TIME_TICK_NANOS, out);
     }
 

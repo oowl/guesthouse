@@ -54,6 +54,26 @@ fn binds(xe: &FakeXe) -> usize {
 }
 
 #[test]
+fn guest_engine_descriptions_use_the_intel_node_table() {
+    let (mut session, _) = guest_with_work();
+    for (node, kind, name) in [
+        (0, 1, "3d"),
+        (1, 2, "video"),
+        (2, 6, "blt"),
+        (3, 4, "video-enhance"),
+        (4, 2, "vcs2"),
+        (5, 0, "ccs0"),
+    ] {
+        let mut request = message(Command::DescribeNode, HEADER_SIZE + 4);
+        set_u32(&mut request, HEADER_SIZE, node);
+        let answer = send(&mut session, &request);
+        assert_eq!(u32_at(&answer, 0), Ok(kind));
+        assert_eq!(guesthouse_messages::wire::utf16_until_zero(&answer[4..]), name);
+        assert_eq!(answer[0x48], 1);
+    }
+}
+
+#[test]
 fn a_guests_first_steps_make_real_things_and_its_batch_is_sent_with_its_fence() {
     let (mut session, xe) = guest_with_work();
     let context = context(&mut session, COMPUTE_NODE, &context_data());

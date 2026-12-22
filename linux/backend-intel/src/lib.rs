@@ -21,8 +21,6 @@
 //! - Escapes have no status of their own, so one this backend's rules refuse can only be logged.
 //! - [`Backend::finish_queue_data`] sees the queue's data with the message's padding after it, so
 //!   its true size can't be checked.
-//! - The core describes every node but the first as a copy engine, whatever gmmlib's numbering
-//!   says the node is.
 
 // Linux only: it talks to xe through ioctl. Other systems get an empty crate.
 #![cfg(target_os = "linux")]
@@ -602,6 +600,14 @@ impl Backend for IntelBackend {
 
     fn wake_descriptor(&self) -> Option<std::os::fd::RawFd> {
         self.work.as_ref().and_then(CardWork::wake_descriptor)
+    }
+
+    fn node_metadata(&self, node: u32) -> Option<(u32, &'static str)> {
+        protocol::node_metadata::description(node)
+    }
+
+    fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
+        self.work.as_mut()?.engine_time(space, node)
     }
 
     fn allocate_video_memory(

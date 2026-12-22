@@ -105,6 +105,12 @@ pub trait Backend: Sized {
         None
     }
 
+    /// Engine type (DXGK_ENGINE_TYPE) and name for the guest's performance graphs.
+    /// Backends without a node table retain the default 3D and copy descriptions.
+    fn node_metadata(&self, _node: u32) -> Option<(u32, &'static str)> {
+        None
+    }
+
     /// How long work has run on a node so far, in nanoseconds, if the backend can tell: one address
     /// space's work, or with no space named the work of every space this guest has open. A guest
     /// program that asks how long a node has run gets this, and how busy the card is follows from

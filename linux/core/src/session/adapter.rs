@@ -9,8 +9,8 @@ use guesthouse_backend::{
 use guesthouse_messages::adapter::{
     ASYNC_MESSAGES, AdapterQuery, CapsQuery, DRIVER_MODEL_NUMBER, DisplayMode, FLIP_QUEUE_ANSWER_SIZE,
     IdentityAnswer, KEEP_CPU_VIEWS, SetIoSpace, adapter_identity, description_answer, driver_caps,
-    flip_queue, guest_adapter_id, node_description, node_of, open_adapter, physical_adapter_ids,
-    segment_sizes,
+    flip_queue, guest_adapter_id, named_node_description, node_description, node_of, open_adapter,
+    physical_adapter_ids, segment_sizes,
 };
 use guesthouse_messages::address::{
     ReservationRequest, available_for_reservation, memory_answer, memory_group,
@@ -131,7 +131,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     pub(super) fn describe_node(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
-        node_description(node_of(message)?, out);
+        let node = node_of(message)?;
+        match self.backend.node_metadata(node) {
+            Some((engine, name)) => named_node_description(engine, name, out),
+            None => node_description(node, out),
+        }
         Ok(())
     }
 

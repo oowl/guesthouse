@@ -15,6 +15,7 @@ mod bound_tests;
 pub mod choices;
 pub mod copies;
 mod cpu_copy;
+mod engine_time;
 pub mod engines;
 mod limits;
 pub mod marks;
@@ -46,6 +47,7 @@ pub struct CardWork {
     stage: Stage,
     placements: Placements,
     engines: Vec<Engine>,
+    engine_time: engine_time::EngineTime,
     /// How every queue on a render engine has its colour cache keyed, decided once at the start
     /// and told to the guest's driver in the record: see [`IntelBackend::render_keying`].
     ///
@@ -104,6 +106,7 @@ impl CardWork {
             stage,
             placements: Placements::of(&card.regions)?,
             engines: card.engines.clone(),
+            engine_time: engine_time::EngineTime::default(),
             render_keying,
             clock: clock_engine.filter(|_| rate != 0).map(|engine| (engine, rate)),
             next_id: 0,

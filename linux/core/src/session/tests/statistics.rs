@@ -1,5 +1,4 @@
-//! Statistics: the kinds about memory are answered from the session's books, and the rest are
-//! refused, each kind said once.
+//! Statistics from the session's memory records and the backend's engine counters.
 
 use super::*;
 use guesthouse_backend::SpaceId;
@@ -104,6 +103,27 @@ fn a_node_s_time_is_every_process_s_and_a_process_s_is_its_own() {
     assert_eq!(u64_of(&ask(&mut session, PROCESS_NODE, u64::from(OTHER), 0), 0), 0);
     let nodes = session.backend().facts().node_count;
     assert_eq!(ask(&mut session, NODE, 0, nodes), Status::INVALID_PARAMETER.0.to_le_bytes());
+}
+
+#[test]
+fn shared_engine_counters_answer_node_queries_without_assigning_time_to_processes() {
+    // These are the physical-adapter queries sent by the Windows desktop.
+    const NODE2: u32 = 18;
+    const PROCESS_NODE2: u32 = 19;
+    let mut session = session();
+    session.guest_pids.insert(PROCESS, 100);
+    session.guest_pids.insert(OTHER, 200);
+    session.spaces.insert(PROCESS, SpaceId(1));
+    session.backend_mut().engine_times =
+        Some(HashMap::from([((SpaceId(1), 0), 1_500), ((SpaceId(2), 0), 800), ((SpaceId(1), 1), 700)]));
+    session.backend_mut().engine_totals_only = true;
+    assert_eq!(u64_of(&ask(&mut session, NODE2, 0, 0), 0), 23);
+    assert_eq!(u64_of(&ask(&mut session, NODE2, 0, 1 << 16), 0), 7);
+    for kind in [PROCESS_NODE, PROCESS_NODE2] {
+        assert_eq!(ask(&mut session, kind, 0, 0), Status::NOT_SUPPORTED.0.to_le_bytes());
+        assert_eq!(u64_of(&ask(&mut session, kind, u64::from(OTHER), 0), 0), 0);
+    }
+    assert_eq!(u64_of(&ask(&mut session, NODE, 0, 0), 0), 23);
 }
 
 #[test]

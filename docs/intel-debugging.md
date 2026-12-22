@@ -78,6 +78,26 @@ At each start the daemon runs the short self-test `intel-probe --run` runs. If a
 
 A guest program whose work hangs or faults loses its device, as it would on Windows, and the other programs go on. On a card with memory of its own the guest can't take all of it: a quarter of the card, or 1 GiB if that is more, and what your desktop already holds stay out of its reach.
 
+## Engine statistics in Windows
+
+When Windows asks for node running time, the Intel backend reads the VM's own
+`xe` DRM client through `/proc/self/fdinfo`. The counters follow the Linux
+[DRM usage statistics](https://docs.kernel.org/gpu/drm-usage-stats.html) interface.
+The first reading sets the baseline. Queries within 50 ms share a sample.
+The fraction of busy GPU cycles, divided by engine capacity, is applied to the
+elapsed time and accumulated. Windows receives the result in 100 ns ticks.
+
+Node 0 covers render, 1 covers video, 2 covers copies, 3 covers video enhancement
+and 5 covers compute. The GPU driver groups engines of a class. The video
+counter includes node 4 and compute includes node 13. The secondary numbers
+do not add that work again. For a comparison on the host, use the machine's
+row in `guesthouse-vm share`.
+
+The VM's processes share a single DRM client. A query about an individual
+active process cannot be answered from that client's aggregate time. It
+returns `NOT_SUPPORTED`. A process that has no GPU address space has run
+nothing and still gets zero.
+
 ## intel-probe
 
 `intel-probe` prints what the host's `xe` driver says about your card: its PCI ids, memory, engines, GT and topology, the hardware config table, the GuC and HuC versions and the clocks, then the record a guest would be given. It only asks the driver questions. It makes no buffer or queue, so nothing runs on the card and your desktop isn't touched. A release has it beside `guesthouse-task`, and step 6 runs it for you.

@@ -66,6 +66,8 @@ pub struct StandIn {
     pub card_free: Option<u64>,
     /// The nanoseconds each space's work has run on each node, if the card keeps count.
     pub engine_times: Option<HashMap<(SpaceId, u32), u64>>,
+    /// The driver exposes one shared counter for each engine.
+    pub engine_totals_only: bool,
     /// Set to make the next mapping fail.
     pub fail_next_map: bool,
     /// Whether submissions go to the pretend GPU. If not, they finish at once.
@@ -227,6 +229,7 @@ impl StandIn {
             spilled: Vec::new(),
             card_free: None,
             engine_times: None,
+            engine_totals_only: false,
             fail_next_map: false,
             run_work: false,
             run_work_at_once: false,
@@ -462,6 +465,9 @@ impl Backend for StandIn {
     }
 
     fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
+        if self.engine_totals_only && space.is_some() {
+            return None;
+        }
         let times = self.engine_times.as_ref()?.iter();
         let asked = times.filter(|((of, on), _)| *on == node && space.is_none_or(|space| space == *of));
         Some(asked.map(|(_, time)| *time).sum())

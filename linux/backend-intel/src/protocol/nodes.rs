@@ -1,9 +1,8 @@
 //! The engine nodes the guest is offered, numbered as gmmlib's GPUNODE_ORDINAL in `UmKmEnum.h`.
 //!
 //! There are [`COUNT`] of them. gmmlib names the first ten; the others have no public name, and
-//! are offered so that a context on one is made and logged rather than refused. Nothing runs on any
-//! node in this stage, so a node is a label for the log. The core describes node 0 as the 3D engine
-//! and every other as a copy engine, which the trait gives no way to change.
+//! are offered so that a context on one is made and logged. These names are also
+//! used in the guest's engine descriptions.
 
 pub const COUNT: u32 = 15;
 

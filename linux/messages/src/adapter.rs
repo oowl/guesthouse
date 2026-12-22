@@ -194,9 +194,14 @@ pub fn node_of(message: &[u8]) -> Result<u32, Malformed> {
 
 /// Describes an engine node: the first draws and the rest copy. The status closes the answer.
 pub fn node_description(node: u32, out: &mut Vec<u8>) {
+    let (engine, name) = if node == 0 { (ENGINE_3D, "3D") } else { (ENGINE_COPY, "Copy") };
+    named_node_description(engine, name, out);
+}
+
+/// Writes the same record with the engine type and name supplied by the backend.
+pub fn named_node_description(engine: u32, name: &str, out: &mut Vec<u8>) {
     let start = out.len();
     out.resize(start + NODE_NAME, 0);
-    let (engine, name) = if node == 0 { (ENGINE_3D, "3D") } else { (ENGINE_COPY, "Copy") };
     set_u32(&mut out[start..], NODE_ENGINE, engine);
     put_utf16_field(out, name, NODE_NAME_CHARS);
     pad_to(out, start + NODE_ANSWER_SIZE);

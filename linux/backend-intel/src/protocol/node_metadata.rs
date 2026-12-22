@@ -43,6 +43,11 @@ fn engine(node: u32) -> u32 {
     }
 }
 
+/// DescribeNode and the driver's metadata query must agree about the engines.
+pub(crate) fn description(node: u32) -> Option<(u32, &'static str)> {
+    nodes::offered(node).then(|| (engine(node), nodes::name(node)))
+}
+
 /// Answers for a node that is offered. Anything else is left to the core.
 pub fn answer(query: &VendorQuery<'_>, out: &mut Vec<u8>) -> Option<Status> {
     if query.kind != QUERY_NODE_METADATA || query.size != ANSWER_SIZE {
@@ -51,16 +56,11 @@ pub fn answer(query: &VendorQuery<'_>, out: &mut Vec<u8>) -> Option<Status> {
     let asked = dword(query.data, 0)?;
     // The low half is the node's ordinal and the high half the adapter's index.
     let node = asked & 0xFFFF;
-    if !nodes::offered(node) {
-        return None;
-    }
+    let (kind, name) = description(node)?;
     let start = out.len();
     out.extend_from_slice(&asked.to_le_bytes());
-    out.extend_from_slice(&engine(node).to_le_bytes());
-    nodes::name(node)
-        .encode_utf16()
-        .take(NAME_CHARS)
-        .for_each(|unit| out.extend_from_slice(&unit.to_le_bytes()));
+    out.extend_from_slice(&kind.to_le_bytes());
+    name.encode_utf16().take(NAME_CHARS).for_each(|unit| out.extend_from_slice(&unit.to_le_bytes()));
     out.resize(start + 8 + NAME_CHARS * 2, 0);
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&[GPU_MMU_SUPPORTED, IO_MMU_SUPPORTED]);

@@ -78,6 +78,14 @@ At each start the daemon runs the short self-test `intel-probe --run` runs. If a
 
 A guest program whose work hangs or faults loses its device, as it would on Windows, and the other programs go on. On a card with memory of its own the guest can't take all of it: a quarter of the card, or 1 GiB if that is more, and what your desktop already holds stay out of its reach.
 
+### A380 render queue experiment
+
+On an A380 (PCI device 56a5), a 3D queue can stop when a batch of `0x34` bytes has no end instruction. The length alone does not identify this case.
+
+For testing on a disposable machine, set `GUESTHOUSE_A380_NOOPS=1` in the environment of the app or `guesthouse-vm`. For one compact 3D header, the daemon checks that both the shared window and the bound memory contain thirteen zero dwords. If the other queue and mapping checks pass, the daemon waits for the queue's turn and advances the fence without sending those bytes to the card. Look for `emulating the A380 13-NOOP batch` in the log.
+
+This experiment is off by default. It can silently lose work. The checks read the buffer at submission time. A producer could write commands before the queue reaches the batch, or there could be commands beyond the thirteen dwords that the checks read. Unset the variable before starting again to restore the usual checks.
+
 ## Engine statistics in Windows
 
 When Windows asks for node running time, the Intel backend reads the VM's own

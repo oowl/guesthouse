@@ -59,6 +59,19 @@ pub mod flag {
         USES_RESOURCE_STREAMER | MID_BATCH_PREEMPTION | USES_GPGPU_PIPELINE | REQUIRES_COHERENCY;
 }
 
+/// The A380 exception only applies to one compact 3D header. Match the whole
+/// header so a tag, a fence, extra padding or an unknown field rules it out.
+pub(crate) fn a380_noop_header(data: &[u8]) -> bool {
+    use super::bytes::put_dword;
+    const CONTEXT_3D: u32 = 17;
+    const PERF_TAG: u32 = 0x2000;
+    let mut expected = [0; COMPACT_SIZE];
+    put_dword(&mut expected, at::FIRST, CONTEXT_3D << CONTEXT_TYPE.0);
+    put_dword(&mut expected, at::FLAGS, flag::MID_BATCH_PREEMPTION);
+    put_dword(&mut expected, at::PERF_TAG, PERF_TAG);
+    data == expected
+}
+
 /// The ranges [`Compact`] reads.
 pub const DECODED: [(usize, usize); 3] = [
     (at::STAMP, at::FLAGS + 4),

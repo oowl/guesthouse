@@ -95,6 +95,8 @@ impl Pages {
 /// guest physical address.
 #[derive(Default)]
 pub struct FakeHost {
+    /// A range in the shared window, with identical GPU and guest addresses in tests.
+    pub shared: Option<(SpaceId, u64, u64)>,
     /// Guest pages mapped in a space: the space, the GPU address, the host address and the length.
     spans: Vec<(SpaceId, u64, u64, usize)>,
     /// Fences: the guest physical address, and where it is in this process.
@@ -147,8 +149,14 @@ impl HostServices for FakeHost {
         self.read_guest_span(space, address, out)
     }
 
-    fn shared_span(&self, _space: SpaceId, _address: u64) -> Option<SharedSpan> {
-        None
+    fn shared_span(&self, space: SpaceId, address: u64) -> Option<SharedSpan> {
+        let (owner, base, mapping_length) = self.shared?;
+        let offset_in_mapping = address.checked_sub(base)?;
+        (space == owner && offset_in_mapping < mapping_length).then_some(SharedSpan {
+            guest_address: address,
+            offset_in_mapping,
+            mapping_length,
+        })
     }
 
     fn guest_span(&self, _space: SpaceId, _address: u64) -> Option<GuestSpan> {

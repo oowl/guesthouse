@@ -15,6 +15,7 @@ fn every_step_passes_on_a_card_with_memory_of_its_own_and_nothing_is_left() {
     let xe = FakeXe::default();
     let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
     assert!(summary.all_passed() && summary.skipped == 0, "{said}");
+    assert!(summary.copy_passed, "{said}");
     assert!(summary.compressed_copy, "{said}");
     for step in ["open", "vm", "buffers", "userptr", "binds", "copy", "compressed copy", "clock", "cleanup"] {
         assert!(said.lines().any(|line| line.starts_with(&format!("PASS {step} "))), "{step}: {said}");
@@ -26,6 +27,31 @@ fn every_step_passes_on_a_card_with_memory_of_its_own_and_nothing_is_left() {
     assert!(said.ends_with(&format!("{} passed, 0 failed, 0 skipped\n", summary.passed)));
     assert_eq!(xe.live(), 0, "everything made was freed");
     assert!(!said.contains("fault") || said.contains("no fault query"), "no break step by default");
+}
+
+#[test]
+fn dg2_tests_a_fast_copy_without_xe2_cache_indices() {
+    let mut card = card::tests::battlemage();
+    card.pci.device = 0x56A5;
+    card.config.device_id = card.pci.device;
+    card.gts[0].ip = Default::default();
+    let source = 0x6_0000_0000;
+    let copy = copy_to_host(card.pci.device, source).unwrap();
+    assert_eq!(copy[0] & batch::FAST_COPY_HEADER_MASK, batch::FAST_COPY);
+    assert_eq!(
+        copy[1],
+        batch::FAST_COPY_SOURCE_TILE4 | batch::FAST_COPY_TARGET_TILE4 | batch::FAST_COPY_DEPTH_32 | 0x1000
+    );
+    assert_eq!(copy[7], 0x1000, "source pitch alone");
+    assert_eq!(
+        copy_to_host(0xE20B, source).unwrap(),
+        batch::copy_bytes(source, HOST_LOW + COPY_OFFSET, BUFFER_BYTES, batch::XE2_UNCACHED_MOCS).unwrap()
+    );
+    let xe = FakeXe::default();
+    let (summary, said) = run_on(&xe, &card, Options::default(), "");
+    assert!(summary.all_passed() && summary.copy_passed, "{said}");
+    assert!(said.contains("SKIP compressed copy"), "{said}");
+    assert_eq!(xe.live(), 0);
 }
 
 #[test]
@@ -66,6 +92,7 @@ fn a_failed_address_space_skips_what_needs_it_and_the_rest_still_runs() {
     assert!(said.contains("SKIP binds: needs the address space"), "{said}");
     assert!(said.contains("SKIP engine rcs0: "), "{said}");
     assert!(said.contains("SKIP copy: "), "{said}");
+    assert!(!summary.copy_passed);
     assert!(said.contains("PASS clock"), "{said}");
     assert_eq!(summary.failed, 1);
     assert_eq!(xe.live(), 0);
@@ -161,6 +188,7 @@ fn a_refused_user_fence_fails_each_engine_step_and_says_what_xe_said() {
         "four engines, the copy, the compressed copy, the guest registers and the render cache keying: {said}"
     );
     assert!(!summary.cache_keyed);
+    assert!(!summary.copy_passed);
     assert!(!summary.compressed_copy);
     assert_eq!(xe.live(), 0);
 }

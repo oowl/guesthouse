@@ -78,13 +78,22 @@ At each start the daemon runs the short self-test `intel-probe --run` runs. If a
 
 A guest program whose work hangs or faults loses its device, as it would on Windows, and the other programs go on. On a card with memory of its own the guest can't take all of it: a quarter of the card, or 1 GiB if that is more, and what your desktop already holds stay out of its reach.
 
-### A380 render queue experiment
+### Checking a prefixed render batch on the Arc A380
 
-On an A380 (PCI device 56a5), a 3D queue can stop when a batch of `0x34` bytes has no end instruction. The length alone does not identify this case.
+If the Windows desktop stops at its first frame and the log says a batch of `0x34` bytes
+has no end, set `GUESTHOUSE_A380_PREFIX=1` in the environment of the app or `guesthouse-vm`
+before starting the machine. The switch is off by default and applies only to PCI device
+`56a5`. Unset it before the next start to restore the usual checks.
 
-For testing on a disposable machine, set `GUESTHOUSE_A380_NOOPS=1` in the environment of the app or `guesthouse-vm`. For one compact 3D header, the daemon checks that both the shared window and the bound memory contain thirteen zero dwords. If the other queue and mapping checks pass, the daemon waits for the queue's turn and advances the fence without sending those bytes to the card. Look for `emulating the A380 13-NOOP batch` in the log.
+For one compact header on an existing 3D hardware queue, the backend checks for 37 no-ops,
+a specific register write, two cache controls and an end. The reported 52 bytes cover the
+last three instructions. Both views of the shared mapping must match the entire 212-byte
+sequence. The backend checks the binding and bytes again at the doorbell and submits
+the original address so the register write runs too.
 
-This experiment is off by default. It can silently lose work. The checks read the buffer at submission time. A producer could write commands before the queue reaches the batch, or there could be commands beyond the thirteen dwords that the checks read. Unset the variable before starting again to restore the usual checks.
+The log reports `xe accepted A380 prefixed batches` at counts 1, 2, 4, 8 and so on.
+This counts successful submissions. Check the frame counters separately to see if the
+desktop is updating.
 
 ## Engine statistics in Windows
 

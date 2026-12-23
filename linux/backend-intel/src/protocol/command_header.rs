@@ -61,7 +61,7 @@ pub mod flag {
 
 /// The A380 exception only applies to one compact 3D header. Match the whole
 /// header so a tag, a fence, extra padding or an unknown field rules it out.
-pub(crate) fn a380_noop_header(data: &[u8]) -> bool {
+pub(crate) fn a380_render_header(data: &[u8]) -> bool {
     use super::bytes::put_dword;
     const CONTEXT_3D: u32 = 17;
     const PERF_TAG: u32 = 0x2000;

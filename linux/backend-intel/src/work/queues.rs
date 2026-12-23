@@ -12,7 +12,7 @@ use super::choices::{self, Rings};
 use super::limits::MOST_RESCAN_BYTES;
 use super::marks::{Marks, Monitored};
 use super::{CardWork, engines};
-use crate::protocol::command_header::{Header, Length, a380_noop_header};
+use crate::protocol::command_header::{Header, Length};
 use crate::xe::abi::{EngineInstance, Keying, Sync};
 use crate::xe::batch::{self, Ending};
 use crate::xe::plan::{self, Backing, ExecVerdict, Point};
@@ -84,7 +84,8 @@ pub(super) struct Closing {
 #[derive(Debug)]
 pub(super) struct Prepared {
     queue: u32,
-    /// `None` for a submission that runs nothing but must wait for its turn.
+    prefixed: Option<super::a380::Checked>,
+    /// `None` for a context's submission that runs nothing but has to wait for the runs before it.
     xe_queue: Option<u32>,
     batch: u64,
     syncs: Vec<Sync>,
@@ -220,13 +221,6 @@ impl CardWork {
             self.write_marks(host, work.space, work.queue, &marks, "at once, as nothing ran");
             return WorkStart::Finished;
         }
-        let doorbell = self.new_id();
-        self.prepared.insert(doorbell, Self::ordered_unrun(work, marks));
-        WorkStart::Started { doorbell, work: 1 }
-    }
-
-    /// A fence that waits for the core to ring the doorbell and for all earlier runs to retire.
-    fn ordered_unrun(work: &Work<'_>, marks: Marks) -> Prepared {
         let run = Run {
             point: 0,
             fence: work.fence,
@@ -240,55 +234,18 @@ impl CardWork {
             changes_before: 0,
             number: 0,
         };
-        Prepared {
+        let doorbell = self.new_id();
+        let prepared = Prepared {
             queue: work.queue,
+            prefixed: None,
             xe_queue: None,
             batch: 0,
             syncs: Vec::new(),
             run: Some(run),
             ring_run: None,
-        }
-    }
-
-    /// On the A380, the Windows driver sometimes names thirteen zero dwords with no
-    /// end instruction. Only emulate these MI_NOOPs when both views agree. Never
-    /// let xe execute an unterminated batch.
-    fn a380_noop_batch(&mut self, host: &dyn HostServices, work: &Work<'_>, commands: CommandBuffer) -> bool {
-        const RENDER_NODE: u32 = 0;
-        const MIN_FENCE: u64 = 2;
-        const BATCH_BYTES: usize = 13 * size_of::<u32>();
-        const MAPPING_BYTES: u64 = 256 << 10;
-        if work.source != WorkSource::HardwareQueue
-            || work.node != RENDER_NODE
-            || work.fence_value < MIN_FENCE
-            || commands.length != BATCH_BYTES as u32
-            || commands.address == 0
-            || !commands.address.is_multiple_of(plan::HOST_PAGE)
-            || !a380_noop_header(work.private)
-        {
-            return false;
-        }
-        let Some(queue) = self.queues.get(&work.queue) else { return false };
-        if queue.space != work.space || queue.ordinary.is_none() || queue.ring.is_some() {
-            return false;
-        }
-        let address = commands.address;
-        let Some(span) = host.shared_span(work.space, address) else { return false };
-        let Some(space) = self.spaces.get(&work.space) else { return false };
-        let Some((id, offset)) = space.holding(address, BATCH_BYTES as u64) else { return false };
-        if span.mapping_length != MAPPING_BYTES
-            || span.offset_in_mapping != offset
-            || space.mapped_from(address) != MAPPING_BYTES.checked_sub(offset)
-            || !matches!(self.blocks.get(&id).map(|b| b.backing), Some(Backing::HostPages { .. }))
-        {
-            return false;
-        }
-        let mut core = [0; BATCH_BYTES];
-        let mut bound = [0; BATCH_BYTES];
-        host.read_guest_span(work.space, address, &mut core) == Some(BATCH_BYTES)
-            && core == [0; BATCH_BYTES]
-            && self.cpu_view(id).is_ok_and(|view| view.read(offset, &mut bound))
-            && bound == core
+        };
+        self.prepared.insert(doorbell, prepared);
+        WorkStart::Started { doorbell, work: 1 }
     }
 
     /// `Ok(None)` is work this stage doesn't run, or can't yet: it is finished unrun.
@@ -320,15 +277,17 @@ impl CardWork {
             return Ok(None);
         }
         let engine = engines::for_node(&self.engines, work.node).ok_or(Refused::NoEngine(work.node))?;
-        if self.a380_noops && self.a380_noop_batch(host, work, commands) {
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| log::info!("intel work: emulating the A380 13-NOOP batch in queue order"));
-            // Even an idle xe queue can have a WaitOnGpu pending in the core.
-            // Returning Finished here would signal the fence ahead of that wait.
-            return Ok(Some(Self::ordered_unrun(work, Marks::default())));
-        }
+        // Count the prefix for validation and diagnostics only. The GPU must
+        // start at the original VA, including the register write.
+        let prefixed = self.prefixed_render(host, work, commands);
+        let commands = if prefixed.is_some() {
+            CommandBuffer { length: super::a380::TOTAL as u32, ..commands }
+        } else {
+            commands
+        };
         let kind = match self.ending(host, work.space, commands)? {
             Ending::Ends => Kind::Ends(None),
+            _ if prefixed.is_some() => return Err(Refused::RunsOn { address: commands.address }),
             Ending::Chains(to) => Kind::Ends(Some(to)),
             Ending::Parks if marks.is_some() => return Err(Refused::ContextRing),
             Ending::Parks if choices::RINGS == Rings::LongRunning => Kind::Ring,
@@ -392,6 +351,7 @@ impl CardWork {
                 queue.ring_fence = Some((work.fence, work.fence_value));
                 Ok(Some(Prepared {
                     queue: work.queue,
+                    prefixed: None,
                     xe_queue: Some(xe_queue),
                     batch: commands.address,
                     syncs,
@@ -449,6 +409,7 @@ impl CardWork {
                 let syncs = plan::exec_syncs(last_bind, fence, Point { timeline: done, point });
                 Ok(Some(Prepared {
                     queue: work.queue,
+                    prefixed,
                     xe_queue: Some(xe_queue),
                     batch: commands.address,
                     syncs,
@@ -616,6 +577,18 @@ impl CardWork {
                 return Ok(Doorbell::NotYet);
             }
         }
+        // A gate or a busy xe queue may have delayed this doorbell. Recheck
+        // the exact stream and the binding on every attempt.
+        let prepared = if let Some(checked) = prepared.prefixed {
+            let address = prepared.batch;
+            if !self.still_prefixed(space, address, checked) {
+                self.prepared.remove(&doorbell);
+                return Err(BackendError::new("A380 render batch changed before submission"));
+            }
+            self.prepared.get(&doorbell).expect("found above")
+        } else {
+            prepared
+        };
         let attempted = prepared.run.or(prepared.ring_run);
         let mut sent = self.xe.exec(xe_queue, prepared.batch, &prepared.syncs);
         // A ring that xe won't take with a fence still runs without one. Its end then goes
@@ -631,6 +604,15 @@ impl CardWork {
         match sent.as_ref().map_err(plan::exec_verdict) {
             Ok(()) => {
                 let prepared = self.prepared.remove(&doorbell).expect("found above");
+                if prepared.prefixed.is_some() {
+                    self.prefixed_submissions += 1;
+                    if self.prefixed_submissions.is_power_of_two() {
+                        log::info!(
+                            "intel work: xe accepted A380 prefixed batches, count={}",
+                            self.prefixed_submissions
+                        );
+                    }
+                }
                 let changes_before = self.spaces.get(&space).map_or(0, |held| held.changes_made);
                 if let Some(queue) = self.queues.get_mut(&prepared.queue) {
                     if prepared.run.is_some() {

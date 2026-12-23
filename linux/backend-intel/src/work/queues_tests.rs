@@ -101,120 +101,6 @@ fn a_batch_of_no_bytes_behind_a_run_brings_its_fence_up_after_it() {
     assert_eq!(rig.fence(), 2);
 }
 
-const SHARED_BYTES: usize = 256 << 10;
-const NOOP_OFFSET: usize = 0x1_0000;
-
-/// Prepare one ordinary render batch and build a second submission in shared memory.
-/// The two views can be backed by different pages to test a disagreement.
-fn a380_batches(core: &Pages, bound: &Pages) -> (Rig, u64, WorkBuilder) {
-    let mut rig = ready(Stage::Everything);
-    let base = 0x3300_0000;
-    let length = bound.len() as u64;
-    let memory = rig.work.adopt(bound.address(), length).unwrap();
-    rig.work.map(&map_request(rig.space, memory, base, 0, length)).unwrap();
-    rig.host.show(rig.space, base, core);
-    rig.host.shared = Some((rig.space, base, core.len() as u64));
-    let mut first = rig.submission(1, 1).context_type(17);
-    first.node = RENDER_NODE;
-    let WorkStart::Started { doorbell, .. } = rig.start(&first) else { panic!() };
-    let mut second = rig.submission(1, 2).context_type(17);
-    second.node = RENDER_NODE;
-    second.private[8] = 4; // Mid-batch preemption.
-    second.private[0x1d] = 0x20; // Performance tag 0x2000.
-    second.commands = Some(CommandBuffer { address: base + NOOP_OFFSET as u64, length: 52 });
-    (rig, doorbell, second)
-}
-
-#[test]
-fn a380_noops_wait_for_earlier_work_and_never_reach_xe() {
-    let pages = Pages::new(SHARED_BYTES);
-    let (mut rig, first, noops) = a380_batches(&pages, &pages);
-    rig.work.a380_noops = true;
-    rig.xe.hold_runs();
-    let WorkStart::Started { doorbell, .. } = rig.start(&noops) else { panic!() };
-    assert!(!rig.work.sends(doorbell));
-    rig.work.ring_doorbell(first).unwrap();
-    rig.work.ring_doorbell(doorbell).unwrap();
-    rig.poll();
-    assert_eq!(rig.fence(), 0, "the first batch is still on the card");
-    rig.xe.release_runs();
-    rig.poll();
-    assert_eq!(rig.fence(), 2);
-    assert_eq!(rig.xe.calls_named("exec").len(), 1);
-}
-
-#[test]
-fn a380_noops_wait_for_the_doorbell_even_on_an_idle_queue() {
-    let pages = Pages::new(SHARED_BYTES);
-    let (mut rig, first, noops) = a380_batches(&pages, &pages);
-    rig.work.a380_noops = true;
-    rig.work.ring_doorbell(first).unwrap();
-    rig.poll();
-    assert!(rig.work.queues[&1].in_flight.is_empty());
-    let WorkStart::Started { doorbell, .. } = rig.start(&noops) else { panic!() };
-    rig.poll();
-    assert_eq!(rig.fence(), 1, "the core may still be holding the doorbell behind a wait");
-    rig.work.ring_doorbell(doorbell).unwrap();
-    assert!(rig.work.needs_polling());
-    rig.poll();
-    assert_eq!(rig.fence(), 2);
-    assert_eq!(rig.xe.calls_named("exec").len(), 1);
-}
-
-#[test]
-fn a380_noops_require_the_exact_submission_on_an_existing_render_queue() {
-    let pages = Pages::new(SHARED_BYTES);
-    let (mut rig, _, mut work) = a380_batches(&pages, &pages);
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed, "the exception is off");
-    rig.work.a380_noops = true;
-    work.queue = 2;
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed, "no ordinary queue");
-    work.queue = 1;
-    work.node = COPY_NODE;
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
-    work.node = RENDER_NODE;
-    work.fence_value = 1;
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
-    work.fence_value = 2;
-    work.source = WorkSource::Context;
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
-    work.source = WorkSource::HardwareQueue;
-    for at in [0x0c, 0x30, work.private.len() - 1] {
-        work.private[at] = 1;
-        assert_eq!(rig.start(&work), WorkStart::QueueFailed, "changed header at {at:#x}");
-        work.private[at] = 0;
-    }
-    let cmd = work.commands.unwrap();
-    work.commands = Some(CommandBuffer { length: 48, ..cmd });
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
-    work.commands = Some(CommandBuffer { address: cmd.address + 4, ..cmd });
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
-    work.commands = Some(cmd);
-    rig.host.shared = None;
-    assert_eq!(rig.start(&work), WorkStart::QueueFailed, "ordinary guest pages");
-    assert!(rig.xe.calls_named("exec").is_empty());
-}
-
-#[test]
-fn a380_noops_require_all_bytes_zero_in_both_views() {
-    let core = Pages::new(SHARED_BYTES);
-    let bound = Pages::new(SHARED_BYTES);
-    let (mut rig, _, work) = a380_batches(&core, &bound);
-    rig.work.a380_noops = true;
-    for page in [&core, &bound] {
-        for offset in [0, 24, 48] {
-            page.write(NOOP_OFFSET + offset, &0x7a00_0004u32.to_le_bytes());
-            assert_eq!(rig.start(&work), WorkStart::QueueFailed);
-            page.write(NOOP_OFFSET + offset, &[0; 4]);
-        }
-    }
-    for page in [&core, &bound] {
-        page.write(NOOP_OFFSET + 48, &batch::BATCH_END.to_le_bytes());
-    }
-    let WorkStart::Started { doorbell, .. } = rig.start(&work) else { panic!() };
-    assert!(rig.work.sends(doorbell), "a terminated batch follows the ordinary path");
-}
-
 #[test]
 fn a_submission_the_kernel_driver_would_refuse_stops_its_queue() {
     let mut rig = ready(Stage::Everything);
@@ -585,4 +471,179 @@ fn a_render_queue_xe_wont_key_stops_and_is_not_made_any_other_way() {
 #[test]
 fn the_header_used_in_these_tests_is_a_compact_one() {
     assert_eq!(Header::read(&compact_header()).verdict, Length::Compact);
+}
+
+const SHARED_BYTES: usize = 256 << 10;
+const RENDER_OFFSET: usize = 0x1_0000;
+
+/// Prepare one ordinary render batch and build a second submission in shared memory.
+/// The two views can be backed by different pages to test a disagreement.
+fn a380_batches(core: &Pages, bound: &Pages) -> (Rig, u64, WorkBuilder) {
+    let mut rig = ready(Stage::Everything);
+    let base = 0x3300_0000;
+    let length = bound.len() as u64;
+    let memory = rig.work.adopt(bound.address(), length).unwrap();
+    rig.work.map(&map_request(rig.space, memory, base, 0, length)).unwrap();
+    rig.host.show(rig.space, base, core);
+    rig.host.shared = Some((rig.space, base, core.len() as u64));
+    let mut first = rig.submission(1, 1).context_type(17);
+    first.node = RENDER_NODE;
+    let WorkStart::Started { doorbell, .. } = rig.start(&first) else { panic!() };
+    let mut second = rig.submission(1, 2).context_type(17);
+    second.node = RENDER_NODE;
+    second.private[8] = 4; // Mid-batch preemption.
+    second.private[0x1d] = 0x20; // Performance tag 0x2000.
+    second.commands = Some(CommandBuffer { address: base + RENDER_OFFSET as u64, length: 52 });
+    (rig, doorbell, second)
+}
+#[test]
+fn a380_prefix_requires_the_exact_submission_on_an_existing_render_queue() {
+    let pages = Pages::new(SHARED_BYTES);
+    let (mut rig, _, mut work) = a380_batches(&pages, &pages);
+    pages.write(RENDER_OFFSET, &prefixed_bytes());
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed, "the exception is off");
+    rig.work.a380_prefix = true;
+    work.queue = 2;
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed, "no ordinary queue");
+    work.queue = 1;
+    work.node = COPY_NODE;
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    work.node = RENDER_NODE;
+    work.fence_value = 1;
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    work.fence_value = 2;
+    work.source = WorkSource::Context;
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    work.source = WorkSource::HardwareQueue;
+    for at in [0x0c, 0x30, work.private.len() - 1] {
+        work.private[at] = 1;
+        assert_eq!(rig.start(&work), WorkStart::QueueFailed, "changed header at {at:#x}");
+        work.private[at] = 0;
+    }
+    let cmd = work.commands.unwrap();
+    work.commands = Some(CommandBuffer { length: 36, ..cmd });
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    work.commands = Some(CommandBuffer { address: cmd.address + 4, ..cmd });
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    work.commands = Some(cmd);
+    rig.host.shared = None;
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed, "ordinary guest pages");
+    assert!(rig.xe.calls_named("exec").is_empty());
+}
+
+fn prefixed_bytes() -> Vec<u8> {
+    let mut d = vec![batch::NOOP; 37];
+    d.extend(batch::load_register(0x6204, 0x2020_2020));
+    // Build the two PIPE_CONTROLs independently of the matcher.
+    let pipe_control = 0x7a00_0004;
+    let flush = (1 << 30) | (1 << 28) | (1 << 20) | (1 << 12) | (1 << 9) | (1 << 5) | 1;
+    let invalidate = (1 << 11) | (1 << 10) | (1 << 4) | (1 << 3) | (1 << 2);
+    d.extend([pipe_control, flush, 0, 0, 0, 0]);
+    d.extend([pipe_control | (1 << 10), invalidate, 0, 0, 0, 0]);
+    d.push(batch::BATCH_END);
+    batch::bytes(&d)
+}
+
+#[test]
+fn a380_executes_at_the_submitted_va_and_keeps_the_original_fence() {
+    let bytes = prefixed_bytes();
+    assert_eq!(bytes.len(), 212);
+    assert_eq!(batch::ending(&bytes[..52]), Ending::RunsOn);
+    assert_eq!(batch::ending(&bytes[..52 * 4]), Ending::RunsOn);
+    assert_eq!(batch::ending(&bytes), Ending::Ends);
+    let pages = Pages::new(SHARED_BYTES);
+    let (mut rig, first, work) = a380_batches(&pages, &pages);
+    pages.write(RENDER_OFFSET, &bytes);
+    rig.work.a380_prefix = true;
+    let WorkStart::Started { doorbell, .. } = rig.start(&work) else { panic!() };
+    assert!(rig.work.sends(doorbell));
+    let run = rig.work.prepared[&doorbell].run.unwrap();
+    assert_eq!(run.length, 212);
+    assert_eq!(rig.work.prefixed_submissions, 0);
+    assert_eq!(run.batch, work.commands.unwrap().address);
+    assert!(rig.xe.calls_named("exec").is_empty());
+    rig.work.ring_doorbell(first).unwrap();
+    assert_eq!(rig.fence(), 1);
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::Rung);
+    let calls = rig.xe.calls_named("exec");
+    let [_, Call::Exec { batch, syncs, .. }] = &calls[..] else { panic!() };
+    assert_eq!(rig.work.prefixed_submissions, 1);
+    assert_eq!(*batch, work.commands.unwrap().address);
+    assert!(syncs.contains(&Sync::UserFence { address: rig.fence_gpu_address(), value: 2 }));
+    assert!(rig.host.written.is_empty());
+}
+
+#[test]
+fn a380_never_accepts_just_an_end_or_a_different_register_or_flush() {
+    let pages = Pages::new(SHARED_BYTES);
+    let (mut rig, _, work) = a380_batches(&pages, &pages);
+    rig.work.a380_prefix = true;
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    pages.write(RENDER_OFFSET + 208, &batch::BATCH_END.to_le_bytes());
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    let bytes = prefixed_bytes();
+    pages.write(RENDER_OFFSET, &bytes);
+    for (i, &byte) in bytes.iter().enumerate() {
+        pages.write(RENDER_OFFSET + i, &[byte ^ 1]);
+        assert_eq!(rig.start(&work), WorkStart::QueueFailed, "changed byte {i}");
+        pages.write(RENDER_OFFSET + i, &[byte]);
+    }
+    assert!(rig.xe.calls_named("exec").is_empty());
+}
+
+#[test]
+fn a380_must_match_the_bound_bytes_even_when_a_doorbell_is_retried() {
+    let core = Pages::new(SHARED_BYTES);
+    let bound = Pages::new(SHARED_BYTES);
+    let (mut rig, first, work) = a380_batches(&core, &bound);
+    rig.work.a380_prefix = true;
+    rig.work.ring_doorbell(first).unwrap();
+    core.write(RENDER_OFFSET, &prefixed_bytes());
+    assert_eq!(rig.start(&work), WorkStart::QueueFailed);
+    bound.write(RENDER_OFFSET, &prefixed_bytes());
+    let WorkStart::Started { doorbell, .. } = rig.start(&work) else { panic!() };
+    rig.xe.fail("exec", libc::EAGAIN);
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::NotYet);
+    rig.xe.heal();
+    let calls = rig.xe.calls_named("exec").len();
+    bound.write(RENDER_OFFSET + 152, &[0]);
+    assert!(rig.work.ring_doorbell(doorbell).is_err());
+    assert!(!rig.work.prepared.contains_key(&doorbell));
+    assert_eq!(rig.xe.calls_named("exec").len(), calls);
+    assert_eq!(rig.work.prefixed_submissions, 0);
+    assert_eq!(rig.fence(), 1);
+}
+
+#[test]
+fn a380_rejects_a_different_binding_even_if_its_bytes_match() {
+    let pages = Pages::new(SHARED_BYTES);
+    let other = Pages::new(SHARED_BYTES);
+    let (mut rig, _, work) = a380_batches(&pages, &pages);
+    rig.work.a380_prefix = true;
+    pages.write(RENDER_OFFSET, &prefixed_bytes());
+    other.write(RENDER_OFFSET, &prefixed_bytes());
+    let WorkStart::Started { doorbell, .. } = rig.start(&work) else { panic!() };
+    let address = work.commands.unwrap().address - RENDER_OFFSET as u64;
+    let space = rig.space;
+    let length = SHARED_BYTES as u64;
+    let (memory, _) = rig.work.spaces[&space].holding(address, length).unwrap();
+    rig.work.unmap(&guesthouse_backend::UnmapRequest { space, memory, address, length }).unwrap();
+    let replacement = rig.work.adopt(other.address(), length).unwrap();
+    rig.work.map(&map_request(space, replacement, address, 0, length)).unwrap();
+    assert!(rig.work.ring_doorbell(doorbell).is_err());
+    assert!(rig.xe.calls_named("exec").is_empty());
+}
+
+#[test]
+fn a380_normal_batch_never_looks_for_the_end_of_a_previous_use() {
+    let pages = Pages::new(SHARED_BYTES);
+    let (mut rig, _, mut work) = a380_batches(&pages, &pages);
+    rig.work.a380_prefix = true;
+    pages.write(RENDER_OFFSET, &prefixed_bytes());
+    pages.write(RENDER_OFFSET + 24, &batch::BATCH_END.to_le_bytes());
+    work.commands.as_mut().unwrap().length = 28;
+    let WorkStart::Started { doorbell, .. } = rig.start(&work) else { panic!() };
+    let prepared = &rig.work.prepared[&doorbell];
+    assert!(prepared.prefixed.is_none());
+    assert_eq!(prepared.run.unwrap().length, 28);
 }

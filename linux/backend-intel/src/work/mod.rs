@@ -8,6 +8,7 @@
 //! their way out, and [`moves`] for an allocation's contents on its first lock. [`choices`] holds
 //! what the card has yet to confirm.
 
+mod a380;
 mod bans;
 pub mod blits;
 #[cfg(test)]
@@ -41,28 +42,12 @@ use std::time::Instant;
 
 pub use queues::Refused;
 
-/// Experimental until the purpose of the empty 3D batches is understood.
-/// An unset or unrecognised value keeps the normal batch checks.
-fn a380_noops(device: u16, setting: Option<&str>) -> bool {
-    const ARC_A380: u16 = 0x56A5;
-    device == ARC_A380 && setting == Some("1")
-}
-
-#[test]
-fn only_the_a380_can_opt_in_to_emulating_noops() {
-    assert!(a380_noops(0x56A5, Some("1")));
-    for setting in [None, Some(""), Some("0"), Some("true")] {
-        assert!(!a380_noops(0x56A5, setting));
-    }
-    for other in [0x56A0, 0xE20B, 0] {
-        assert!(!a380_noops(other, Some("1")));
-    }
-}
-
 /// See the module documentation.
 pub struct CardWork {
+    /// Opt-in until more drivers have been checked against the same layout.
+    a380_prefix: bool,
+    prefixed_submissions: u64,
     xe: Box<dyn Xe + Send>,
-    a380_noops: bool,
     stage: Stage,
     placements: Placements,
     engines: Vec<Engine>,
@@ -121,8 +106,10 @@ impl CardWork {
         let clock_engine = crate::xe::plan::one_engine_per_class(&card.engines).first().copied();
         let rate = card.main_gt().map_or(0, |gt| gt.reference_clock);
         Some(Self {
+            a380_prefix: card.pci.device == 0x56a5
+                && std::env::var("GUESTHOUSE_A380_PREFIX").as_deref() == Ok("1"),
+            prefixed_submissions: 0,
             xe,
-            a380_noops: a380_noops(card.pci.device, std::env::var("GUESTHOUSE_A380_NOOPS").ok().as_deref()),
             stage,
             placements: Placements::of(&card.regions)?,
             engines: card.engines.clone(),

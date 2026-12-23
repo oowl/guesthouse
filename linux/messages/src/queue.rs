@@ -316,6 +316,23 @@ mod tests {
     }
 
     #[test]
+    fn a_hardware_submission_keeps_the_byte_count_and_the_start_address() {
+        // CommandLength is independent of the message type, private size
+        // and number of written primaries.
+        let mut message = vec![0; 0x50 + 184];
+        set_u32(&mut message, 0x10, 52);
+        set_u64(&mut message, 0x28, 0x7b_0001_4000);
+        set_u32(&mut message, 0x34, 184);
+        for bytes in [28, 36, 52, 916, 932, 2444] {
+            set_u32(&mut message, 0x30, bytes);
+            let parsed = SubmitToQueue::parse(&message).unwrap();
+            assert_eq!(parsed.commands, 0x7b_0001_4000);
+            assert_eq!(parsed.commands_length, bytes);
+            assert_eq!(parsed.private.len(), 184);
+        }
+    }
+
+    #[test]
     fn submission_private_data_follows_the_allocation_list() {
         let mut message = vec![0; 0x50 + 8];
         set_u32(&mut message, 0x18, 0x40);

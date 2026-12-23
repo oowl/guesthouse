@@ -6,7 +6,7 @@
 # is installed on a device, and the adapter keeps Windows' own render driver.
 # The last line says 'package registered', or 'not registered: ' and why.
 $ErrorActionPreference = 'Continue'
-$staging = 'C:\ProgramData\Guesthouse\amd-package'
+$staging = Join-Path $env:ProgramData 'Guesthouse\amd-package'
 $driverStore = 'C:\Windows\System32\DriverStore\FileRepository'
 $files = Join-Path $staging $filesFolder
 

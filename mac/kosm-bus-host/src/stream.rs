@@ -3,7 +3,7 @@
 //! - Owns `<run_dir>/kosm-stream.shm` (12 MiB at `BAR4 + 0x01e1_0000`) for
 //!   Ch 0 (`agent`), Ch 1 (`clipboard`), Ch 2 (`drop`), and Ch 4 (`apps`), plus
 //!   `VdecBridge` for isolated Ch 3 (`vdec`, 4 MiB at `BAR4 + 0x01a1_0000`).
-//! - Runs the dedicated `kqueue`-driven `kosm-stream` worker thread (zero
+//! - Runs the dedicated event-driven `kosm-stream` worker thread (zero
 //!   `qemu_main` involvement) bridging `<run_dir>/agent.sock`, `clip.sock`, and
 //!   `apps.sock` directly into/out of BAR 4 SHM rings with Dekker wake and
 //!   3-state IRQ coalescing.
@@ -12,11 +12,13 @@
 //!   the guest frees Ch 2 RX space (`prod_sleeping == 1`) or sends Ch 2 TX replies.
 
 use crate::HostCallbacks;
+use crate::os_poll::Poller;
 use crate::shm::{
-    Kqueue, PipePair, ShmRegion, UnixStreamListener, WakeFifo, bump_private_epoch, shm_read_bytes,
+    Doorbell, PipePair, ShmRegion, UnixStreamListener, WakeFifo, bump_private_epoch, shm_read_bytes,
     shm_write_bytes,
 };
 use crate::vdec_bridge::VdecBridge;
+use crate::worker::ServiceWorker;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_STREAM_SIZE, KOSM_BUS_RING_F_GUEST_TO_HOST, KOSM_BUS_RING_F_HOST_TO_GUEST,
     KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_STREAM,
@@ -35,12 +37,11 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread::{self, JoinHandle};
 
 const MAX_BURST_BYTES: usize = 1024 * 1024; // 1 MiB max burst per channel turn
 const STREAM_SCRATCH_BYTES: usize = 64 * 1024; // 64 KiB atomic SHM bounce buffer
 
-// kqueue udata tag space (non-overlapping ranges)
+// Readiness tag space (non-overlapping ranges)
 const TAG_STOP: usize = 1;
 const TAG_STREAM_WAKE: usize = 2;
 const TAG_LISTENER_BASE: usize = 16; // 16 + ch
@@ -65,19 +66,18 @@ struct BridgedChannel {
 }
 
 pub struct StreamService {
+    worker: ServiceWorker,
     shm: Arc<ShmRegion>,
     vdec: VdecBridge,
     /// Per-channel host-private monotonic epoch counters (never reloaded from SHM).
     epochs: Arc<[AtomicU32; KOSM_STREAM_CH_COUNT as usize]>,
     /// Per-queue doorbell pipes for shared stream queues (`0..10`, None for VDEC queues 6..7
     /// which route to `vdec.kick_write_fd()`).
-    doorbells: Arc<[Option<PipePair>; KOSM_STREAM_NUM_QUEUES as usize]>,
-    stop_pipe: Arc<PipePair>,
-    worker: Option<JoinHandle<()>>,
+    doorbells: Arc<[Option<Doorbell>; KOSM_STREAM_NUM_QUEUES as usize]>,
 }
 
 impl StreamService {
-    pub fn start(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
+    pub(crate) fn prepare(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
         let shm = Arc::new(ShmRegion::create_file_backed(
             run_dir.join(KOSM_STREAM_SHM_FILE),
             KOSM_BUS_BAR4_STREAM_SIZE as usize,
@@ -96,16 +96,16 @@ impl StreamService {
             init_stream_channel_rings(&shm, layout);
         }
 
-        let vdec = VdecBridge::start(run_dir, Arc::clone(&callbacks))?;
+        let vdec = VdecBridge::prepare(run_dir, Arc::clone(&callbacks))?;
 
-        let mut db_arr: [Option<PipePair>; KOSM_STREAM_NUM_QUEUES as usize] =
+        let mut db_arr: [Option<Doorbell>; KOSM_STREAM_NUM_QUEUES as usize] =
             [const { None }; KOSM_STREAM_NUM_QUEUES as usize];
         for layout in &STREAM_CHANNEL_LAYOUTS {
             if layout.isolated_vdec_slice {
                 continue;
             }
-            db_arr[layout.tx_queue as usize] = Some(PipePair::new()?);
-            db_arr[layout.rx_queue as usize] = Some(PipePair::new()?);
+            db_arr[layout.tx_queue as usize] = Some(Doorbell::new()?);
+            db_arr[layout.rx_queue as usize] = Some(Doorbell::new()?);
         }
         let doorbells = Arc::new(db_arr);
 
@@ -115,7 +115,7 @@ impl StreamService {
             (KOSM_STREAM_CH_APPS, KOSM_STREAM_APPS_SOCK),
         ];
 
-        let kq = Kqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(stream_wake.as_raw_fd(), TAG_STREAM_WAKE)?;
 
@@ -153,7 +153,7 @@ impl StreamService {
         let worker_dbs = Arc::clone(&doorbells);
         let worker_stop = Arc::clone(&stop_pipe);
 
-        let worker = thread::Builder::new().name("kosm-stream".to_owned()).spawn(move || {
+        let worker = ServiceWorker::new("kosm-stream", stop_pipe, move || {
             stream_worker_loop(
                 kq,
                 bridged,
@@ -166,9 +166,14 @@ impl StreamService {
                 worker_vdec_shm,
                 callbacks,
             );
-        })?;
+        });
 
-        Ok(Self { shm, vdec, epochs, doorbells, stop_pipe, worker: Some(worker) })
+        Ok(Self { shm, vdec, epochs, doorbells, worker })
+    }
+
+    pub(crate) fn start_workers(&self) -> io::Result<()> {
+        self.vdec.start_workers()?;
+        self.worker.start()
     }
 
     #[inline]
@@ -190,7 +195,7 @@ impl StreamService {
         if queue_id == KOSM_STREAM_CH_VDEC * 2 || queue_id == KOSM_STREAM_CH_VDEC * 2 + 1 {
             return Some(self.vdec.kick_write_fd());
         }
-        self.doorbells[q].as_ref().map(PipePair::write_fd)
+        self.doorbells[q].as_ref().map(Doorbell::write_fd)
     }
 
     /// Non-blocking doorbell kick for Service 4 `queue_id` (`0..10`).
@@ -237,10 +242,6 @@ impl Drop for StreamService {
             rx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, 0, Ordering::Release);
             tx.magic.store(0, Ordering::Release);
             rx.magic.store(0, Ordering::Release);
-        }
-        self.stop_pipe.kick();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
         }
     }
 }
@@ -322,26 +323,26 @@ fn init_one_stream_ring(hdr: &KosmRingHdr, geom: RingGeometry, initial_host_conn
 
 #[allow(clippy::too_many_arguments)]
 fn stream_worker_loop(
-    kq: Kqueue,
+    kq: Poller,
     mut bridged: Vec<BridgedChannel>,
     stream_wake: WakeFifo,
     drop_space_wake: WakeFifo,
     epochs: Arc<[AtomicU32; KOSM_STREAM_CH_COUNT as usize]>,
-    doorbells: Arc<[Option<PipePair>; KOSM_STREAM_NUM_QUEUES as usize]>,
+    doorbells: Arc<[Option<Doorbell>; KOSM_STREAM_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     shm: Arc<ShmRegion>,
     vdec_shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
 ) {
-    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
+    let mut events = [crate::os_poll::Event::default(); 32];
     let mut scratch = vec![0u8; STREAM_SCRATCH_BYTES];
     let mut wake_cons_irqs = [0u64; KOSM_STREAM_CH_COUNT as usize];
 
-    while let Ok(n) = kq.wait(&mut events) {
+    while let Ok(n) = kq.wait(&mut events, None) {
         let mut should_stop = false;
 
         for ev in &events[..n] {
-            let tag = ev.udata as usize;
+            let tag = ev.tag;
             if tag == TAG_STOP {
                 stop_pipe.drain();
                 should_stop = true;
@@ -366,9 +367,9 @@ fn stream_worker_loop(
                     if !is_current {
                         continue;
                     }
-                    if ev.filter == libc::EVFILT_READ {
+                    if !ev.writable {
                         pump_rx(&kq, bc, &epochs, &shm, &mut scratch, &callbacks);
-                    } else if ev.filter == libc::EVFILT_WRITE {
+                    } else {
                         pump_tx(&kq, bc, &epochs, &shm, &mut scratch, &callbacks);
                     }
                 }
@@ -457,7 +458,7 @@ fn handle_stream_wake(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_stream_doorbell(
-    kq: &Kqueue,
+    kq: &Poller,
     queue_id: u32,
     bridged: &mut [BridgedChannel],
     epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
@@ -493,7 +494,7 @@ fn handle_stream_doorbell(
                     bc.read_paused = false;
                     let rx_hdr = shm.ring_hdr_at(bc.layout.rx_offset as usize);
                     dekker_clear_sleeping(&rx_hdr.prod_sleeping);
-                    let _ = kq.enable_read(client.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize);
+                    let _ = kq.add_read(client.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize);
                 }
                 pump_rx(kq, bc, epochs, shm, scratch, callbacks);
             }
@@ -523,7 +524,7 @@ fn set_bridged_host_conn(
 }
 
 fn disconnect_client(
-    kq: &Kqueue,
+    kq: &Poller,
     bc: &mut BridgedChannel,
     epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
     shm: &ShmRegion,
@@ -542,7 +543,7 @@ fn disconnect_client(
 }
 
 fn accept_bridged_clients(
-    kq: &Kqueue,
+    kq: &Poller,
     bc: &mut BridgedChannel,
     epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
     shm: &ShmRegion,
@@ -569,7 +570,7 @@ fn accept_bridged_clients(
 /// Drains guest TX bytes from BAR 4 SHM via atomic copies into `scratch`, then writes
 /// them into the connected Unix socket.
 fn pump_tx(
-    kq: &Kqueue,
+    kq: &Poller,
     bc: &mut BridgedChannel,
     epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
     shm: &ShmRegion,
@@ -619,7 +620,7 @@ fn pump_tx(
         }
 
         if sent_total >= MAX_BURST_BYTES {
-            // Yield to other channels while keeping TX active for the next kqueue turn.
+            // Yield to other channels while keeping TX active for the next event loop iteration.
             if !bc.write_armed && kq.add_write(client_fd, TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
                 bc.write_armed = true;
             }
@@ -640,7 +641,7 @@ fn pump_tx(
         }
 
         // SAFETY: `scratch[..to_send]` is private readable memory and `client_fd` is valid.
-        let n = unsafe { libc::write(client_fd, scratch.as_ptr().cast(), to_send) };
+        let n = unsafe { libc::send(client_fd, scratch.as_ptr().cast(), to_send, crate::shm::SEND_FLAGS) };
         if n > 0 {
             let written = n as usize;
             bc.tx_tail = tail.wrapping_add(written as u64);
@@ -684,7 +685,7 @@ fn pump_tx(
 /// Reads bytes from the connected Unix socket into `scratch`, then atomically copies
 /// them into the BAR 4 SHM RX ring.
 fn pump_rx(
-    kq: &Kqueue,
+    kq: &Poller,
     bc: &mut BridgedChannel,
     epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
     shm: &ShmRegion,
@@ -719,7 +720,7 @@ fn pump_rx(
         if used > cap as u64 {
             // Corrupt untrusted guest tail: pause reads safely without underflowing.
             if !bc.read_paused {
-                let _ = kq.disable_read(client_fd, TAG_CLIENT_BASE + bc.ch as usize);
+                kq.disable_read(client_fd, TAG_CLIENT_BASE + bc.ch as usize);
                 bc.read_paused = true;
             }
             break;
@@ -735,7 +736,7 @@ fn pump_rx(
             bc.rx_prod_full = bc.rx_prod_full.wrapping_add(1);
             rx_hdr.prod_full.store(bc.rx_prod_full, Ordering::Relaxed);
             if !bc.read_paused {
-                let _ = kq.disable_read(client_fd, TAG_CLIENT_BASE + bc.ch as usize);
+                kq.disable_read(client_fd, TAG_CLIENT_BASE + bc.ch as usize);
                 bc.read_paused = true;
             }
             break;

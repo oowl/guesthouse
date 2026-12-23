@@ -37,7 +37,7 @@ if [ "${ID:-}" = fedora ]; then
 		python3-mako python3-pyyaml python3-packaging python3-ply \
 		glslang spirv-tools spirv-tools-devel patchelf \
 		llvm-devel clang clang-devel spirv-llvm-translator-devel \
-		libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel systemd-devel \
+		libdrm-devel libva-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel systemd-devel \
 		wayland-devel wayland-protocols-devel libglvnd-devel vulkan-loader-devel \
 		libX11-devel libxcb-devel libXext-devel libXfixes-devel libxshmfence-devel \
 		libXxf86vm-devel libXrandr-devel \
@@ -76,7 +76,7 @@ apt-get -q -y install --no-install-recommends \
 	glslang-tools spirv-tools $spirv patchelf \
 	"llvm-$llvm-dev" "clang-$llvm" "libclang-$llvm-dev" "libclang-cpp$llvm-dev" "libclc-$llvm-dev" \
 	"libllvmspirvlib-$llvm-dev" \
-	libdrm-dev libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libudev-dev \
+	libdrm-dev libva-dev libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libudev-dev \
 	libwayland-dev wayland-protocols libwayland-egl-backend-dev libglvnd-dev libvulkan-dev \
 	libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxcb1-dev libxcb-dri3-dev \
 	libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \

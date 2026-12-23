@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Unified `guesthouse-fsd` restart rate-limiter and timeout-capable `kqueue`
-//! wrapper for `kosm-fs-io` (no detached respawn threads).
+//! Unified restart rate limiter for guesthouse-fsd.
 
-use crate::shm::set_cloexec;
 use std::collections::VecDeque;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 pub(super) const RESTART_WINDOW: Duration = Duration::from_secs(10);
@@ -124,99 +120,5 @@ impl RestartLimiter {
     pub(super) fn record_spawn(&mut self, now: Instant) {
         self.prune(now);
         self.history.push_back(now);
-    }
-}
-
-/// Thin RAII macOS `kqueue` wrapper supporting bounded `kevent` timeouts so
-/// `FsWorker` handles respawn deadlines directly in its event loop without
-/// spawning detached timer threads.
-pub(super) struct FsKqueue {
-    fd: OwnedFd,
-}
-
-impl FsKqueue {
-    pub(super) fn new() -> io::Result<Self> {
-        // SAFETY: `kqueue` takes no arguments and returns a new fd or -1.
-        let raw = unsafe { libc::kqueue() };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` was just returned by `kqueue`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_cloexec(fd.as_raw_fd())?;
-        Ok(Self { fd })
-    }
-
-    fn apply_change(&self, fd: RawFd, filter: i16, flags: u16, tag: usize) -> io::Result<()> {
-        let kev = libc::kevent {
-            ident: fd as libc::uintptr_t,
-            filter,
-            flags,
-            fflags: 0,
-            data: 0,
-            udata: tag as *mut libc::c_void,
-        };
-        // SAFETY: `kev` is a valid 1-element change list; null output/timeout returns immediately.
-        let rc =
-            unsafe { libc::kevent(self.fd.as_raw_fd(), &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub(super) fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub(super) fn delete_read(&self, fd: RawFd) {
-        let _ = self.apply_change(fd, libc::EVFILT_READ, libc::EV_DELETE, 0);
-    }
-
-    pub(super) fn add_write(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub(super) fn delete_write(&self, fd: RawFd) {
-        let _ = self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
-    }
-
-    /// Waits for events up to `timeout` (`None` blocks indefinitely), retrying `EINTR`
-    /// against the absolute deadline.
-    pub(super) fn wait_timeout(
-        &self,
-        events: &mut [libc::kevent],
-        timeout: Option<Duration>,
-    ) -> io::Result<usize> {
-        let deadline = timeout.map(|d| Instant::now() + d);
-        loop {
-            let ts = deadline.map(|dl| {
-                let rem = dl.saturating_duration_since(Instant::now());
-                libc::timespec {
-                    tv_sec: rem.as_secs().min(i64::MAX as u64) as libc::time_t,
-                    tv_nsec: rem.subsec_nanos() as libc::c_long,
-                }
-            });
-            let ts_ptr = ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-            // SAFETY: `events` is a valid mutable slice; `ts_ptr` is either null or a valid `timespec`.
-            let n = unsafe {
-                libc::kevent(
-                    self.fd.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    ts_ptr,
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
     }
 }

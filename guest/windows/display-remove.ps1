@@ -5,7 +5,9 @@ $hardwareId = 'Root\GuesthouseDisplay'
 # Windows puts the name in quotes, as it has a comma in it.
 $subject = '*Guesthouse display driver, this machine only*'
 Unregister-ScheduledTask guesthouse-display -Confirm:$false -ea 0
-Remove-Item -LiteralPath 'C:\ProgramData\Guesthouse\take-over.txt' -Force -ea 0
+# The size the console's helper would bring this display back at, at a sign-in.
+$kept = Join-Path $env:ProgramData 'Guesthouse\take-over.txt'
+if (Test-Path -LiteralPath $kept) { Remove-Item -LiteralPath $kept -Force -ea 0 }
 Get-PnpDevice -Class Display -ea 0 | Where-Object {
     (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ea 0).Data -contains $hardwareId
 } | ForEach-Object { pnputil /remove-device $_.InstanceId }

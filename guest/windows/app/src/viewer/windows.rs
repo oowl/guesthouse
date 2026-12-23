@@ -1,7 +1,7 @@
 //! The viewer's helpers on Windows: each in a module of its own, with what they share here.
 
 use super::{Link, hex, key_from};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 use windows_sys::Win32::System::StationsAndDesktops::{
@@ -22,6 +22,8 @@ unsafe extern "system" {
 
 const DESKTOP_READOBJECTS: u32 = 1;
 const UOI_NAME: i32 = 2;
+/// The most that is read of the input a key comes on.
+const LONGEST_KEY: u64 = 4096;
 
 /// Runs the helper by that name, as the session's helper started it; its exit code.
 pub fn run(name: &str) -> i32 {
@@ -36,11 +38,43 @@ pub fn run(name: &str) -> i32 {
     }
 }
 
-/// A new nonce: 16 random bytes in lowercase hex, or None when Windows gave none.
+/// A nonce or a key: 16 bytes of Windows' random source in lowercase hex, or None when it gave none.
 pub fn nonce() -> Option<String> {
     let mut bytes = [0u8; 16];
-    // SAFETY: the buffer holds as many bytes as asked for.
-    (unsafe { rtl_gen_random(bytes.as_mut_ptr(), bytes.len() as u32) } != 0).then(|| hex(&bytes))
+    // SAFETY: the buffer is as long as the length given.
+    let given = unsafe { rtl_gen_random(bytes.as_mut_ptr(), bytes.len() as u32) };
+    (given != 0).then(|| hex(&bytes))
+}
+
+/// Listens on the address and serves one caller after another, each for up to `within` in all, once it
+/// has shown that it has the key. It comes back, with the exit code, only when it can't listen.
+pub fn serve(address: SocketAddr, key: &str, within: Duration, mut serve: impl FnMut(&mut Link)) -> i32 {
+    let Ok(listener) = TcpListener::bind(address) else { return 1 };
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            // A caller that went before its turn is no fault of the listener's.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) =>
+            {
+                continue;
+            }
+            Err(_) => return 1,
+        };
+        let Some(nonce) = nonce() else { continue };
+        let mut link = Link::new(stream, within);
+        if link.confirm_caller(key, &nonce) {
+            serve(&mut link);
+        }
+    }
+}
+
+/// The key of this start, which the session's helper writes to our input before it closes it. Without
+/// one a helper must not listen, as it couldn't tell who asks.
+pub fn read_key() -> Option<String> {
+    let mut input = Vec::new();
+    std::io::stdin().take(LONGEST_KEY).read_to_end(&mut input).ok()?;
+    key_from(&String::from_utf8_lossy(&input))
 }
 
 /// Whether the input is on the user's own desktop, and not on the secure one of a question by Windows
@@ -66,26 +100,4 @@ fn has_users_desktop() -> bool {
     };
     let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
     !is_read || String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default")
-}
-
-/// The key the start wrote on the input, which a helper reads before anything else.
-pub fn read_key() -> Option<String> {
-    let mut input = Vec::new();
-    let _ = std::io::stdin().take(4096).read_to_end(&mut input);
-    key_from(&String::from_utf8_lossy(&input))
-}
-
-/// Listens on the address and serves each caller that shows it has the key, one at a time, with
-/// `serve` given the link once both ends have shown it; within `within` for the whole connection.
-/// Ends with 1 when the port is taken or the listener goes, as there is nothing to wait for then.
-pub fn serve(address: SocketAddr, key: &str, within: Duration, mut serve: impl FnMut(&mut Link)) -> i32 {
-    let Ok(listener) = TcpListener::bind(address) else { return 1 };
-    loop {
-        let Ok((stream, _)) = listener.accept() else { return 1 };
-        let Some(nonce) = nonce() else { continue };
-        let mut link = Link::new(stream, within);
-        if link.confirm_caller(key, &nonce) {
-            serve(&mut link);
-        }
-    }
 }

@@ -13,27 +13,12 @@ use guesthouse_kosm_bus_proto::{
     KOSM_FS_RING_DESC_OFF, KOSM_FS_SLOT_BYTES, KosmFsCtrlHeader, KosmFsNotifyDesc, KosmFsRepDesc,
     KosmFsReqDesc, KosmRingHdr, fs_notify_buf_offset, fs_slot_offset,
 };
-use std::ffi::{c_int, c_void};
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicU64, fence};
 use std::time::{Duration, Instant};
-
-const PROC_PIDLISTFDS: c_int = 1;
-const PROX_FDTYPE_PSHM: u32 = 3;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct ProcFdInfo {
-    proc_fd: i32,
-    proc_fdtype: u32,
-}
-
-unsafe extern "C" {
-    fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
-}
 
 pub(super) struct TempDir(PathBuf);
 
@@ -267,6 +252,7 @@ impl MappedFs {
         out
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn slice_bytes(&self) -> &[u8] {
         // SAFETY: `self.ptr` is mapped readable for `self.len` bytes.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
@@ -291,7 +277,13 @@ pub(super) fn build_mock_fsd(dir: &Path) -> PathBuf {
     let src = dir.join("mock_fsd.c");
     let bin = dir.join("mock_fsd");
     let code = r#"
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <fcntl.h>
+#else
 #include <libproc.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -377,6 +369,28 @@ int main(int argc, char **argv) {
     if (argc < 4 || strcmp(argv[1], "--shm") != 0) return 10;
 
     /* Enforce exact 5 open FDs matching guesthouse-fsd.c::service_pipes(true). */
+#ifdef __linux__
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) return 11;
+    int ok = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.') continue;
+        int fd = atoi(entry->d_name);
+        if (fd == dirfd(dir)) continue;
+        if (fd < 0 || fd > 4) return 12;
+        struct stat info;
+        if (fstat(fd, &info)) return 12;
+        if (fd <= 1 && !S_ISFIFO(info.st_mode)) return 12;
+        if (fd >= 3) {
+            int seals = fcntl(fd, F_GET_SEALS);
+            int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+            if (!S_ISREG(info.st_mode) || seals < 0 || (seals & required) != required) return 12;
+        }
+        ok |= 1 << fd;
+    }
+    closedir(dir);
+#else
     struct proc_fdinfo fds[6];
     int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, sizeof(fds));
     if (bytes != 5 * (int)sizeof(*fds)) return 11;
@@ -389,6 +403,7 @@ int main(int argc, char **argv) {
         else if (fds[i].proc_fd == 4 && fds[i].proc_fdtype == PROX_FDTYPE_PSHM) ok |= 16;
         else return 12;
     }
+#endif
     if (ok != 31) return 13;
 
     struct stat st, ctrl_st;
@@ -482,7 +497,7 @@ int main(int argc, char **argv) {
 }
 "#;
     std::fs::write(&src, code).expect("write mock_fsd.c");
-    let out = Command::new("/usr/bin/clang")
+    let out = Command::new(if cfg!(target_os = "macos") { "/usr/bin/clang" } else { "cc" })
         .args(["-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(&src)
         .arg("-o")
@@ -494,7 +509,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn pshm_fd_is_prox_fdtype_pshm_and_headers_initialized() {
+fn anonymous_shm_type_size_and_headers_initialized() {
     let dir = TempDir::new("pshm");
     let msix = MsixLog::new();
     let m = Arc::clone(&msix);
@@ -527,21 +542,7 @@ fn pshm_fd_is_prox_fdtype_pshm_and_headers_initialized() {
     assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
     assert_eq!(st.st_size as u64, KOSM_BUS_BAR4_FS_SIZE);
 
-    // Verify Darwin kernel classifies `fd` as PROX_FDTYPE_PSHM (required by guesthouse-fsd).
-    let mut infos = vec![ProcFdInfo::default(); 512];
-    let bytes = unsafe {
-        proc_pidinfo(
-            libc::getpid(),
-            PROC_PIDLISTFDS,
-            0,
-            infos.as_mut_ptr().cast(),
-            (infos.len() * size_of::<ProcFdInfo>()) as c_int,
-        )
-    };
-    assert!(bytes > 0);
-    let count = (bytes as usize) / size_of::<ProcFdInfo>();
-    let found = infos[..count].iter().find(|i| i.proc_fd == fd).expect("shm fd in fdtable");
-    assert_eq!(found.proc_fdtype, PROX_FDTYPE_PSHM, "FS SHM FD must be PROX_FDTYPE_PSHM");
+    crate::os_fd::validate_pshm_fd(fd, KOSM_BUS_BAR4_FS_SIZE).unwrap();
 
     let view = MappedFs::map(fd, KOSM_BUS_BAR4_FS_SIZE as usize);
     let ghfs = view.ghfs_hdr();

@@ -407,6 +407,7 @@ mod tests {
             memory_give_back: false,
             host_swap_mb: None,
             tso: false,
+            tso_choice: None,
             system_disk_virtio: false,
             pause_on_sleep: false,
             on_close: Default::default(),

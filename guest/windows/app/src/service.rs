@@ -1,387 +1,421 @@
-//! The Windows service that runs the agent as SYSTEM: agent-service.cs in Rust. It runs Guesthouse's
-//! own program beside it, `guesthouse-guest.exe agent`, and its own copy of the program as the agent
-//! where that isn't there or keeps failing. guest-tools.ps1 installs it as a copy of this program
-//! named for its bytes, `guesthouse-agent-<hash>.exe "DATA"`, so a new program goes through the same
-//! hand-over a new C# service did (handover.ps1).
+//! The Windows service `GuesthouseAgent`, which keeps the agent running for as long as this Windows is
+//! a VM of Guesthouse's, and has the broker for requests to the users' sessions. On a PC that starts
+//! the same Windows it runs neither.
 //!
-//! The agent runs only while the VM's virtio-serial controller is there ([`crate::controller`]). On a
-//! PC, as when the same Windows starts from its drive without the VM, there's no such device: the
-//! service then runs no agent and keeps no pipes, so nothing listens, and it only looks for the device
-//! again every few seconds. A controller whose driver isn't in yet still counts, and the agent then
-//! serves the network, which is how the app sends that driver.
+//! guest-tools.ps1 makes the service, with a copy of this program named for its bytes and the folder of
+//! the log as its command line. handover.ps1 first tries a new copy as a second service with a name of
+//! its own, which works as Windows ignores the name in the code for a service that has its process to
+//! itself.
 //!
-//! The agent ends itself, between requests, when its file has changed, and is started again at once.
-//! One that ends any other way is started again after a wait that grows while it keeps ending. The
-//! agent is in a job of its own, which ends it when the service goes, so no agent is left holding the
-//! port; what the agent starts leaves the job and runs on.
-//!
-//! It also keeps, while the controller is there, the pipes the agent reaches the users' sessions by
-//! ([`crate::broker`]), and tells the broker when a session comes to Windows' console.
+//! The host mends a guest through its agent, so nothing here may leave a guest without one: a fault in
+//! the broker doesn't stop the agent, an agent that ends is started again, and when the program itself
+//! doesn't run the service's own copy does its work ([`turns`]).
 
-use crate::broker::windows::Broker;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
+use crate::broker::append_log;
+use crate::broker::windows::{Broker, Log};
+use crate::stamp::now;
+use process::{Job, Process, owned, wide};
+use std::ffi::{OsStr, c_void};
+use std::io;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
-};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+use turns::{LOOK, Runs, Stamp, Turns};
+use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR, WAIT_FAILED};
 use windows_sys::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
     SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT};
+use windows_sys::core::PWSTR;
 
-/// The service's name, as guest-tools.ps1 installs it.
-pub const NAME: &str = "GuesthouseAgent";
-/// How often the service looks for the controller, and at a stopped agent.
-const LOOK: Duration = Duration::from_secs(3);
-/// An agent that ran this long before it ended has its wait start again from the shortest.
-const STEADY: Duration = Duration::from_secs(60);
-const MOST_WAIT: Duration = Duration::from_secs(60);
-const STOP_WAIT: Duration = Duration::from_secs(5);
-/// A program that ends this many times running, without a steady run between, gives way to the
-/// service's own copy, which runs already as the service: a guest whose program file is damaged, or
-/// taken away by a virus scanner, keeps an agent the host can mend it with.
-const PROGRAM_TRIES: u32 = 3;
+mod process;
+#[cfg(test)]
+mod tests;
+mod turns;
 
-/// What wakes the service's loop before its next look.
-enum Wake {
-    Stop,
-    Ended,
+const NAME: &str = "GuesthouseAgent";
+const LOG_NAME: &str = "agent-service.log";
+const AGENT_WORDS: &str = "agent --restart-on-change";
+/// How long an agent that was ended has to be gone.
+const AGENT_GONE: Duration = Duration::from_secs(5);
+/// How long Windows is told a start or a stop may take.
+const PATIENCE_MS: u32 = 15_000;
+
+/// Where the service finds its programs and writes its log. The programs come from its own folder
+/// alone, where only administrators write.
+struct Places {
+    /// The file this process runs from.
+    own: PathBuf,
+    folder: PathBuf,
+    data: PathBuf,
 }
 
-/// What the service's handler, which Windows calls on a thread of its own, reaches.
-struct Shared {
-    wake: Mutex<Sender<Wake>>,
-    broker: Broker,
-    status: OnceLock<usize>,
-}
+/// Set before Windows calls [`service_main`], which is given nothing else of ours.
+static PLACES: OnceLock<Places> = OnceLock::new();
+/// Set before Windows is given [`on_control`].
+static SERVICE: OnceLock<Service> = OnceLock::new();
 
-static SHARED: OnceLock<Shared> = OnceLock::new();
-static FOLDERS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-static WAKES: Mutex<Option<Receiver<Wake>>> = Mutex::new(None);
-
-/// Runs as the service: the command line names the folder its log goes in, and the agent is beside
-/// this program. Off the service manager it says so and ends.
+/// Runs as the service until Windows stops it. The first word is the folder of the log.
 pub fn run(args: &[String]) -> i32 {
-    let Some(program) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))
-    else {
+    let Some(places) = places(args.first()) else {
+        eprintln!("the folder of this program was not found");
         return 1;
     };
-    let data = args.first().map_or_else(|| program.clone(), PathBuf::from);
-    let _ = FOLDERS.set((program, data));
-    let mut name: Vec<u16> = NAME.encode_utf16().chain(Some(0)).collect();
+    let _ = PLACES.set(places);
+    let mut name = wide(OsStr::new(NAME));
     let table = [
         SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
-        SERVICE_TABLE_ENTRYW { lpServiceName: std::ptr::null_mut(), lpServiceProc: None },
+        SERVICE_TABLE_ENTRYW::default(),
     ];
-    // SAFETY: the table ends with an empty entry, and its name outlives the call, which returns once
-    // the service has stopped.
+    // SAFETY: the table ends in an empty entry, and it and the name outlive the call, which returns
+    // once the service has stopped.
     if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
-        eprintln!("this runs as the {NAME} service: {}", std::io::Error::last_os_error());
+        let why = io::Error::last_os_error();
+        eprintln!("this is the service {NAME}, which only Windows' service manager can start: {why}");
         return 1;
     }
     0
 }
 
-/// Windows' call once the service starts, on a thread of its own, which is the service's loop.
-unsafe extern "system" fn service_main(_count: u32, _args: *mut windows_sys::core::PWSTR) {
-    let Some((program, data)) = FOLDERS.get() else { return };
-    let log_file = data.join("agent-service.log");
-    let log: Arc<dyn Fn(&str) + Send + Sync> = {
-        let file = log_file.clone();
-        Arc::new(move |line: &str| {
-            crate::broker::append_log(&file, &format!("{} {line}", crate::stamp::now()))
-        })
-    };
-    let (wake, wakes) = channel();
-    let shared = SHARED.get_or_init(|| Shared {
-        wake: Mutex::new(wake),
-        broker: Broker::new(program.clone(), data.clone(), log.clone()),
-        status: OnceLock::new(),
-    });
-    *WAKES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wakes);
-    let name: Vec<u16> = NAME.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the name ends with a nul; the handler takes no context.
-    let status = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null()) };
-    if status.is_null() {
-        return;
-    }
-    let _ = shared.status.set(status as usize);
-    report(SERVICE_START_PENDING, 0);
-    let Some(wakes) = WAKES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
-    report(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE);
-    let mut service = Service::new(program, log, shared);
-    service.run(&wakes);
-    shared.broker.stop();
-    report(SERVICE_STOPPED, 0);
+fn places(data: Option<&String>) -> Option<Places> {
+    let own = std::env::current_exe().ok()?;
+    let folder = own.parent()?.to_path_buf();
+    let data = data.filter(|data| !data.is_empty()).map_or_else(|| folder.clone(), PathBuf::from);
+    Some(Places { own, folder, data })
 }
 
-/// Windows' word to the service: stop, shutdown, and a session that came to or left the console,
-/// which has the console's work done there, once until it leaves (the broker).
-unsafe extern "system" fn handler(
+/// How far the service has come. It only goes forward, so that a report from the control handler and
+/// one from the loop can't cross and have Windows take a stopping service for a running one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    New,
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+}
+
+struct Status {
+    stage: Stage,
+    /// Windows' handle for the reports, as a number; 0 until there is one.
+    handle: usize,
+}
+
+/// What the loop and the control handler share.
+struct Service {
+    status: Mutex<Status>,
+    /// Signalled once the service is to stop.
+    stop: OwnedHandle,
+    broker: Broker,
+    broker_failed: AtomicBool,
+    log: Log,
+}
+
+impl Service {
+    fn new(places: &Places) -> io::Result<Self> {
+        // SAFETY: an event with no name, not signalled, that stays signalled once it is.
+        let stop = owned(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+        let file = places.data.join(LOG_NAME);
+        // A line that can't be written must not end the service either.
+        let log: Log = Arc::new(move |line: &str| {
+            let _ = catch_unwind(|| append_log(&file, &format!("{} {line}", now())));
+        });
+        Ok(Self {
+            status: Mutex::new(Status { stage: Stage::New, handle: 0 }),
+            stop,
+            broker: Broker::new(places.folder.clone(), places.data.clone(), Arc::clone(&log)),
+            broker_failed: AtomicBool::new(false),
+            log,
+        })
+    }
+
+    fn log(&self, line: &str) {
+        (self.log)(line);
+    }
+
+    fn report(&self, stage: Stage) {
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        if stage <= status.stage {
+            return;
+        }
+        status.stage = stage;
+        let (state, accepted, patience) = match stage {
+            Stage::New => return,
+            Stage::Starting => (SERVICE_START_PENDING, 0, PATIENCE_MS),
+            Stage::Running => (
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE,
+                0,
+            ),
+            Stage::Stopping => (SERVICE_STOP_PENDING, 0, PATIENCE_MS),
+            Stage::Stopped => (SERVICE_STOPPED, 0, 0),
+        };
+        let report = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: accepted,
+            dwWin32ExitCode: NO_ERROR,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: patience,
+        };
+        if status.handle != 0 {
+            // SAFETY: the handle is the one Windows gave for this service, and is never closed.
+            unsafe { SetServiceStatus(status.handle as SERVICE_STATUS_HANDLE, &report) };
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).stage >= Stage::Stopping
+    }
+
+    fn ask_to_stop(&self) {
+        self.report(Stage::Stopping);
+        // SAFETY: the event is open for as long as the process.
+        unsafe { SetEvent(self.stop.as_raw_handle()) };
+    }
+
+    /// Has the broker do something. A fault of its would otherwise end the service, and the agent with
+    /// it, at every start anew.
+    fn with_broker(&self, work: impl FnOnce(&Broker)) {
+        let failed = catch_unwind(AssertUnwindSafe(|| work(&self.broker))).is_err();
+        if failed && !self.broker_failed.swap(true, Ordering::Relaxed) {
+            self.log("a fault in the broker: requests to the sessions may not work");
+        }
+    }
+}
+
+/// The service itself, on a thread Windows made. Ending the process without a report of a stop has
+/// Windows start the service again.
+unsafe extern "system" fn service_main(_count: u32, _words: *mut PWSTR) {
+    let Some(places) = PLACES.get() else { std::process::exit(1) };
+    let Ok(new) = Service::new(places) else { std::process::exit(1) };
+    let service = SERVICE.get_or_init(|| new);
+    let name = wide(OsStr::new(NAME));
+    // SAFETY: the name ends in a NUL, and what the handler uses is there from here on.
+    let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(on_control), null()) };
+    if handle.is_null() {
+        service.log(&format!("Windows took no control handler: {}", io::Error::last_os_error()));
+        std::process::exit(1);
+    }
+    service.status.lock().unwrap_or_else(PoisonError::into_inner).handle = handle as usize;
+    service.report(Stage::Starting);
+    service.log(&format!("the service started, process {}", std::process::id()));
+    let mut keeper = Keeper::new(places, service);
+    service.report(Stage::Running);
+    keeper.run();
+    service.with_broker(Broker::stop);
+    service.log("the service stopped");
+    service.report(Stage::Stopped);
+}
+
+/// Windows waits for this, so it only passes on what it is told.
+unsafe extern "system" fn on_control(
     control: u32,
     event: u32,
-    data: *mut std::ffi::c_void,
-    _context: *mut std::ffi::c_void,
+    data: *mut c_void,
+    _context: *mut c_void,
 ) -> u32 {
-    let Some(shared) = SHARED.get() else { return ERROR_CALL_NOT_IMPLEMENTED };
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            report(SERVICE_STOP_PENDING, 0);
-            let _ = shared.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(Wake::Stop);
-            NO_ERROR
+            if let Some(service) = SERVICE.get() {
+                service.ask_to_stop();
+            }
         }
         SERVICE_CONTROL_SESSIONCHANGE => {
-            if !data.is_null() {
-                // SAFETY: for a session change Windows passes a WTSSESSION_NOTIFICATION.
+            if let Some(service) = SERVICE.get()
+                && !data.is_null()
+            {
+                // SAFETY: with this control Windows gives this structure, for as long as the call.
                 let session = unsafe { (*data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId };
-                if event == WTS_CONSOLE_CONNECT {
-                    shared.broker.console_connected(session);
-                } else if event == WTS_CONSOLE_DISCONNECT {
-                    shared.broker.console_disconnected(session);
+                match event {
+                    WTS_CONSOLE_CONNECT => service.with_broker(|broker| broker.console_connected(session)),
+                    WTS_CONSOLE_DISCONNECT => {
+                        service.with_broker(|broker| broker.console_disconnected(session));
+                    }
+                    _ => {}
                 }
             }
-            NO_ERROR
         }
-        SERVICE_CONTROL_INTERROGATE => NO_ERROR,
-        _ => ERROR_CALL_NOT_IMPLEMENTED,
+        SERVICE_CONTROL_INTERROGATE => {}
+        _ => return ERROR_CALL_NOT_IMPLEMENTED,
     }
+    NO_ERROR
 }
 
-/// Tells Windows where the service is.
-fn report(state: SERVICE_STATUS_CURRENT_STATE, accepts: u32) {
-    let Some(status) = SHARED.get().and_then(|shared| shared.status.get()) else { return };
-    let pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
-    let report = SERVICE_STATUS {
-        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-        dwCurrentState: state,
-        dwControlsAccepted: accepts,
-        dwWin32ExitCode: NO_ERROR,
-        dwServiceSpecificExitCode: 0,
-        dwCheckPoint: u32::from(pending),
-        dwWaitHint: if pending { (STOP_WAIT.as_millis() * 3) as u32 } else { 0 },
-    };
-    // SAFETY: the handle is the one Windows gave for this service.
-    unsafe { SetServiceStatus(*status as SERVICE_STATUS_HANDLE, &report) };
+struct Agent {
+    process: Process,
+    runs: Runs,
+    since: Instant,
 }
 
-/// The agent the service runs, and what it knows of the ones before.
-struct Service<'a> {
-    /// This program, which is the service, as the agent when the other one doesn't run.
-    own_program: Option<PathBuf>,
-    agent_program: PathBuf,
-    folder: PathBuf,
-    log: Arc<dyn Fn(&str) + Send + Sync>,
-    shared: &'a Shared,
-    job: Job,
-    child: Option<Child>,
-    child_is_program: bool,
-    program_failures: u32,
-    /// The program's file when it gave way, so a new one the host sends is tried again.
-    failed_program: Option<Option<SystemTime>>,
+/// The service's loop, and what it keeps going.
+struct Keeper<'a> {
+    places: &'a Places,
+    service: &'a Service,
+    /// Guesthouse's program, which the agent is unless it doesn't work.
+    program: PathBuf,
+    job: Option<Job>,
+    agent: Option<Agent>,
+    turns: Turns,
+    /// No agent is started before this.
+    due: Instant,
+    /// Whether this is the VM, as far as Windows has said.
+    in_vm: Option<bool>,
+    asked: bool,
 }
 
-impl<'a> Service<'a> {
-    fn new(program: &Path, log: Arc<dyn Fn(&str) + Send + Sync>, shared: &'a Shared) -> Self {
-        Service {
-            own_program: std::env::current_exe().ok(),
-            agent_program: program.join(crate::PROGRAM),
-            folder: program.to_path_buf(),
-            log,
-            shared,
-            job: Job::new(),
-            child: None,
-            child_is_program: false,
-            program_failures: 0,
-            failed_program: None,
+impl<'a> Keeper<'a> {
+    fn new(places: &'a Places, service: &'a Service) -> Self {
+        let job = Job::new();
+        if let Err(why) = &job {
+            service.log(&format!("no job for the agent: {why}"));
+        }
+        Self {
+            places,
+            service,
+            program: places.folder.join(crate::PROGRAM),
+            job: job.ok(),
+            agent: None,
+            turns: Turns::default(),
+            due: Instant::now(),
+            in_vm: None,
+            asked: false,
         }
     }
 
-    fn run(&mut self, wakes: &Receiver<Wake>) {
-        let mut failures = 0u32;
-        let mut not_before = Instant::now();
-        let mut started = Instant::now();
-        let mut known = None;
-        (self.log)("service started");
-        loop {
-            let ended = self.child.as_mut().and_then(|child| child.try_wait().ok().flatten());
-            if let Some(status) = ended {
-                // An exit code Windows gives as unsigned, as a crash's is, reads as the C# read it.
-                let code = status.code().unwrap_or(-1);
-                let ran = started.elapsed();
-                self.child = None;
-                if self.child_is_program {
-                    self.program_failures =
-                        if code == 0 || ran > STEADY { 0 } else { self.program_failures + 1 };
+    /// Until the service is to stop. The agent is ended then, by the job at the latest, which goes with
+    /// this process.
+    fn run(&mut self) {
+        while !self.service.is_stopping() {
+            self.see_agent();
+            self.see_controller();
+            // The agent comes before the broker, as it matters more.
+            match self.in_vm {
+                Some(true) => {
+                    self.start_agent();
+                    self.service.with_broker(Broker::start);
                 }
-                if code == 0 {
-                    failures = 0;
-                    not_before = Instant::now();
-                    (self.log)("the agent ended for its new file");
-                } else {
-                    failures = if ran > STEADY { 1 } else { failures + 1 };
-                    let wait = MOST_WAIT.min(Duration::from_millis(1000 << failures.min(6)));
-                    not_before = Instant::now() + wait;
-                    (self.log)(&format!("the agent ended with {code}; again in {} s", wait.as_secs()));
+                Some(false) => {
+                    self.end_agent();
+                    self.service.with_broker(Broker::stop);
                 }
-            }
-            let here = crate::controller::here();
-            if here.is_some() && here != known {
-                (self.log)(if here == Some(true) {
-                    "the serial controller is here"
-                } else {
-                    "no serial controller: no agent"
-                });
-                known = here;
-            }
-            match here {
-                Some(true) => self.shared.broker.start(),
-                Some(false) => self.shared.broker.stop(),
                 None => {}
             }
-            if here == Some(false) && self.child.is_some() {
-                self.stop_agent();
-            } else if here == Some(true) && self.child.is_none() && Instant::now() >= not_before {
-                started = Instant::now();
-                self.start_agent();
-                // A program that can't start at all is tried again at once, until it gives way to
-                // the service's own.
-                if self.child.is_none() && self.child_is_program {
-                    self.program_failures += 1;
-                } else if self.child.is_none() {
-                    failures += 1;
-                    not_before = Instant::now() + MOST_WAIT;
-                }
-            }
-            match wakes.recv_timeout(LOOK) {
-                Ok(Wake::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(Wake::Ended) | Err(RecvTimeoutError::Timeout) => {}
-            }
+            self.wait();
         }
-        self.stop_agent();
-        (self.log)("service stopped");
+        self.end_agent();
+    }
+
+    /// Whether the agent has ended by itself, and when the next one starts.
+    fn see_agent(&mut self) {
+        let Some(agent) = &self.agent else { return };
+        let Some(code) = agent.process.ended() else { return };
+        let ran = agent.since.elapsed();
+        let wait = self.turns.ended(agent.runs, code, ran, stamp(&self.program));
+        self.service.log(&format!(
+            "the agent ended with {code} after {} s; the next start is in {} s",
+            ran.as_secs(),
+            wait.as_secs()
+        ));
+        self.agent = None;
+        self.due = Instant::now() + wait;
+    }
+
+    /// When Windows doesn't say, what it said before still holds.
+    fn see_controller(&mut self) {
+        let here = crate::controller::here();
+        let first = !std::mem::replace(&mut self.asked, true);
+        if here.is_some() && here != self.in_vm {
+            self.in_vm = here;
+            self.service.log(if here == Some(true) {
+                "the VM's serial controller is there"
+            } else {
+                "the VM's serial controller is not there: no agent runs"
+            });
+        } else if here.is_none() && first {
+            self.service.log("Windows did not say yet whether the VM's serial controller is there");
+        }
     }
 
     fn start_agent(&mut self) {
-        // Either ends itself when the program's file changes, or comes back, so a new one is tried.
-        let written = std::fs::metadata(&self.agent_program).ok().map(|file| file.modified().ok());
-        if self.program_failures >= PROGRAM_TRIES && self.failed_program.is_none() {
-            self.failed_program = Some(written.flatten());
+        if self.agent.is_some() || Instant::now() < self.due {
+            return;
         }
-        if self.program_failures >= PROGRAM_TRIES && self.failed_program != Some(written.flatten()) {
-            self.program_failures = 0;
-            self.failed_program = None;
-        }
-        self.child_is_program = written.is_some() && self.program_failures < PROGRAM_TRIES;
-        let program = match &self.own_program {
-            Some(own) if !self.child_is_program => own,
-            _ => &self.agent_program,
+        let runs = self.turns.pick(stamp(&self.program));
+        let (file, why) = match runs {
+            Runs::Program => (&self.program, ""),
+            Runs::OwnCopy => (&self.places.own, ", as guesthouse-guest.exe is not there or does not work"),
         };
-        let mut command = Command::new(program);
-        command.args(["agent", "--restart-on-change"]);
-        command.current_dir(&self.folder).creation_flags(CREATE_NO_WINDOW);
-        match command.spawn() {
-            Ok(child) => {
-                self.job.assign(&child);
-                watch(&child, &self.shared.wake);
-                (self.log)(&format!(
-                    "{} started, process {}",
-                    if self.child_is_program { "agent program" } else { "agent, the service's own copy," },
-                    child.id()
+        let name = file.file_name().unwrap_or_default().display();
+        match Process::start(file, AGENT_WORDS, &self.places.folder) {
+            Ok(process) => {
+                self.service.log(&format!("the agent started: {name}, process {}{why}", process.id));
+                if let Some(job) = &self.job
+                    && let Err(why) = job.hold(&process)
+                {
+                    self.service.log(&format!("the job did not take the agent: {why}"));
+                }
+                self.agent = Some(Agent { process, runs, since: Instant::now() });
+            }
+            Err(error) => {
+                let wait = self.turns.refused(runs);
+                self.due = Instant::now() + wait;
+                self.service.log(&format!(
+                    "the agent could not start: {name}: {error}; the next try is in {} s",
+                    wait.as_secs()
                 ));
-                self.child = Some(child);
             }
-            Err(why) => (self.log)(&format!("the agent could not start: {why}")),
         }
     }
 
-    fn stop_agent(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
-        if matches!(child.try_wait(), Ok(None)) {
-            if let Err(why) = child.kill() {
-                (self.log)(&format!("the agent could not be stopped: {why}"));
-                return;
+    /// Ends the agent there is. One that isn't gone in time is kept, for the next look to try again.
+    fn end_agent(&mut self) {
+        let Some(agent) = &self.agent else { return };
+        match agent.process.end(AGENT_GONE) {
+            Ok(()) => {
+                self.service.log("the agent was stopped");
+                self.agent = None;
+                self.due = Instant::now();
             }
-            let until = Instant::now() + STOP_WAIT;
-            while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        (self.log)("agent stopped");
-    }
-}
-
-/// Wakes the service's loop the moment the agent ends, by a handle of its own to the process.
-fn watch(child: &Child, wake: &Mutex<Sender<Wake>>) {
-    // SAFETY: a plain open of a process by its id, for waiting on it only.
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id()) };
-    if process.is_null() {
-        return;
-    }
-    let process = process as usize;
-    let wake = wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    std::thread::spawn(move || {
-        // SAFETY: the handle is this thread's own, closed here once the wait is over.
-        unsafe {
-            WaitForSingleObject(process as HANDLE, INFINITE);
-            CloseHandle(process as HANDLE);
-        }
-        let _ = wake.send(Wake::Ended);
-    });
-}
-
-/// A job that ends its process when the service's handle to it closes, as when the service ends,
-/// and that what the process starts leaves.
-struct Job(HANDLE);
-
-impl Job {
-    fn new() -> Self {
-        // SAFETY: an unnamed job with the default security; its limits are set before anything is in it.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !job.is_null() {
-                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                limits.BasicLimitInformation.LimitFlags =
-                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-            }
-            Job(job)
+            Err(why) => self.service.log(&format!("the agent could not be stopped: {why}")),
         }
     }
 
-    fn assign(&self, child: &Child) {
-        if !self.0.is_null() {
-            // SAFETY: both handles are open: the job's for the service's life, the child's while it is held.
-            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+    /// Until the next look: a while, or as soon as the agent ends, a start is due or the service is to
+    /// stop.
+    fn wait(&self) {
+        let mut handles = [self.service.stop.as_raw_handle(), null_mut()];
+        let mut count = 1;
+        let mut within = LOOK;
+        if let Some(agent) = &self.agent {
+            handles[1] = agent.process.handle();
+            count = 2;
+        } else if self.in_vm == Some(true) {
+            within = within.min(self.due.saturating_duration_since(Instant::now()));
+        }
+        // Rounded up, so it doesn't wake just before a start is due.
+        let milliseconds = within.as_millis() as u32 + 1;
+        // SAFETY: as many handles as said, all open during the call.
+        let woken = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, milliseconds) };
+        if woken == WAIT_FAILED {
+            std::thread::sleep(LOOK);
         }
     }
 }
 
-impl Drop for Job {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the job's handle, closed once; that ends what is still in it.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
+/// What the program's file is now, or `None` when there is none to be read.
+fn stamp(file: &Path) -> Option<Stamp> {
+    let about = std::fs::metadata(file).ok()?;
+    Some((about.modified().ok()?, about.len()))
 }

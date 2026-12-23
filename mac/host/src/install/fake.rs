@@ -229,6 +229,8 @@ impl Transport for FakeSite {
 pub struct FakeGuest {
     pub now: u64,
     pub helper_offline: bool,
+    /// The clipboard's helper is heard over its own port, when it is asked for there.
+    pub clipboard_answers: bool,
     /// What the guest says on its serial port, and from when.
     pub says: Vec<(u64, String)>,
     pub started: Vec<String>,
@@ -349,6 +351,10 @@ impl MachineControl for FakeGuest {
         } else {
             Ok(crate::guest_channel::WINDOWS_HELPER_VERSION)
         }
+    }
+
+    fn windows_clipboard(&mut self, _: &str) -> bool {
+        self.clipboard_answers
     }
 
     fn windows_virtio(

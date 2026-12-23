@@ -205,6 +205,50 @@ fn express_refuses_to_report_success_with_missing_driver_or_update_task() {
     fs::remove_dir_all(world.root).unwrap();
 }
 
+/// As a first logon said it whose Windows, driver and network were all up after the restart.
+#[test]
+fn express_takes_a_helper_whose_port_was_closed_as_it_went_in_and_tells_of_one_that_stays_closed() {
+    use driver_update::clipboard_parts::{record, words};
+    for (answers, said, version, failure) in [
+        (true, "clipboard-helper failed 0xportclosed-v8", 8, None),
+        (false, "clipboard-helper failed 0xportclosed-v8", 8, None),
+        // From a stick an older app made: which version it is stays unknown, whatever answers.
+        (true, "clipboard-helper failed 0xportclosed", 0, None),
+        // In as well, and an answer on the port does not settle what is left to check.
+        (true, "clipboard-helper failed 0xoldpolicy-v8", 8, None),
+        // One that is not in is no closed port, whatever answers.
+        (true, "clipboard-helper failed exit-1", 0, Some("tools_setup")),
+    ] {
+        let world = World::new("express-port");
+        let mut control = Control::quick(Guest::Windows);
+        control.real_pause_ms = 0;
+        control.clipboard_answers = answers;
+        for (_, line) in &mut control.says {
+            *line = line.replace("clipboard-helper ok ready", said);
+        }
+        let done =
+            run(&world, Guest::Windows, Source::Download, &mut control, false, Some(express_info(&world)));
+        assert_eq!(
+            done.failure.as_ref().and_then(|f| f.code.as_deref()),
+            failure,
+            "{said}: {:?}",
+            done.failure
+        );
+        if failure.is_none() {
+            let folder = world.machines.join("m");
+            let kept = record(&folder);
+            let old_policy = said.contains("0xoldpolicy");
+            assert_eq!((kept.helper, kept.helper_failed.is_none()), (answers, answers && !old_policy));
+            assert_eq!(kept.helper_version, version);
+            assert!(
+                words::failed(driver_update::clipboard_parts::Part::ClipboardHelper, "0xportclosed")
+                    .contains("keeps its port closed")
+            );
+        }
+        fs::remove_dir_all(world.root).unwrap();
+    }
+}
+
 #[test]
 fn express_repair_uses_only_the_latest_logon_and_preserves_a_confirmed_update_task_on_skip() {
     let world = World::new("express-repair");

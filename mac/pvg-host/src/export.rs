@@ -83,14 +83,19 @@ pub struct Show {
     pub wait: Option<(own::WaitEvent, u64)>,
 }
 
-/// Whether the zero-copy helper-owned IOSurface scanout path is enabled
-/// (`GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT`, default ON, `=0` opts out).
+/// Whether readers get the guest's own scanout buffer instead of a copy of it
+/// (`GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT=1`, off without it).
+///
+/// It saves a copy on the GPU per frame, and it can tear: a reader that holds such a slot keeps this
+/// process from handing it out again, but not the guest from drawing. The guest has the buffer back
+/// once its next frame is answered, which waits for no reader, and draws the next picture into the
+/// one still being read.
 pub(crate) fn zero_copy_scanout_enabled() -> bool {
     zero_copy_scanout_from_env(std::env::var("GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT").ok().as_deref())
 }
 
 fn zero_copy_scanout_from_env(val: Option<&str>) -> bool {
-    !matches!(val, Some("0"))
+    matches!(val, Some("1"))
 }
 
 /// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or

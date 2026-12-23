@@ -41,6 +41,35 @@ void ruxnwddm_alloc_unlisted(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 	al->link.Flink = al->link.Blink = NULL;
 }
 
+// The CPU target with this number (allocation.c), which cannot go until it is
+// dropped. A program that makes up a number finds nothing or its own.
+RUXNWDDM_ALLOCATION *ruxnwddm_cpu_target_hold(RUXNWDDM_ADAPTER *a, ULONG64 number)
+{
+	RUXNWDDM_ALLOCATION *found = NULL;
+	LIST_ENTRY *link;
+	KIRQL irql;
+
+	if (!number)
+		return NULL;
+	KeAcquireSpinLock(&a->allocs.lock, &irql);
+	for (link = a->allocs.live.Blink; link != &a->allocs.live; link = link->Blink) {
+		RUXNWDDM_ALLOCATION *al = CONTAINING_RECORD(link, RUXNWDDM_ALLOCATION, link);
+
+		if (al->cpu_target && al->info.surface_token == number) {
+			if (ExAcquireRundownProtection(&al->writers))
+				found = al;
+			break;
+		}
+	}
+	KeReleaseSpinLock(&a->allocs.lock, irql);
+	return found;
+}
+
+void ruxnwddm_cpu_target_drop(RUXNWDDM_ALLOCATION *al)
+{
+	ExReleaseRundownProtection(&al->writers);
+}
+
 // The surface's holder count is read without the surfaces' lock: a number
 // for a person to read, which may be a moment old. The surface itself
 // cannot go while the allocation is listed, as the allocation holds it.
@@ -63,7 +92,7 @@ void ruxnwddm_alloc_list_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_alloca
 		e->format = al->info.format;
 		e->width = al->info.width;
 		e->height = al->info.height;
-		e->surface_token = al->info.surface_token;
+		e->surface_token = (al->info.flags & RUXNWDDM_ALLOC_SURFACE) ? al->info.surface_token : 0;
 		e->surface_holders = al->surface ? (unsigned int)pvg_surface_holders(al->surface) : 0;
 		e->reserved = 0;
 	}

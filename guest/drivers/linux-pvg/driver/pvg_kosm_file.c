@@ -544,9 +544,11 @@ void pvg_kosm_file_close(struct drm_file *file)
 /* Regions. */
 
 /*
- * A SURFACE region: a pvg surface buffer of this file, told to the helper
- * now (not at its first show), announced by its id. The region holds the
- * buffer, and with it the mapping, until the helper has let go of it.
+ * A region over a pvg surface buffer of this file. SURFACE: the picture, told
+ * to the helper now (not at its first show) and announced by its id. GUEST:
+ * the buffer's pages as plain memory, a PAGES region to the helper, for what
+ * is no BGRA8 picture (a video frame's planes). The region holds the buffer,
+ * and with it the mapping or the pages, until the helper has let go of it.
  */
 static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
 			      struct drm_pvg_bypass_region *args, struct drm_file *file)
@@ -555,12 +557,16 @@ static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
 	struct kosm_k_region_new record = {};
 	struct pvg_kosm_region *region;
 	struct pvg_surface *surface;
+	const bool memory = args->kind == KOSM_REGION_GUEST;
 	struct drm_gem_object *obj;
 	int idx, ret;
 	u32 id;
 
 	if (args->size || args->pad || (args->flags & ~KOSM_REGION_IMPORTED))
 		return -EINVAL;
+	/* A helper from before PAGES regions (protocol 1.5) cannot take one. */
+	if (memory && (kosm->helper_version & 0xffff) < 5)
+		return -EOPNOTSUPP;
 	obj = drm_gem_object_lookup(file, args->handle);
 	if (!obj)
 		return -ENOENT;
@@ -573,7 +579,8 @@ static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
 		ret = -ENODEV;
 		goto err_put;
 	}
-	ret = pvg_surface_map(kosm->pvg, surface);
+	ret = memory ? pvg_kosm_surface_pieces(kosm->pvg, surface) :
+		       pvg_surface_map(kosm->pvg, surface);
 	drm_dev_exit(idx);
 	if (ret)
 		goto err_put;
@@ -609,14 +616,20 @@ static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
 	record.hdr = KOSM_HDR(KOSM_OP_K_REGION_NEW, KOSM_WORDS(record), ctx->index);
 	record.region = id;
 	record.serial = region->serial;
-	record.kind = KOSM_REGION_SURFACE;
 	record.flags = region->flags;
 	record.size = surface->bytes;
-	record.mapping_id = surface->id;
-	record.width = surface->width;
-	record.height = surface->height;
-	record.pitch = surface->pitch;
-	record.format = surface->format;
+	if (memory) {
+		record.kind = KOSM_REGION_PAGES;
+		record.where = kosm_u64_make(page_to_phys(surface->table_pages));
+		record.mapping_id = surface->table_count;
+	} else {
+		record.kind = KOSM_REGION_SURFACE;
+		record.mapping_id = surface->id;
+		record.width = surface->width;
+		record.height = surface->height;
+		record.pitch = surface->pitch;
+		record.format = surface->format;
+	}
 	ret = kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL);
 	if (ret) {
 		mutex_unlock(&ctx->lock);
@@ -651,12 +664,13 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 
 	if (!kosm || !ctx || kosm_ctx_gone(ctx))
 		return -ENODEV;
-	/* A SURFACE region comes with size 0 (the buffer's bytes go out). */
-	if (args->kind == KOSM_REGION_SURFACE)
+	/* A buffer's region comes with size 0 (the buffer's bytes go out). */
+	if (args->kind == KOSM_REGION_SURFACE ||
+	    (args->kind == KOSM_REGION_GUEST && args->handle))
 		return kosm_surface_region(drm, ctx, args, file);
 	if (!args->size || args->size % KOSM_HOST_PAGE || args->size > KOSM_REGION_MOST)
 		return -EINVAL;
-	if (args->kind != KOSM_REGION_GUEST || args->handle || args->pad)
+	if (args->kind != KOSM_REGION_GUEST || args->pad)
 		return -EINVAL;
 	if (args->flags & ~(KOSM_REGION_WRITE_COMBINED | KOSM_REGION_STREAMS))
 		return -EINVAL;

@@ -542,6 +542,16 @@ static SIZE_T APIENTRY calc_pso_size12(D3D12DDI_HDEVICE h,
 	return sizeof(UMD12_PIPELINE_STATE);
 }
 
+// The runtime takes one failure from this call, E_OUTOFMEMORY, and hands it to
+// the program. For any other it removes the device, as a test program saw, and
+// a program loses everything over one pipeline. So a pipeline that can't be
+// made is reported that way, and the log has the real error.
+static HRESULT pso_ret(HRESULT hr)
+{
+	umd12_ret("CreatePipelineState", hr);
+	return FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED ? E_OUTOFMEMORY : hr;
+}
+
 HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h,
 				     const D3D12DDIARG_CREATE_PIPELINE_STATE_0010 *args,
 				     D3D12DDI_HPIPELINESTATE hpso, D3D12DDI_HRTPIPELINESTATE hrt)
@@ -583,7 +593,7 @@ HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h,
 			umd12_log_compute_made(rs, cs);
 		if (SUCCEEDED(hr))
 			umd12_tr_pso_made(pso, rs, cs, NULL, NULL);
-		return umd12_ret("CreatePipelineState", hr);
+		return pso_ret(hr);
 	}
 
 	{
@@ -666,14 +676,16 @@ HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h,
 
 			if (FAILED(hr)) {
 				umd12_log_graphics_fail(hr, &gd, rs, stages);
-				if (umd12_standin_on())
+				// (no stand-in for conservative rasterization: it
+				// would leave pixels out unseen)
+				if (umd12_standin_on() && !gd.RasterizerState.ConservativeRaster)
 					hr = umd12_standin_graphics(dev, &gd, &pso->inner);
 			} else
 				umd12_log_graphics_made(rs, stages);
 			if (SUCCEEDED(hr))
 				umd12_tr_pso_made(pso, rs, NULL, &gd, stages);
 		}
-		return umd12_ret("CreatePipelineState", hr);
+		return pso_ret(hr);
 	}
 }
 

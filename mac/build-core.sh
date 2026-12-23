@@ -47,7 +47,7 @@ codesign --force --options runtime --entitlements Nightly/entitlements/guesthous
 cp "$cargo_target/$target/release/guesthouse-vmm" build/guesthouse-vmm
 chmod +x build/guesthouse-vmm
 codesign --force --options runtime --identifier com.ruxn.guesthouse.vmm \
-    --entitlements vmm/entitlements.plist --sign - build/guesthouse-vmm
+    --entitlements ../shared/vmm/entitlements.plist --sign - build/guesthouse-vmm
 rm -f build/guesthouse-kosm-helper
 cargo build --release --manifest-path ../Cargo.toml --target "$target" \
     -p guesthouse-kosm-bus-host --bin guesthouse-kosm-helper

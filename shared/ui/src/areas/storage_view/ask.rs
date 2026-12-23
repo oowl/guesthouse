@@ -8,7 +8,9 @@ use super::{THROWAWAY_TEXT, act, button};
 use crate::areas::PageCx;
 use crate::areas::devices::QuestionVm;
 use crate::areas::rows::question;
-use crate::areas::storage::{OfferedDriveVm, SnapshotsVm, StorageAction, StorageAsk, StorageField};
+use crate::areas::storage::{
+    OfferedDriveVm, SnapshotsVm, StartDriveVm, StorageAction, StorageAsk, StorageField,
+};
 use crate::components::{BtnKind, DivWhenExt, setting_row, toggle_switch};
 use crate::text_input::TextFieldId;
 use crate::view::reveal::Asked;
@@ -30,7 +32,9 @@ enum Tone {
 /// What has happened to the question `before`, now that it is `now`. One that is typed in is the same
 /// one, and one whose drives or cost have come is taller than it was.
 pub(crate) fn asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> Asked {
-    use StorageAsk::{AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk};
+    use StorageAsk::{
+        AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk, StartDrive, SwitchBackend,
+    };
     let Some(now) = now else { return Asked::Nothing };
     let Some(before) = before else { return Asked::Opened };
     let another = match (before, now) {
@@ -39,6 +43,8 @@ pub(crate) fn asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> As
         (GoBack { tag: a, .. }, GoBack { tag: b, .. }) => a != b,
         (DeleteSnapshot { tag: a, .. }, DeleteSnapshot { tag: b, .. }) => a != b,
         (AddDrive { offered: None }, AddDrive { offered: Some(_) })
+        | (StartDrive { offered: None }, StartDrive { offered: Some(_) })
+        | (SwitchBackend { cost: None, .. }, SwitchBackend { cost: Some(_), .. })
         | (Duplicate { cost: None, .. }, Duplicate { cost: Some(_), .. }) => return Asked::Grown,
         _ => discriminant(before) != discriminant(now),
     };
@@ -176,13 +182,41 @@ fn offered_rows(n: usize, drive: &OfferedDriveVm, cx: &PageCx) -> Vec<Div> {
     rows
 }
 
+/// The drives a machine can start from, each whole.
+pub(super) fn start_drive(offered: Option<&[StartDriveVm]>, cx: &PageCx) -> Div {
+    let said = |words: &str| vec![setting_row(words, "", div().into_any_element(), cx.p)];
+    let rows = match offered {
+        None => said("Looking at this PC's drives"),
+        Some([]) => said("No drive found"),
+        Some(list) => list.iter().enumerate().map(|(n, drive)| start_drive_row(n, drive, cx)).collect(),
+    };
+    let body = "A whole drive of this PC with a Windows on it, which the machine then starts from and writes \
+                to. The disk image stays as it is, and the machine can go back to it.";
+    frame("Start from a Drive", body, Tone::Plain, cx).child(held(rows)).child(answers(cx, []))
+}
+
+fn start_drive_row(n: usize, drive: &StartDriveVm, cx: &PageCx) -> Div {
+    let (label, can, action) = if drive.needs_access {
+        ("Give Access", true, StorageAction::GiveStartDriveAccess(drive.id.clone()))
+    } else {
+        ("Choose", drive.can_pick, StorageAction::PickStartDrive(drive.id.clone()))
+    };
+    let pick = button(cx, format!("st-pick-start-{n}"), label, BtnKind::Secondary, can, action);
+    setting_row(&drive.title, &drive.subtitle, pick, cx.p)
+}
+
 /// The one step that needs root, with its command to copy.
 pub(super) fn drive_access(body: &str, command: &str, cx: &PageCx) -> Div {
+    step("One Step Needs Root", body, command, cx)
+}
+
+/// Something to do outside the app, with what to copy for it.
+pub(super) fn step(title: &str, body: &str, copy: &str, cx: &PageCx) -> Div {
     let vm = QuestionVm {
         id: "st-access".to_owned(),
-        title: "One Step Needs Root".to_owned(),
+        title: title.to_owned(),
         body: body.to_owned(),
-        block: Some(command.to_owned()),
+        block: Some(copy.to_owned()),
         confirm: None,
     };
     cx.reveal.watch(question(cx, &vm, act(StorageAction::Cancel), act(StorageAction::Cancel), None))
@@ -209,6 +243,17 @@ pub(super) fn yes_no(title: &str, body: &str, yes: &str, cx: &PageCx) -> Div {
         confirm: Some((yes.to_owned(), true)),
     };
     cx.reveal.watch(question(cx, &vm, act(StorageAction::Confirm), act(StorageAction::Cancel), None))
+}
+
+/// Switch to the native backend, or to QEMU, once it is known what that takes.
+pub(super) fn switch_backend(native: bool, cost: Option<&str>, cx: &PageCx) -> Div {
+    let title = if native { "Switch to the Native Backend?" } else { "Switch to QEMU?" };
+    let body = cost.unwrap_or("Looking at its disks");
+    let ok = cost.is_some();
+    frame(title, body, Tone::Plain, cx).child(answers(
+        cx,
+        [button(cx, "st-ask-switch", "Switch", BtnKind::Primary, ok, StorageAction::Confirm)],
+    ))
 }
 
 pub(super) fn duplicate(

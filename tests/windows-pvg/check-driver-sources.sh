@@ -13,6 +13,9 @@
 #
 # 4. Shared heaps respect alignment, retirement, pressure and pool limits.
 #
+# 5. A Direct3D 12 command allocator's GPU heap grows, and running out of
+#    memory fails the list without writing over recorded commands.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -113,6 +116,14 @@ done
 c++ -std=c++17 -Wall -Wextra -Werror -I "$drv/ruxnwddm" \
 	"$root/tests/windows-pvg/compose-client.cpp" -o "$work/compose-client"
 "$work/compose-client"
+
+# A command allocator's GPU heap, from DXMT's patches.
+mkdir -p "$work/dxmt"
+(cd "$work/dxmt" && git init -q . && git apply --include=src/d3d12/d3d12_gpu_heap.hpp \
+	"$drv/dxmt-win/patches/dxmt-f9bff57/16.diff")
+c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -I "$work/dxmt/src/d3d12" \
+	"$root/tests/windows-pvg/gpu-heap.cpp" -o "$work/gpu-heap"
+"$work/gpu-heap"
 
 [ "$fail" = 0 ] && echo "ok"
 exit "$fail"

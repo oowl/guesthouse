@@ -7,8 +7,8 @@
 //!   and has the screen fill a monitor ([`Showing`]), whether it opens or was open.
 //! - [`is_open`] and [`ask_to_close`] go by the screen's mark ([`open_mark`]), a lock the screen holds
 //!   for as long as it runs, with its process id in it.
-//! - [`thumbnail_file`] is where the screen leaves a picture of the guest's screen, every 30 s and as
-//!   it closes, for the library to show.
+//! - [`thumbnail_file`] is where the screen and the app windows leave a picture of the guest's screen, every 30 s
+//!   while it changes, for the library to show.
 //! - [`probe_hdr`] asks a screen process whether this desktop shows HDR, and
 //!   [`monitors::probe_monitors`] what its monitors are and how fast each refreshes.
 //! - [`keys`] are the screen's keys, for a front end to name in its settings.

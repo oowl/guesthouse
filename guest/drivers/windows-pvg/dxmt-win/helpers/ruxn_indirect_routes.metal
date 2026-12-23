@@ -192,7 +192,8 @@ struct SpreadParams {
 // Tessellation on Metal 4 Object+Mesh pipelines (route 4). Record: [0, 8) the
 // object shader's DXMT_DRAW_DYNAMIC_IB_ARGUMENTS, [8, 11) the
 // MTLDispatchThreadgroupsIndirectArguments for drawMeshThreadgroupsWithIndirectBuffer.
-// params: a0 control points, a1 patches per object threadgroup.
+// params: a0 control points, a1 patches per object threadgroup, a2 a word for
+// [11], which conservative rasterization has a use for (STRIP_WORD below).
 [[kernel]] void ruxn_indirect_ts_mesh(device const uint *args [[buffer(0)]], device const uint *count [[buffer(1)]],
                                         constant RouteParams &p [[buffer(2)]], device uint *out [[buffer(3)]],
                                         uint i [[thread_position_in_grid]]) {
@@ -208,4 +209,85 @@ struct SpreadParams {
   r[8] = groups;
   r[9] = d.instances;
   r[10] = groups ? 1 : 0;
+  r[11] = p.a2;
+}
+
+// Conservative rasterization of indexed triangle strips with cuts. An
+// object group has 30 indices and the two after them. It needs the number of
+// triangles before it in the draw, and whether an odd number of indices since
+// the last cut are. This writes both for every group, so that no group has to
+// read all the indices before its own.
+//
+// One threadgroup per draw. It goes through the indices once, a group per
+// thread at a time. draws: a record per draw that begins with the draw
+// arguments (write_draw_arguments). Its word STRIP_WORD gets where the draw's
+// entries begin in table, plus one. A draw of at most params.scan indices
+// keeps 0 there and is left to the object function's own search. One whose
+// entries don't fit params.share draws nothing.
+constant uint STRIP_GROUP = 30;
+constant uint STRIP_WORD = 11;
+
+struct StripParams {
+  uint record_words;  // words from one draw to the next in draws, or 0: one draw, which is only read
+  uint share;         // entries of table for each draw
+  uint scan;
+  uint wide;          // 1: 32 bit indices, else 16 bit
+};
+
+static bool strip_cut(device const ushort *indices, uint wide, uint i) {
+  return wide ? as_type<uint>(ushort2(indices[2 * i], indices[2 * i + 1])) == 0xffffffff : indices[i] == 0xffff;
+}
+
+[[kernel]] void ruxn_strip_table(device uint *draws [[buffer(0)]], device uint *table [[buffer(1)]],
+                                 constant StripParams &p [[buffer(2)]], device const ushort *indices [[buffer(3)]],
+                                 uint draw [[threadgroup_position_in_grid]],
+                                 uint simd [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+  if (simd)
+    return;
+  device uint *r = draws + draw * p.record_words;
+  uint count = r[0], start = r[2];
+  uint groups = count / STRIP_GROUP + (count % STRIP_GROUP ? 1 : 0);
+  if (count <= p.scan)
+    return;
+  if (groups > p.share) {
+    if (lane == 0 && p.record_words)
+      r[0] = r[1] = r[8] = r[9] = r[10] = 0;
+    return;
+  }
+  device uint *out = table + draw * p.share;
+  uint run_start = 0;  // the index after the last cut before this step's groups
+  uint triangles = 0;  // that end before them
+  for (uint base = 0; base < groups; base += lanes) {
+    uint group = base + lane;
+    uint first = group * STRIP_GROUP;
+    uint here = group < groups ? min(count - first, STRIP_GROUP) : 0;
+    uint cuts = 0;
+    for (uint i = 0; i < here; i++)
+      cuts |= uint(strip_cut(indices, p.wide, start + first + i)) << i;
+    // where the strip begins that this group's first index is in
+    uint after = first + 32 - clz(cuts);
+    uint with_cuts = uint(simd_vote::vote_t(simd_ballot(cuts != 0)));
+    uint before = with_cuts & ((1u << lane) - 1);
+    uint from = simd_shuffle(after, before ? 31 - clz(before) : 0);
+    uint begin = before ? from : run_start;
+    // every index from the third of a strip on ends a triangle
+    uint length = first - begin, ends = 0, early = 0;
+    for (uint i = 0; i < here; i++) {
+      length = (cuts >> i & 1) ? 0 : length + 1;
+      ends += length >= 3;
+      if (i == 1)
+        early = ends;
+    }
+    if (here == 1)
+      early = ends;
+    uint number = triangles + simd_prefix_exclusive_sum(ends) + early;
+    if (here)
+      out[group] = (number & 0x7fffffff) | (first - begin) << 31;
+    triangles += simd_sum(ends);
+    if (with_cuts)
+      run_start = simd_shuffle(after, 31 - clz(with_cuts));
+  }
+  if (lane == 0 && p.record_words)
+    r[STRIP_WORD] = draw * p.share + 1;
 }

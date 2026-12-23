@@ -10,12 +10,14 @@ on:
     paths:
       - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
+      - guest/drivers/linux-kosm-bus/**
       - .github/workflows/linux-pvg.yml
   push:
     branches: [main]
     paths:
       - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
+      - guest/drivers/linux-kosm-bus/**
       - .github/workflows/linux-pvg.yml
 
 permissions:
@@ -58,6 +60,8 @@ jobs:
           src=/usr/src/pvg-$version
           mkdir -p "$src"
           cp -RL guest/drivers/linux-pvg/driver guest/drivers/linux-pvg/uapi "$src/"
+          cp -RL guest/drivers/linux-kosm-bus "$src/bus"
+          cp guest/drivers/linux-pvg/package/dkms/Kbuild "$src/"
           sed "s|@VERSION@|$version|" guest/drivers/linux-pvg/package/dkms/dkms.conf > "$src/dkms.conf"
           dkms add -m pvg -v "$version"
           dkms build -m pvg -v "$version" -k "$KERNEL" || {

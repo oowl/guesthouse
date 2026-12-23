@@ -6,8 +6,8 @@
 //! points to a host loopback stub resolver.
 
 use super::NetEngine;
-use super::kqueue::{TAG_TCP_CONN, make_tag};
 use super::sockets::{TcpTarget, open_tcp_client};
+use super::tags::{TAG_TCP_CONN, make_tag};
 use crate::net::egress::{DNS_HEADER_LEN, MAX_DNS_MESSAGE_LEN, validate_dns_query, validate_dns_response};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use std::collections::VecDeque;
@@ -115,7 +115,7 @@ impl NetEngine {
                 SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),
                 SocketAddr::V6(v6) => TcpTarget::V6(*v6.ip(), v6.port()),
             };
-            match open_tcp_client(target) {
+            match open_tcp_client(target, self.reach.interface()) {
                 Ok((host_fd, connecting)) => {
                     let reg = if connecting {
                         self.kq.add_write(host_fd.as_raw_fd(), tag)
@@ -132,7 +132,8 @@ impl NetEngine {
                     conn.read_armed = !connecting;
                     progress = true;
                 }
-                Err(_) => {
+                Err(err) => {
+                    self.note_if_cut(&err);
                     self.abort_and_remove_tcp_conn(id);
                     return true;
                 }
@@ -148,7 +149,7 @@ impl NetEngine {
             while !filter.c2s_out.is_empty() {
                 let (head, _) = filter.c2s_out.as_slices();
                 // SAFETY: `fd` is a valid non-blocking TCP socket with SO_NOSIGPIPE.
-                let n = unsafe { libc::send(fd, head.as_ptr().cast(), head.len(), 0) };
+                let n = unsafe { libc::send(fd, head.as_ptr().cast(), head.len(), crate::shm::SEND_FLAGS) };
                 if n > 0 {
                     filter.c2s_out.drain(..n as usize);
                     progress = true;

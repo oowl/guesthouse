@@ -532,6 +532,7 @@ extern BOOLEAN NTAPI KeSetTimerEx(PKTIMER Timer, LARGE_INTEGER DueTime,
 extern BOOLEAN NTAPI KeCancelTimer(PKTIMER Timer);
 extern VOID NTAPI KeFlushQueuedDpcs(VOID);
 extern ULONGLONG NTAPI KeQueryInterruptTime(VOID);
+extern LARGE_INTEGER NTAPI KeQueryPerformanceCounter(_Out_opt_ PLARGE_INTEGER PerformanceFrequency);
 extern PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT DeviceObject);
 extern VOID NTAPI ObDereferenceObject(PVOID Object);
 extern PIRP NTAPI IoAllocateIrp(SCHAR StackSize, BOOLEAN ChargeQuota);

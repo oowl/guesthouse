@@ -19,16 +19,22 @@
 # with the guest's own Vulkan loader, which reads FEX's host environment,
 # not the program's, where a FEX AppConfig may name a driver (HostEnv
 # VK_DRIVER_FILES=...). FEX_HOSTENV names Kosmodrom's there too; FEX takes
-# it over the AppConfig's.
+# it over the AppConfig's. Both have the x86-64 file as well where there is
+# one, for an x86-64 program with a Vulkan loader of its own.
 icd=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+icd_x86=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json
 if [ $# = 0 ]; then
 	echo "usage: guesthouse-kosm PROGRAM [ARGUMENT...]" >&2
 	exit 2
 fi
 for state in /sys/bus/pci/drivers/pvg/*/kosm; do
 	if [ "$(cat "$state" 2>/dev/null)" = up ] && [ -f "$icd" ]; then
-		VK_DRIVER_FILES=$icd
-		FEX_HOSTENV=VK_DRIVER_FILES=$icd
+		if [ -f "$icd_x86" ]; then
+			VK_DRIVER_FILES="$icd_x86:$icd"
+		else
+			VK_DRIVER_FILES=$icd
+		fi
+		FEX_HOSTENV="VK_DRIVER_FILES=$VK_DRIVER_FILES"
 		export VK_DRIVER_FILES FEX_HOSTENV
 		break
 	fi

@@ -107,6 +107,9 @@ fn a_body_with_no_list_says_why_and_one_with_a_list_says_nothing() {
         assert_eq!(placeholder(listed, name), None);
     }
     assert!(off_note(name).contains("The full list shows when the machine runs."));
+    // Windows was not asked, so nothing is said of its Start menu.
+    let restart = restart_and_none(name);
+    assert!(restart.contains("Restart it") && !restart.contains("Start menu"), "{restart}");
 }
 
 #[test]

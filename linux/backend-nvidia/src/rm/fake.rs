@@ -338,7 +338,7 @@ impl Rm for FakeRm {
                 return Ok(status);
             }
         }
-        if class == super::classes::MEMORY_LOCAL_USER {
+        if matches!(class, super::classes::MEMORY_LOCAL_USER | super::classes::MEMORY_SYSTEM) {
             let size = u64::from_le_bytes(params[0x40..0x48].try_into().expect("eight bytes"));
             let rounded = size.next_multiple_of(self.round_memory_to);
             params[0x40..0x48].copy_from_slice(&rounded.to_le_bytes());

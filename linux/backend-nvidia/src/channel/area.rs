@@ -9,22 +9,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub struct Area {
     start: *mut u8,
     size: usize,
+    mapped_size: usize,
 }
 
 impl Area {
     pub fn new(size: usize) -> io::Result<Self> {
+        let mapped_size = crate::host_pages::mapped_size(size)?;
         let protection = libc::PROT_READ | libc::PROT_WRITE;
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
         // SAFETY: a fresh anonymous mapping at an address the kernel picks disturbs nothing.
-        let start = unsafe { libc::mmap(ptr::null_mut(), size, protection, flags, -1, 0) };
+        let start = unsafe { libc::mmap(ptr::null_mut(), mapped_size, protection, flags, -1, 0) };
         if start == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { start: start.cast(), size })
+        Ok(Self { start: start.cast(), size, mapped_size })
     }
 
     pub fn host_address(&self) -> u64 {
         self.start as u64
+    }
+
+    /// Register whole Linux pages with the RM, while keeping GPU maps at the requested length.
+    pub(crate) fn mapped_size(&self) -> u64 {
+        self.mapped_size as u64
     }
 
     pub fn size(&self) -> usize {
@@ -32,7 +39,10 @@ impl Area {
     }
 
     fn word(&self, at: usize) -> &AtomicU32 {
-        assert!(at + 4 <= self.size && at.is_multiple_of(4), "{at:#x} is not a word in this area");
+        assert!(
+            at.checked_add(4).is_some_and(|end| end <= self.size) && at.is_multiple_of(4),
+            "{at:#x} is not a word in this area"
+        );
         // SAFETY: the assert keeps it inside the mapping and aligned, and the mapping outlives &self.
         unsafe { AtomicU32::from_ptr(self.start.add(at).cast()) }
     }
@@ -66,7 +76,7 @@ impl Area {
 impl Drop for Area {
     fn drop(&mut self) {
         // SAFETY: this is the mapping made in `new`, and no reference outlives self.
-        unsafe { libc::munmap(self.start.cast(), self.size) };
+        unsafe { libc::munmap(self.start.cast(), self.mapped_size) };
     }
 }
 

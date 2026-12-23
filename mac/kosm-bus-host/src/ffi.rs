@@ -505,7 +505,7 @@ pub unsafe extern "C" fn kosm_bus_host_list_slices(
     .unwrap_or(0)
 }
 
-/// Enumerates doorbell notification write-end FDs. If `out` is NULL, returns total
+/// Enumerates doorbell FDs (Linux eventfds or macOS pipe write ends). If `out` is NULL, returns total
 /// doorbell count; otherwise writes up to `max_count` entries and returns the count written.
 ///
 /// # Safety

@@ -153,6 +153,7 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         firmware_vars: "/vm/vars.fd".into(),
         stick: None,
         manual_linux: false,
+        disk_first: false,
         installer: None,
         disc: None,
         answer_disc: None,

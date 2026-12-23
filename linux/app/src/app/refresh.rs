@@ -63,7 +63,7 @@ pub struct Report {
     pub saved: Vec<Machine>,
     pub vm_running: bool,
     /// Throwaway copies that had run and stopped, and were deleted as they were made to be.
-    pub deleted: Vec<String>,
+    pub deleted: Vec<guesthouse_app_core::throwaway::Finished>,
     /// Each picture written since the last look: when, and its PNG.
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
     /// This PC's memory, all of it and what is available, in bytes.

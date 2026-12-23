@@ -167,7 +167,11 @@ pub fn read_check(said: &str) -> Check {
 pub fn check_script(version: &str, encoder: &str, from: &[String]) -> String {
     format!(
         "{narrow}\
-         $take = @('C:\\Program Files\\Guesthouse\\idd\\take-over-display.ps1','C:\\gpupv\\idd\\take-over-display.ps1') | Where-Object {{ Test-Path -LiteralPath $_ }} | Select-Object -First 1\n\
+         $take = $null\n\
+         foreach ($takeIn in 'C:\\Program Files\\Guesthouse', 'C:\\gpupv') {{\n\
+         \x20   $takeFile = \"$takeIn\\idd\\take-over-display.ps1\"\n\
+         \x20   if (-not $take -and (Test-Path -LiteralPath $takeFile)) {{ $take = $takeFile }}\n\
+         }}\n\
          if ($take -and -not (Select-String -LiteralPath $take -Quiet -SimpleMatch {mark})) {{ '{OLD_TAKE_OVER}'; return }}\n\
          $note = Join-Path {folder} 'installed.txt'\n\
          $have = if (Test-Path -LiteralPath $note) {{ (Get-Content -LiteralPath $note -Raw).Trim() }} else {{ '' }}\n\

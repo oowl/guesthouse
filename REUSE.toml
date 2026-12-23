@@ -142,40 +142,6 @@ SPDX-License-Identifier = "GPL-2.0-or-later"
 
 [[annotations]]
 path = [
-  "guest/windows/guest-tools.ps1",
-  "guest/windows/session.ps1",
-  "guest/windows/handover.ps1",
-  "guest/windows/helper-link.ps1",
-  "guest/windows/uninstall.ps1",
-  "guest/windows/window-size-ask.ps1",
-  "guest/windows/guest-rights.ps1",
-  "guest/windows/serial-driver.ps1",
-  "guest/windows/setup.ps1",
-  "guest/windows/clipboard-ask.ps1",
-  "guest/windows/console.ps1",
-  "guest/windows/helper-stop.ps1",
-  "guest/windows/recipe-start.ps1",
-  "guest/windows/check.ps1",
-  "guest/windows/share-start.ps1",
-  "guest/windows/setmode.ps1",
-  "guest/windows/lean-start.ps1",
-  "guest/windows/SetupComplete.cmd",
-  "guest/windows/api-check.ps1",
-  "guest/windows/recipe-run.ps1",
-  "guest/windows/amd-package.ps1",
-  "guest/windows/display-remove.ps1",
-  "guest/windows/display.ps1",
-  "guest/windows/finish.ps1",
-  "guest/windows/gpu-identity.ps1",
-  "guest/windows/ssh.ps1",
-  "linux/app-core/data/apply-display.ps1",
-]
-precedence = "override"
-SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
-SPDX-License-Identifier = "GPL-2.0-or-later"
-
-[[annotations]]
-path = [
   "guest/linux/guest/**",
   "guest/linux/kapi/**",
   "windows/host/guest/linux/ghkms/**",

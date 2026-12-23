@@ -114,9 +114,9 @@ static volatile LONG cache_hits;
 static volatile LONG cache_misses;
 
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
-// Raise this and the key schema whenever translation changes. Version 4
-// keeps all declared DXIL vertex and pixel input components.
-#define AIR_CACHE_VERSION	4u
+// Raise this and the key schema whenever translation changes. Version 5
+// orders Direct3D 12's rasterizer ordered views.
+#define AIR_CACHE_VERSION	6u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
 
 static void ensure_cache_dir(void)
@@ -512,6 +512,24 @@ static bool hash_compile_args(struct wm_sha256 *ctx, struct SM50_SHADER_COMPILAT
 			HASH_U32(ctx, d->max_potential_tess_factor);
 			break;
 		}
+		case SM50_SHADER_CONSERVATIVE_RASTER: {
+			const struct SM50_SHADER_CONSERVATIVE_RASTER_DATA *d =
+				(const struct SM50_SHADER_CONSERVATIVE_RASTER_DATA *)cur;
+			const struct wm_shader_wrap *stages[2] = { from_sm50_ptr64(d->geometry_shader),
+								   from_sm50_ptr64(d->pixel_shader) };
+			int i;
+
+			HASH_U32(ctx, d->sample_count);
+			HASH_U8(ctx, d->depth_clip ? 1 : 0);
+			for (i = 0; i < 2; i++) {
+				HASH_U8(ctx, stages[i] ? 1 : 0);
+				if (!stages[i])
+					continue;
+				sha256_update(ctx, stages[i]->dxbc_sha, sizeof(stages[i]->dxbc_sha));
+				HASH_U64(ctx, stages[i]->dxbc_size);
+			}
+			break;
+		}
 		case SM50_SHADER_ROOT_SIGNATURE:
 		case SM50_SHADER_ROOT_SIGNATURE2: {
 			const struct SM50_SHADER_ROOT_SIGNATURE_DATA *d =
@@ -536,7 +554,7 @@ static bool hash_compile_key(const char *tag, const struct wm_shader_wrap *s1,
 			     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 			     const char *fn, char key_hex[33])
 {
-	static const char schema[] = "ruxn-air-cache-v4";	// with AIR_CACHE_VERSION
+	static const char schema[] = "ruxn-air-cache-v6";	// with AIR_CACHE_VERSION
 	struct wm_sha256 ctx;
 	uint8_t digest[32];
 	uint32_t fn_len;

@@ -24,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// In the machine's folder: the version of NVIDIA's driver in its guest's host driver store.
+/// In the folder of the machine's Windows: the version of NVIDIA's driver in its guest's host driver store.
 pub const RECORD_FILE: &str = "guest-driver-version";
 /// The folder the driver is in on the disc, as on the install disc.
 pub const DISC_FOLDER: &str = "nvidia";
@@ -38,7 +38,7 @@ pub fn offered_version_in(folder: &Path) -> Option<String> {
 }
 
 pub fn record_file(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join(RECORD_FILE)
+    machine.windows_folder(context).join(RECORD_FILE)
 }
 
 /// The version noted for the disk the machine's next run starts from. A throwaway's runs start from its

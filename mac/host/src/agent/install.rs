@@ -88,8 +88,54 @@ impl InstallSlot {
 }
 
 const FAKE_DISK_GB: u64 = 1;
+/// Homebrew's QEMU keeps its firmware here; the last fallback for unsigned builds.
+const HOMEBREW_FIRMWARE: &str = "/opt/homebrew/share/qemu";
 /// The system's tar, which reads ISO 9660 images and xz-packed archives.
 const TAR: &str = "/usr/bin/tar";
+
+/// Folders to search for ARM64 UEFI firmware (`edk2-aarch64-code.fd` + vars) during an install.
+/// Signed builds stay strictly inside their own app bundle; unsigned builds also check beside
+/// configured VMM/QEMU paths, `GUESTHOUSE_FIRMWARE_DIR`, the lab folder and Homebrew's folder.
+fn install_firmware_dirs(
+    config: &super::Config,
+    tools: &Tools,
+    exe: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if config.signed {
+        if let Some(vmm) = config.native_vmm.as_deref() {
+            dirs.extend(tools::bundle_firmware_dirs(vmm));
+        }
+        if let Some(exe) = exe {
+            dirs.extend(tools::bundle_firmware_dirs(exe));
+        }
+        if let Some(qemu) = config.qemu.as_deref() {
+            dirs.extend(tools::bundle_firmware_dirs(qemu));
+        }
+    } else {
+        if let Some(vmm) = config.native_vmm.as_deref() {
+            dirs.extend(tools::firmware_dirs_of(vmm));
+        }
+        if let Some(exe) = exe {
+            dirs.extend(tools::bundle_firmware_dirs(exe));
+        }
+        let mut qemus: Vec<PathBuf> = tools.qemu.iter().map(PathBuf::from).collect();
+        qemus.extend(config.qemu.clone());
+        qemus.extend(
+            tools::locate(Tool::PvgQemu, &Places::on_this_mac(Tool::PvgQemu, None, None, false))
+                .ok()
+                .map(|found| found.path),
+        );
+        dirs.extend(qemus.iter().flat_map(|q| firmware_dirs_of(q)));
+        dirs.extend(config.install.firmware_dir.clone());
+        dirs.extend(home.and_then(crate::lab::firmware_dir));
+        dirs.push(PathBuf::from(HOMEBREW_FIRMWARE));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
+}
 
 /// The Mac's side of the steps, with the agent's machines behind it.
 struct AgentControl {
@@ -138,6 +184,12 @@ impl MachineControl for AgentControl {
             return Err("Unexpected guest on the Tools channel.".into());
         }
         reply.helper_version.ok_or_else(|| "No Guesthouse Tools version was reported.".into())
+    }
+
+    fn windows_clipboard(&mut self, _: &str) -> bool {
+        // The helper starts at the sign-in that brought the install here, and looks for its port
+        // every few seconds.
+        crate::clipboard::answers(&self.run_dir.join("clip.sock"), Duration::from_secs(20))
     }
 
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {
@@ -199,15 +251,17 @@ impl MachineControl for AgentControl {
         if matches!(self.machine_state(id).0.as_str(), "off" | "failed") {
             let _ = fs::remove_file(self.run_dir.join("serial.log"));
         }
-        self.agent.start(
-            id,
-            self.tools.qemu.as_deref(),
-            None,
-            self.tools.pvg_host.as_deref(),
-            // The installer is not told its scale and rate; the first start from the app is. Its
-            // way to the GPU is what machine.json says.
-            super::StartAsk::default(),
-        )
+        self.agent
+            .start(
+                id,
+                self.tools.qemu.as_deref(),
+                None,
+                self.tools.pvg_host.as_deref(),
+                // The installer is not told its scale and rate; the first start from the app is. Its
+                // way to the GPU is what machine.json says.
+                super::StartAsk::default(),
+            )
+            .map_err(String::from)
     }
 
     fn machine_state(&mut self, id: &str) -> (String, Option<String>) {
@@ -472,23 +526,9 @@ impl Agent {
         let config = &self.shared.config;
         let machines = config.machines.clone();
         let support = machines.parent().map(Path::to_path_buf).unwrap_or_else(|| machines.clone());
-        // The firmware beside the QEMU the request or the agent names, then beside the protected
-        // path's QEMU as the app finds it with none named (the environment, the lab's build).
-        let mut qemus: Vec<PathBuf> = tools.qemu.iter().map(PathBuf::from).collect();
-        qemus.extend(config.qemu.clone());
-        if !config.signed {
-            qemus.extend(
-                tools::locate(Tool::PvgQemu, &Places::on_this_mac(Tool::PvgQemu, None, None, false))
-                    .ok()
-                    .map(|found| found.path),
-            );
-        }
-        let mut firmware_dirs: Vec<PathBuf> = qemus.iter().flat_map(|q| firmware_dirs_of(q)).collect();
-        firmware_dirs.extend(config.install.firmware_dir.clone());
-        if !config.signed {
-            firmware_dirs
-                .extend(std::env::var_os("HOME").and_then(|home| crate::lab::firmware_dir(Path::new(&home))));
-        }
+        let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let firmware_dirs = install_firmware_dirs(config, &tools, exe.as_deref(), home.as_deref());
         let setup = Setup {
             machines: machines.clone(),
             id: id.to_string(),
@@ -775,5 +815,46 @@ mod tests {
         };
         control.convert_disk(&src, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), vec![0x5au8; cs]);
+    }
+
+    #[test]
+    fn install_firmware_dirs_finds_bundle_firmware_for_unsigned_native_agent_without_qemu() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Guesthouse.app/Contents");
+        let vmm = contents.join("Helpers/guesthouse-vmm");
+        let agent = contents.join("MacOS/guesthouse-agent");
+        let fw = contents.join("Resources/firmware");
+
+        let config = crate::agent::Config {
+            machines: dir.path().join("Machines"),
+            qemu: None,
+            native_vmm: Some(vmm.clone()),
+            rmhost: None,
+            pvg_host: None,
+            share: None,
+            vdec: None,
+            install: crate::agent::InstallConfig::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(1),
+            second_press_after: Duration::from_secs(1),
+            start_timeout: Duration::from_secs(1),
+        };
+        let dirs = install_firmware_dirs(&config, &Tools::default(), Some(&agent), None);
+        assert_eq!(dirs.first(), Some(&fw), "expected bundle firmware first: {dirs:?}");
+        assert!(dirs.contains(&PathBuf::from(HOMEBREW_FIRMWARE)));
+
+        // Even if native_vmm is overridden outside the bundle, the agent's own bundle still matches.
+        let mut overridden = config.clone();
+        overridden.native_vmm = Some(dir.path().join("custom/guesthouse-vmm"));
+        let dirs_override = install_firmware_dirs(&overridden, &Tools::default(), Some(&agent), None);
+        assert!(dirs_override.contains(&fw), "expected bundle firmware from exe: {dirs_override:?}");
+
+        // Signed agents stay strictly within their bundle, whatever is named elsewhere.
+        let mut signed = config;
+        signed.signed = true;
+        signed.install.firmware_dir = Some(dir.path().join("elsewhere"));
+        let named = Tools { qemu: Some("/elsewhere/bin/qemu".into()), ..Tools::default() };
+        let dirs_signed = install_firmware_dirs(&signed, &named, Some(&agent), Some(dir.path()));
+        assert_eq!(dirs_signed, vec![fw]);
     }
 }

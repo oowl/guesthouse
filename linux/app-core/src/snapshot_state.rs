@@ -52,6 +52,12 @@ fn name_of(path: &Path) -> &OsStr {
     path.file_name().unwrap_or_default()
 }
 
+/// The names of the notes that exist.
+pub(crate) fn names(context: &Context, machine: &Machine) -> Vec<String> {
+    let there = files(context, machine).into_iter().filter(|file| file.is_file());
+    there.map(|file| name_of(&file).to_string_lossy().into_owned()).collect()
+}
+
 /// Copies the notes that exist into `folder`. A note that is not there is left out, and going back
 /// then removes it.
 pub fn keep(context: &Context, machine: &Machine, folder: &Path) -> Result<()> {

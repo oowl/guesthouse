@@ -931,7 +931,10 @@ impl AgentEvents for SessionAgentEvents {
         } else if status.closes_window(s.was_alive.load(Ordering::Relaxed)) {
             unsafe { gh_screen_app_terminate() };
         }
-        *s.status.lock().unwrap() = status;
+        let before = std::mem::replace(&mut *s.status.lock().unwrap(), status.clone());
+        if let Some(why) = status.held_up(&before) {
+            unsafe { gh_screen_ui_alert(s.ui, cstr("May Not Shut Down").as_ptr(), cstr(why).as_ptr()) };
+        }
         s.refresh_ui();
     }
 

@@ -1,7 +1,7 @@
 //! More of what removing a machine does.
 
-use crate::library::{delete, remove_entry};
-use crate::machine::Machine;
+use crate::library::{delete, left_behind, remove_entry, will_stay_text};
+use crate::machine::{ExtraDisk, Machine};
 use crate::testing::{Scratch, scratch_context};
 use std::fs;
 use std::process;
@@ -81,4 +81,33 @@ fn a_new_machine_with_a_removed_ones_id_has_none_of_its_usb_aliases() {
         assert!(!machine.folder(&context).exists());
         assert_eq!(alias(machine), "", "{} took its aliases with it", machine.id);
     }
+}
+
+#[test]
+fn whoever_deletes_a_machine_is_told_which_of_its_disks_are_still_there_and_where() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let folder = context.paths.machines.join("many");
+    let inside = |name: &str| folder.join(name).display().to_string();
+    let far = scratch.write("other drive/photos.qcow2", "p").display().to_string();
+    let gone = scratch.path("not plugged in/films.qcow2").display().to_string();
+    let paths = [inside("data.qcow2"), far.clone(), gone.clone()];
+    let machine = Machine {
+        extra_disks: paths.map(|path| ExtraDisk { made: path.ends_with("data.qcow2"), path }).into(),
+        ..Machine::new("many", "Many", &inside("disk.qcow2"), &inside("vars.fd"))
+    };
+    machine.save(&context).unwrap();
+    for name in ["disk.qcow2", "vars.fd", "data.qcow2"] {
+        fs::write(folder.join(name), "d").unwrap();
+    }
+    assert_eq!(will_stay_text(&context, &machine, true), format!("Its extra disk stays: {far}"));
+    let entry_only = will_stay_text(&context, &machine, false);
+    assert!(entry_only.contains(&inside("data.qcow2")) && entry_only.contains(&far), "{entry_only}");
+    delete(&context, &machine).unwrap();
+    let told = left_behind(&context, &machine).unwrap();
+    assert!(told.contains("Many is gone") && told.contains(&far) && !told.contains("data.qcow2"), "{told}");
+    assert!(!told.contains(&gone), "nobody can say that it is still there");
+    assert!(fs::exists(&far).unwrap(), "it is for the user to delete");
+    fs::remove_file(&far).unwrap();
+    assert_eq!(left_behind(&context, &machine), None);
 }

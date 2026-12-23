@@ -138,7 +138,7 @@ fn guest_stream_write_all(view: &MappedView, ring_off: usize, cap: usize, data: 
 }
 
 /// Guest-side helper reading exactly `total` bytes from a byte-stream RX ring.
-fn guest_stream_read_exact(
+pub(super) fn guest_stream_read_exact(
     view: &MappedView,
     ring_off: usize,
     cap: usize,
@@ -366,7 +366,7 @@ fn stream_wake_drop_ch2_raises_msix_12_and_space_wake() {
     assert_eq!(drop_rx.prod_sleeping.load(Ordering::Acquire), 0);
 }
 
-fn recv_vdec_hello(sock: &UnixStream) -> (KosmVdecShmHello, [OwnedFd; KOSM_VDEC_SHM_NUM_FDS]) {
+pub(super) fn recv_vdec_hello(sock: &UnixStream) -> (KosmVdecShmHello, [OwnedFd; KOSM_VDEC_SHM_NUM_FDS]) {
     let mut hello = KosmVdecShmHello::default();
     let mut iov = libc::iovec {
         iov_base: (&mut hello as *mut KosmVdecShmHello).cast(),
@@ -380,7 +380,7 @@ fn recv_vdec_hello(sock: &UnixStream) -> (KosmVdecShmHello, [OwnedFd; KOSM_VDEC_
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.0.as_mut_ptr().cast();
-    msg.msg_controllen = ctrl.0.len() as libc::socklen_t;
+    msg.msg_controllen = ctrl.0.len() as _;
 
     let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
     assert_eq!(n, size_of::<KosmVdecShmHello>() as isize, "recvmsg failed: {}", io::Error::last_os_error());
@@ -392,7 +392,7 @@ fn recv_vdec_hello(sock: &UnixStream) -> (KosmVdecShmHello, [OwnedFd; KOSM_VDEC_
     assert_eq!(ty, libc::SCM_RIGHTS);
     let expected_len =
         unsafe { libc::CMSG_LEN((KOSM_VDEC_SHM_NUM_FDS * size_of::<libc::c_int>()) as libc::c_uint) };
-    assert_eq!(len, expected_len);
+    assert_eq!(len, expected_len as _);
 
     let mut raw_fds = [-1 as libc::c_int; KOSM_VDEC_SHM_NUM_FDS];
     unsafe {

@@ -26,18 +26,20 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => self.start(
-                &machine,
-                requested(signed, qemu.as_deref()),
-                requested(signed, rmhost.as_deref()),
-                requested(signed, pvg_host.as_deref()),
-                StartAsk {
-                    scale,
-                    refresh_hz,
-                    share_program: requested(signed, share_program.as_deref()),
-                    again: false,
-                },
-            ),
+            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => self
+                .start(
+                    &machine,
+                    requested(signed, qemu.as_deref()),
+                    requested(signed, rmhost.as_deref()),
+                    requested(signed, pvg_host.as_deref()),
+                    StartAsk {
+                        scale,
+                        refresh_hz,
+                        share_program: requested(signed, share_program.as_deref()),
+                        ..StartAsk::default()
+                    },
+                )
+                .map_err(String::from),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,
                 on,

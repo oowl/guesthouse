@@ -260,6 +260,11 @@ bool RuxnKosmHasMesh(void)
 	return wm_kosm_has_mesh();
 }
 
+uint32_t RuxnKosmMultiDraw(void)
+{
+	return wm_kosm_multi_draw();
+}
+
 bool RuxnKosmHasTimestamps(void)
 {
 	return wm_kosm_has_timestamps();

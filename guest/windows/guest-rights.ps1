@@ -1,172 +1,213 @@
-# Sent by the host through the agent at every start, and run by setup.ps1 from the disc as Windows
-# sets itself up, so a guest made before this has it from its next start. SYSTEM runs what is in
-# Guesthouse's folders, its programs in Program Files and what they keep in ProgramData, and in
-# C:\gpupv on a guest from before those, so only SYSTEM and administrators may change anything
-# there. Everyone may read them, but the token and the keys of the viewer's helpers' starts (session.ps1),
-# which are for SYSTEM and administrators alone. Nothing
-# in the users' sessions writes there: what runs in a session says what it did to the helper that ran
-# it, and the agent's service keeps that. A guest from before this gave the account at the console
-# the token, and whoever signs in a file or two, and each repair here takes that away again.
-# The host puts logon-secret.ps1 before this, whose step takes the sign-in password out of the registry.
-
-# SYSTEM is S-1-5-18, the administrators' group S-1-5-32-544 and the users' group S-1-5-32-545, the
-# same in every language.
-function Get-Sid([string]$Sid) { New-Object System.Security.Principal.SecurityIdentifier $Sid }
-
-function Get-Rule($Who, [string]$Rights, [string]$Inherit = 'None') {
-    New-Object System.Security.AccessControl.FileSystemAccessRule $Who, $Rights, $Inherit, 'None', 'Allow'
+# Keeps Guesthouse's folders in a Windows guest SYSTEM's and administrators' alone. SYSTEM runs what is in
+# them, so whoever could change a file there would have SYSTEM's rights. It puts that right from
+# any state, one where somebody planted links to other files among them.
+#
+# The host sends it through the agent at every start, before anything else, and setup.ps1 runs it from
+# the install disc. Both load logon-secret.ps1 before it, for Move-LeftPassword. It has 60 seconds.
+#
+# In each folder SYSTEM and administrators may do everything and users may read and run. The agent's
+# token and the keys of the viewer's helpers are for the first two only. Accounts go by number, as
+# their names change with Windows' language: in the rules' own letters SY is SYSTEM (S-1-5-18), BA
+# administrators (S-1-5-32-544) and BU users (S-1-5-32-545).
+#
+# For a Windows on a drive of the PC, which also starts the PC itself, the host puts $alsoStartsPc before
+# this and not logon-secret.ps1. Then only Guesthouse's two folders are looked after: not C:\gpupv, the
+# answer file or the sign-in, which are that Windows' own.
+#
+# Windows PowerShell 5.1 runs this. Only ASCII, and nothing newer than 5.1.
+$folderRules = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+$keysRules = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+$tokenRules = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+# None of its own: only what the folder above passes on, which reads back as the second list.
+$insideRules = 'O:BAD:'
+$passedOn = @{
+    $folderRules = @('(A;{0}ID;FA;;;SY)', '(A;{0}ID;FA;;;BA)', '(A;{0}ID;0x1200a9;;;BU)')
+    $keysRules   = @('(A;{0}ID;FA;;;SY)', '(A;{0}ID;FA;;;BA)')
 }
 
-function Test-Link($Item) { [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
-
-# Takes away the link itself, never what it leads to.
-function Remove-Link($Item) {
-    if ($Item.PSIsContainer) { [IO.Directory]::Delete($Item.FullName) } else { [IO.File]::Delete($Item.FullName) }
-}
-
-# The folder's own rules, which everything in it takes: SYSTEM and administrators may do anything,
-# users may read and run. Nothing above it counts any more. The owner is the administrators' group in
-# a guest, and a test's own account in a test.
-function Set-FolderRules([string]$Folder, $Owner) {
-    $all = 'ContainerInherit, ObjectInherit'
-    $rules = Get-Acl -LiteralPath $Folder
-    $rules.SetOwner($Owner)
-    $rules.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-        [void]$rules.RemoveAccessRuleSpecific($rule)
+# Something's rules, split up: its owner, whether it takes any from above, and the single ones.
+function Read-Rules([string]$Text) {
+    $parts = [regex]::Match($Text, '^(?:O:(?<owner>.*?))?(?:G:.*?)?(?:D:(?<flags>[A-Z]*)(?<list>(?:\([^()]*\))*))?(?:S:.*)?$')
+    [pscustomobject]@{
+        Owner  = $parts.Groups['owner'].Value
+        Closed = $parts.Groups['flags'].Value.Contains('P')
+        List   = @([regex]::Matches($parts.Groups['list'].Value, '\([^()]*\)') | ForEach-Object { $_.Value } | Sort-Object)
     }
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-18') 'FullControl' $all))
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-32-544') 'FullControl' $all))
-    $rules.AddAccessRule((Get-Rule $Owner 'FullControl' $all))
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-32-545') 'ReadAndExecute' $all))
-    Set-Acl -LiteralPath $Folder -AclObject $rules
 }
 
-# Whether an item inside has only what the folder gives it, and an owner that can't give more.
-function Test-Inherits($Rules, $Owner) {
-    $ownedBy = $Rules.GetOwner([System.Security.Principal.SecurityIdentifier])
-    $own = @($Rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
-    -not $Rules.AreAccessRulesProtected -and $own.Count -eq 0 -and
-        ($ownedBy -eq $Owner -or $ownedBy.Value -eq 'S-1-5-18')
+function Test-SameList($Left, $Right) { (@($Left) -join '') -eq (@($Right | Sort-Object) -join '') }
+
+# Whether something with rules of its own has exactly these.
+function Test-HasRules([string]$Path, [string]$Rules) {
+    $has = Read-Rules (Get-Acl -LiteralPath $Path -ErrorAction Stop).Sddl
+    $wanted = Read-Rules $Rules
+    $has.Closed -and 'BA', 'SY' -contains $has.Owner -and (Test-SameList $has.List $wanted.List)
 }
 
-# Everything inside, one level at a time and into no link: a link is taken away, as is a second
-# name for a file, and anything else gets only what the folder gives it, with the folder's owner.
-# With -LinksOnly it only takes links and second names away, which goes first: Windows carries the
-# folder's new rules down to what is in it, and so to a file outside through a second name. The
-# files it is told to leave keep their own rules, which were never the folder's: the token's, and
-# the copy a move writes before it renames it into place; and so does the folder it is told to leave.
-function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Leave, [string]$LeaveFolder) {
-    foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force)) {
-        if (Test-Link $item) {
-            Remove-Link $item
-            "took away the link $($item.FullName)"
-            continue
+# Whether something inside a folder with these rules has what the folder passes on and nothing else.
+function Test-HasPassedOn($Item, [string]$FolderRules) {
+    $has = Read-Rules (Get-Acl -LiteralPath $Item.FullName -ErrorAction Stop).Sddl
+    $spread = if ($Item -is [IO.DirectoryInfo]) { 'OICI' } else { '' }
+    $wanted = @($passedOn[$FolderRules] | ForEach-Object { $_ -f $spread })
+    -not $has.Closed -and 'BA', 'SY' -contains $has.Owner -and (Test-SameList $has.List $wanted)
+}
+
+function Set-Rules([string]$Path, [string]$Rules) {
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $acl.SetSecurityDescriptorSddlForm($Rules, 'Owner, Access')
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+}
+
+# One of Windows' own programs, whose words don't matter here.
+function Invoke-Quietly([string]$Tool, [string[]]$Words) {
+    $ErrorActionPreference = 'Continue'
+    try { & $Tool @Words 2>&1 | Out-Null } catch { }
+}
+
+# ---- Links ----
+
+# A link to another place, or a second name of a file that is also somewhere else. Rules set on either
+# end up on a file that isn't Guesthouse's.
+function Test-IsLink($Item) {
+    [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $Item.LinkType -eq 'HardLink'
+}
+
+# Takes the link away and leaves what it leads to.
+function Remove-Link($Item) {
+    try {
+        if ($Item -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($Item.FullName) } else {
+            if ($Item.IsReadOnly) { $Item.IsReadOnly = $false }
+            [IO.File]::Delete($Item.FullName)
         }
-        if (-not $item.PSIsContainer -and $item.LinkType -eq 'HardLink') {
-            [IO.File]::Delete($item.FullName)
-            "took away the second name $($item.FullName)"
-            continue
-        }
-        if ($LinksOnly) {
-            if ($item.PSIsContainer) { Repair-Inside $item.FullName $Owner -LinksOnly }
-            continue
-        }
-        if ($Leave -and -not $item.PSIsContainer -and $item.FullName.StartsWith($Leave, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if ($LeaveFolder -and $item.PSIsContainer -and $item.FullName -eq $LeaveFolder) { continue }
+        "took away the link $($Item.FullName)"
+    } catch { "the link $($Item.FullName) can't be taken away: $($_.Exception.InnerException.Message)" }
+}
+
+# The token under a second name gets a file of its own instead: the host can't give the guest another
+# token, so without one nothing reaches the guest any more.
+function Split-Token($Item) {
+    try {
+        $token = [IO.File]::ReadAllBytes($Item.FullName)
+        $own = $Item.FullName + '.own'
+        # A new one, as the name may be a planted link too.
+        [IO.File]::Delete($own)
+        [IO.File]::Open($own, 'CreateNew', 'Write', 'None').Dispose()
+        Set-Rules $own $tokenRules
+        $stream = [IO.File]::Open($own, 'Open', 'Write', 'None')
+        try { $stream.Write($token, 0, $token.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Delete($Item.FullName)
+        [IO.File]::Move($own, $Item.FullName)
+        "gave $($Item.FullName) a file of its own"
+    } catch { "$($Item.FullName) has a second name: $($_.Exception.Message)" }
+}
+
+function Get-Inside([string]$Folder) { @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction Stop) }
+
+# Every link in the tree, going into none. A folder that can't be read yet is looked at again once it has
+# its rules.
+function Remove-Links([string]$Folder, [bool]$IsTop) {
+    try { $inside = Get-Inside $Folder } catch { return }
+    foreach ($item in $inside) {
+        if ($IsTop -and $item.Name -eq 'token.txt' -and $item.LinkType -eq 'HardLink') { Split-Token $item; continue }
+        if (Test-IsLink $item) { Remove-Link $item } elseif ($item -is [IO.DirectoryInfo]) { Remove-Links $item.FullName $false }
+    }
+}
+
+# ---- Rules ----
+
+# The token, and the copy of it a move from an older folder writes first, by any ending.
+function Test-IsToken($Item) { $Item -isnot [IO.DirectoryInfo] -and $Item.Name -like 'token.txt*' }
+function Test-IsKeys($Item) { $Item -is [IO.DirectoryInfo] -and $Item.Name -eq 'keys' }
+
+# Everything in a folder, level by level, so that each has the right rules above it by its turn.
+function Set-RulesInside([string]$Folder, [string]$FolderRules, [bool]$IsTop) {
+    foreach ($item in Get-Inside $Folder) {
+        if ($IsTop -and ((Test-IsToken $item) -or (Test-IsKeys $item))) { continue }
+        # Put there since the first look.
+        if (Test-IsLink $item) { Remove-Link $item; continue }
+        $isFolder = $item -is [IO.DirectoryInfo]
         try {
-            $rules = Get-Acl -LiteralPath $item.FullName
-            if (-not (Test-Inherits $rules $Owner)) {
-                $rules.SetOwner($Owner)
-                foreach ($rule in @($rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-                    [void]$rules.RemoveAccessRuleSpecific($rule)
-                }
-                $rules.SetAccessRuleProtection($false, $true)
-                Set-Acl -LiteralPath $item.FullName -AclObject $rules
-            }
+            if (-not (Test-HasPassedOn $item $FolderRules)) { Set-Rules $item.FullName $insideRules }
         } catch {
-            if ($item.PSIsContainer) {
-                "the rules of $($item.FullName) could not be changed: $($_.Exception.Message)"
+            # Gone in the meantime, as a log may be.
+            if (-not (Test-Path -LiteralPath $item.FullName)) { continue }
+            if (-not $isFolder) {
+                try {
+                    [IO.File]::Delete($item.FullName)
+                    "took away $($item.FullName), whose rules can't be changed"
+                } catch { "$($item.FullName) keeps its rules and can't be taken away: $($_.Exception.InnerException.Message)" }
                 continue
             }
-            # A file whose rules can't be put right goes: SYSTEM and administrators may delete in here.
-            [IO.File]::Delete($item.FullName)
-            "took away $($item.FullName), whose rules could not be changed"
-            continue
+            # Someone's own folder that shuts SYSTEM out is taken over first.
+            Invoke-Quietly 'takeown.exe' @('/F', $item.FullName, '/A')
+            Invoke-Quietly 'icacls.exe' @($item.FullName, '/reset')
+            try { Set-Rules $item.FullName $insideRules } catch {
+                "$($item.FullName) keeps its rules: $($_.Exception.Message)"
+                continue
+            }
         }
-        if ($item.PSIsContainer) { Repair-Inside $item.FullName $Owner }
+        if ($isFolder) {
+            try { Set-RulesInside $item.FullName $FolderRules $false } catch { "$($item.FullName) can't be read: $($_.Exception.Message)" }
+        }
     }
 }
 
-# The token: SYSTEM and administrators alone.
-function Set-TokenRules([string]$File, $Owner) {
-    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { return }
-    $rules = Get-Acl -LiteralPath $File
-    $rules.SetOwner($Owner)
-    $rules.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-        [void]$rules.RemoveAccessRuleSpecific($rule)
-    }
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-18') 'FullControl'))
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-32-544') 'FullControl'))
-    $rules.AddAccessRule((Get-Rule $Owner 'FullControl'))
-    Set-Acl -LiteralPath $File -AclObject $rules
-}
-
-# The keys of the viewer's helpers' starts, which the agent asks them with: a folder for SYSTEM and
-# administrators alone, whose files have only what it gives them.
-function Set-KeysRules([string]$Folder, $Owner) {
-    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return }
-    $all = 'ContainerInherit, ObjectInherit'
-    $rules = Get-Acl -LiteralPath $Folder
-    $rules.SetOwner($Owner)
-    $rules.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-        [void]$rules.RemoveAccessRuleSpecific($rule)
-    }
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-18') 'FullControl' $all))
-    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-32-544') 'FullControl' $all))
-    $rules.AddAccessRule((Get-Rule $Owner 'FullControl' $all))
-    Set-Acl -LiteralPath $Folder -AclObject $rules
-    Repair-Inside $Folder $Owner
-}
-
-# The guest's folder as SYSTEM keeps it.
-function Set-GuestFolder([string]$Folder, [string]$Owner = 'S-1-5-32-544') {
-    $ownerSid = Get-Sid $Owner
-    $found = Get-Item -LiteralPath $Folder -Force -ErrorAction SilentlyContinue
-    if ($found -and (Test-Link $found)) {
-        Remove-Link $found
-        "took away the link $Folder"
-    }
-    New-Item -ItemType Directory -Force -Path $Folder | Out-Null
-    Repair-Inside $Folder $ownerSid -LinksOnly
-    Set-FolderRules $Folder $ownerSid
-    $token = Join-Path $Folder 'token.txt'
-    $keys = Join-Path $Folder 'keys'
-    Repair-Inside $Folder $ownerSid -Leave $token -LeaveFolder $keys
-    Set-TokenRules $token $ownerSid
-    Set-KeysRules $keys $ownerSid
-}
-
-# Windows' copy of the answer file it was set up with, which has the account's password in it. It is
-# only needed until setup has finished.
-function Remove-AnswerFile([string]$File, [string]$SetupKey) {
-    $setup = Get-ItemProperty -LiteralPath $SetupKey -ErrorAction SilentlyContinue
-    if (-not $setup -or $setup.SystemSetupInProgress -ne 0 -or $setup.OOBEInProgress -ne 0) { return }
-    if (Test-Path -LiteralPath $File -PathType Leaf) {
-        Remove-Item -LiteralPath $File -Force
-        "took away $File"
+# The token and the keys, which no other account may read.
+function Set-SecretRules([string]$Folder) {
+    foreach ($item in Get-Inside $Folder) {
+        if (Test-IsLink $item) { continue }
+        if (Test-IsToken $item) {
+            if (-not (Test-HasRules $item.FullName $tokenRules)) { Set-Rules $item.FullName $tokenRules }
+        } elseif (Test-IsKeys $item) {
+            if (-not (Test-HasRules $item.FullName $keysRules)) { Set-Rules $item.FullName $keysRules }
+            Set-RulesInside $item.FullName $keysRules $false
+        }
     }
 }
 
-$program = Join-Path $env:ProgramFiles 'Guesthouse'
+function Protect-Folder([string]$Folder) {
+    $item = Get-Item -LiteralPath $Folder -Force -ErrorAction SilentlyContinue
+    if ($item -and (Test-IsLink $item)) { Remove-Link $item }
+    [void][IO.Directory]::CreateDirectory($Folder)
+    Remove-Links $Folder $true
+    # The secrets get theirs first, as the folder's rules reach everything in it that has none of its own.
+    # That they can't be set must not leave the folder open, so it is tried again at the end.
+    try { Set-SecretRules $Folder } catch { }
+    if (-not (Test-HasRules $Folder $folderRules)) { Set-Rules $Folder $folderRules }
+    Set-RulesInside $Folder $folderRules $true
+    Set-SecretRules $Folder
+}
+
+# ---- All of it, each on its own ----
+
+$programs = Join-Path $env:ProgramFiles 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
-# Until a start has moved what was in it. Not made again here once it's gone.
-$old = 'C:\gpupv'
-foreach ($folder in @($program, $data) + @($old | Where-Object { Test-Path -LiteralPath $_ })) {
-    try { Set-GuestFolder $folder; "${folder}: SYSTEM and administrators only" } catch { "${folder}: $($_.Exception.Message)" }
+$folders = @($programs, $data)
+# Of guests from before 0.18, which guest-tools.ps1 moves out of it.
+if (-not $alsoStartsPc -and (Test-Path -LiteralPath 'C:\gpupv')) { $folders += 'C:\gpupv' }
+foreach ($folder in $folders) {
+    try {
+        Protect-Folder $folder
+        "${folder}: SYSTEM and administrators only"
+    } catch { "${folder}: $($_.Exception.Message)" }
 }
-try { New-Item -ItemType Directory -Force -Path (Join-Path $data 'cap') | Out-Null } catch { "cap: $($_.Exception.Message)" }
-try { Remove-AnswerFile 'C:\Windows\Panther\unattend.xml' 'HKLM:\SYSTEM\Setup' } catch { "answer file: $($_.Exception.Message)" }
-try { "sign-in password: $(Move-LeftPassword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')" } catch { "sign-in password: $($_.Exception.Message)" }
+
+# Where results and the console's log go.
+try { [void][IO.Directory]::CreateDirectory((Join-Path $data 'cap')) } catch { "cap: $($_.Exception.Message)" }
+
+if ($alsoStartsPc) { return }
+
+# Windows setup's own copy of the answer file has the account's password in it. Setup still reads it
+# until the first sign-in is through.
+try {
+    $answers = Join-Path $env:windir 'Panther\unattend.xml'
+    $setup = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\Setup' -ErrorAction Stop
+    if ($setup.SystemSetupInProgress -eq 0 -and $setup.OOBEInProgress -eq 0 -and (Test-Path -LiteralPath $answers)) {
+        Remove-Item -LiteralPath $answers -Force -ErrorAction Stop
+        'took away the answer file'
+    }
+} catch { "the answer file: $($_.Exception.Message)" }
+
+try {
+    "sign-in password: $(Move-LeftPassword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')"
+} catch { "sign-in password: $($_.Exception.Message)" }

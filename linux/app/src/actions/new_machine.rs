@@ -218,6 +218,7 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             dialog.card = n;
             card_changed(app);
         }
+        A::ChooseNative(native) => dialog.native = native,
         A::ToggleRemoteDesktop => dialog.remote_desktop = !dialog.remote_desktop,
         A::ToggleSsh => dialog.ssh = !dialog.ssh,
         A::TogglePassword => dialog.show_password = !dialog.show_password,

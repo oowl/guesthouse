@@ -1,35 +1,31 @@
 //! Reading the start of video memory. The CPU can't reach most of it, so the copy engine brings
 //! a page out to host memory the GPU can write.
 
+use crate::channel::Area;
 use crate::rm::{Handle, Rm};
 use crate::{NvidiaBackend, memory_error};
 use guesthouse_backend::{BackendError, HostServices, SpaceId};
 use std::ptr;
 
-const PAGE_SIZE: usize = 0x1000;
+const PAGE_SIZE: usize = crate::host_pages::GPU_PAGE as usize;
 
 /// The page the copies land in, kept for good as these are rare and it's small.
 #[derive(Debug)]
 pub(crate) struct PeekPage {
     memory: Handle,
-    address: *mut u8,
+    area: Area,
 }
 
 impl<R: Rm> NvidiaBackend<R> {
     fn peek_page(&mut self) -> Result<(Handle, *mut u8), BackendError> {
         if let Some(page) = &self.peek_page {
-            return Ok((page.memory, page.address));
+            return Ok((page.memory, page.area.host_address() as *mut u8));
         }
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        // SAFETY: a new anonymous mapping touches nothing that exists.
-        let mapped = unsafe { libc::mmap(ptr::null_mut(), PAGE_SIZE, protection, flags, -1, 0) };
-        if mapped == libc::MAP_FAILED {
-            return Err(BackendError::new("no memory for a page to read video memory through"));
-        }
-        let address = mapped.cast::<u8>();
-        let memory = self.device.alloc_host_pages(address as u64, PAGE_SIZE as u64).map_err(memory_error)?;
-        self.peek_page = Some(PeekPage { memory, address });
+        let area = Area::new(PAGE_SIZE).map_err(|error| BackendError::new(error.to_string()))?;
+        let address = area.host_address() as *mut u8;
+        let memory =
+            self.device.alloc_host_pages(area.host_address(), area.mapped_size()).map_err(memory_error)?;
+        self.peek_page = Some(PeekPage { memory, area });
         Ok((memory, address))
     }
 

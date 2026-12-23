@@ -1,6 +1,7 @@
 //! The adapter's registry values, which apps look up to find their drivers.
 
-use crate::inf::{Inf, InfValue, card_section};
+use crate::inf::{Inf, InfValue, card_section_for};
+use crate::profile::GuestArch;
 use guesthouse_backend::guest_text::{utf16_list, utf16_zero};
 use guesthouse_backend::{PciCard, Refusal, RegistryName, RegistryValue};
 use guesthouse_messages::registry::{TYPE_NUMBER, TYPE_STRING, TYPE_STRING_LIST};
@@ -13,6 +14,17 @@ pub const DRIVER_STORE: &str = "C:\\Windows\\System32\\DriverStore\\FileReposito
 /// The same folder as the guest sees it, for a lookup the guest does not translate.
 const HOST_DRIVER_STORE: &str =
     "C:\\Windows\\System32\\HostDriverStore\\FileRepository\\nv_dispi.inf_amd64_gpupv";
+
+const ARM_DRIVER_STORE: &str = "C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_arm64_gpupv";
+const ARM_HOST_DRIVER_STORE: &str =
+    "C:\\Windows\\System32\\HostDriverStore\\FileRepository\\nv_dispi.inf_arm64_gpupv";
+
+fn store(arch: GuestArch) -> &'static str {
+    match arch {
+        GuestArch::X86_64 => DRIVER_STORE,
+        GuestArch::Aarch64 => ARM_DRIVER_STORE,
+    }
+}
 
 /// Where NGX, which runs DLSS, finds its files. The INF puts it under the driver's service key as
 /// the driver's own folder. The guest asks for it with no translate flag, so it gets the folder as
@@ -51,39 +63,90 @@ fn registry_form(value: InfValue) -> (u32, Vec<u8>) {
 pub struct AdapterRegistry {
     values: HashMap<String, (u32, Vec<u8>)>,
     kernel_driver: String,
+    arch: GuestArch,
+    user_drivers: [Vec<String>; 2],
 }
 
 impl AdapterRegistry {
-    /// Reads the values the INF that lists this card adds for it. All of them are needed, so a
-    /// missing one refuses. The subsystem picks a laptop's line, and is as an INF writes it.
+    /// Reads the adapter values from the package for this card. The subsystem
+    /// selects a laptop model and follows the INF's ordering.
     pub fn from_infs(infs: &[Inf], card: &PciCard, subsystem: u32) -> Result<Self, Refusal> {
-        let (inf, section) = card_section(infs, card.vendor, card.device, subsystem).ok_or_else(|| {
-            Refusal(format!("The driver's INFs do not list this card ({:04x}).", card.device))
-        })?;
-        let mut found = inf.adapter_values(&section, DRIVER_STORE);
+        Self::for_guest(infs, card, subsystem, None)
+    }
+
+    /// Select only install sections for this guest. ARM64 drivers can omit
+    /// the WoW entries when the package has no 32-bit components.
+    pub fn for_guest(
+        infs: &[Inf],
+        card: &PciCard,
+        subsystem: u32,
+        arch: Option<GuestArch>,
+    ) -> Result<Self, Refusal> {
+        let (inf, section, arch) = card_section_for(infs, card.vendor, card.device, subsystem, arch)
+            .ok_or_else(|| {
+                Refusal(format!("The driver's INFs do not list this card ({:04x}).", card.device))
+            })?;
+        let mut found: HashMap<_, _> = inf
+            .adapter_values(&section, store(arch))
+            .into_iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+            .collect();
         let mut values = HashMap::new();
         for name in VALUES {
-            let value = found
-                .remove(name)
-                .ok_or_else(|| Refusal(format!("The driver's INF does not give {name} for this card.")))?;
-            values.insert(name.to_lowercase(), registry_form(value));
+            let key = name.to_ascii_lowercase();
+            match found.remove(&key) {
+                Some(value) => {
+                    values.insert(key, registry_form(value));
+                }
+                None if arch == GuestArch::Aarch64 && key.ends_with("wow") => {}
+                None => return Err(Refusal(format!("The driver's INF does not give {name} for this card."))),
+            }
         }
         let no_driver = || Refusal("The driver's INF names no kernel driver.".to_owned());
-        let kernel_driver = inf.kernel_driver().ok_or_else(no_driver)?.to_owned();
-        Ok(Self { values, kernel_driver })
+        let kernel_driver = inf.kernel_driver_for(&section).ok_or_else(no_driver)?.to_owned();
+        let user_drivers =
+            ["usermodedrivername", "usermodedrivernamewow"].map(|key| match found.remove(key) {
+                Some(InfValue::TextList(drivers)) => drivers,
+                Some(InfValue::Text(driver)) => vec![driver],
+                _ => Vec::new(),
+            });
+        Ok(Self { values, kernel_driver, arch, user_drivers })
+    }
+
+    pub(super) fn driver_store(&self) -> &'static str {
+        store(self.arch)
+    }
+
+    /// The INF's UserModeDriverName list is indexed by KMTUMDVERSION.
+    /// Keep the established x64 and WoW loader names on existing packages.
+    pub(super) fn user_driver(&self, wow: bool, version: usize) -> Option<&str> {
+        if self.arch == GuestArch::X86_64 {
+            return None;
+        }
+        let names = &self.user_drivers[usize::from(wow)];
+        let path = names.get(version).or_else(|| names.last())?;
+        let file = path.rsplit('\\').next()?;
+        (file.to_ascii_lowercase().ends_with(".dll")
+            && file.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+        .then_some(file)
     }
 
     pub fn lookup(&self, name: &RegistryName) -> Option<RegistryValue> {
+        let folder = self.driver_store();
         match name {
             RegistryName::DriverStorePath => {
-                Some(RegistryValue { value_type: None, bytes: utf16_zero(DRIVER_STORE) })
+                Some(RegistryValue { value_type: None, bytes: utf16_zero(folder) })
             }
             RegistryName::DriverImagePath => {
-                let path = format!("{DRIVER_STORE}\\{}", self.kernel_driver);
+                let path = format!("{folder}\\{}", self.kernel_driver);
                 Some(RegistryValue { value_type: None, bytes: utf16_zero(&path) })
             }
             RegistryName::Value(name) if name == NGX_PATH => {
-                Some(RegistryValue { value_type: Some(TYPE_STRING), bytes: utf16_zero(HOST_DRIVER_STORE) })
+                let host = match self.arch {
+                    GuestArch::X86_64 => HOST_DRIVER_STORE,
+                    GuestArch::Aarch64 => ARM_HOST_DRIVER_STORE,
+                };
+                Some(RegistryValue { value_type: Some(TYPE_STRING), bytes: utf16_zero(host) })
             }
             RegistryName::Value(name) => self.values.get(name).map(|(value_type, bytes)| RegistryValue {
                 value_type: Some(*value_type),
@@ -138,6 +201,23 @@ mod tests {
         let value = registry().lookup(&RegistryName::Value("vulkanimplicitlayers".into())).unwrap();
         assert_eq!(value.value_type, Some(TYPE_STRING_LIST));
         assert_eq!(value.bytes[value.bytes.len() - 4..], [0; 4]);
+    }
+
+    #[test]
+    fn arm64_only_installations_can_omit_wow_files() {
+        let text = inf_text().replace("NTamd64", "NTarm64");
+        let text =
+            text.lines().filter(|line| !line.to_lowercase().contains("wow")).collect::<Vec<_>>().join("\n");
+        let infs = [Inf::parse(text.as_bytes())];
+        assert!(AdapterRegistry::for_guest(&infs, &CARD, 0, Some(GuestArch::X86_64)).is_err());
+        let registry = AdapterRegistry::from_infs(&infs, &CARD, 0).unwrap();
+        assert!(registry.bytes("opengldrivernamewow").is_none());
+        assert_eq!(
+            registry.bytes("opengldrivername").unwrap(),
+            utf16_zero(&format!("{ARM_DRIVER_STORE}\\file"))
+        );
+        let ngx = registry.lookup(&RegistryName::Value(NGX_PATH.into())).unwrap();
+        assert_eq!(ngx.bytes, utf16_zero(ARM_HOST_DRIVER_STORE));
     }
 
     #[test]

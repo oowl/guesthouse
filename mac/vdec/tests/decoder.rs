@@ -10,6 +10,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 #[test]
 fn usage_is_the_original_line_and_exit_status_even_with_the_sandbox_off() {
@@ -25,6 +27,45 @@ fn usage_is_the_original_line_and_exit_status_even_with_the_sandbox_off() {
         assert!(output.stdout.is_empty());
         assert_eq!(output.stderr, b"usage: a decoder --socket /path/to/vdec.sock\n");
     }
+}
+
+/// In its sandbox, and with nobody to stop it: it waits for a socket that never comes.
+#[test]
+fn the_decoder_ends_with_the_vmm_it_is_given() {
+    let start = |vmm: u32| {
+        let socket = env::temp_dir().join(format!("vdec-none-{}.sock", std::process::id()));
+        Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"))
+            .arg("--socket")
+            .arg(socket)
+            .arg(format!("--vmm-pid={vmm}"))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ends = |decoder: &mut std::process::Child| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(status) = decoder.try_wait().unwrap() {
+                return Some(status);
+            }
+            sleep(Duration::from_millis(20));
+        }
+        let _ = decoder.kill();
+        let _ = decoder.wait();
+        None
+    };
+    let mut vmm = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let mut decoder = start(vmm.id());
+    sleep(Duration::from_millis(500));
+    let stayed = decoder.try_wait().unwrap().is_none();
+    vmm.kill().unwrap();
+    // Before the VMM is collected: its end counts, not its parent's care.
+    let ended = ends(&mut decoder);
+    vmm.wait().unwrap();
+    assert!(stayed, "it ended while the VMM ran");
+    assert!(ended.expect("it stayed after the VMM").success());
+
+    assert!(ends(&mut start(vmm.id())).expect("it waits for a VMM that has gone").success());
 }
 
 #[test]
@@ -355,6 +396,8 @@ const OK: u32 = 0x81;
 const DONE: u32 = 0x83;
 const ERR: u32 = 0x84;
 const H264: u32 = 1;
+const VP9: u32 = 3;
+const AV1: u32 = 4;
 
 #[test]
 fn an_open_with_reset_ends_the_sessions_an_owner_left_without_close() {
@@ -443,6 +486,186 @@ fn parameter_sets_for_a_picture_no_frame_may_have_get_no_decoder() {
     // The sets of a session that has a decoder are refused as well, and the decoder stays.
     let larger = [parameter_sets(16384, 16384), SLICE.to_vec()].concat();
     assert_eq!(guest.request(DECODE, session, 0, 0, &larger).extra, TOO_LARGE);
+    guest.end();
+}
+
+/// The start of a VP9 frame that needs no other: a key frame, or one that is hidden and intra-only.
+fn vp9_whole(profile: u32, key: bool, width: u32, height: u32) -> Vec<u8> {
+    let start = Bits::default().u(2, 2).u(1, profile & 1).u(1, profile >> 1).u(1, 0);
+    let start = if key { start.u(3, 0b010) } else { start.u(3, 0b100).u(1, 1).u(2, 0) };
+    let start = start.u(24, 0x498342);
+    let start = if profile == 2 { start.u(1, 0) } else { start };
+    let start = if key || profile > 0 { start.u(4, 0) } else { start };
+    let start = if key { start } else { start.u(8, 1) };
+    let bits = start.u(16, width - 1).u(16, height - 1).u(32, 0).u(32, 0).0;
+    bits.chunks(8).map(|byte| byte.iter().fold(0, |value, bit| value << 1 | u8::from(*bit))).collect()
+}
+
+#[test]
+fn vp9_is_a_codec_and_an_unknown_one_is_refused() {
+    let mut guest = Guest::start("codecs");
+    // What a guest asks a decoder with: an older one says to VP9 what this one says to codec 77, and
+    // so does this one to AV1 on a Mac without it (before M3).
+    for codec in [H264, 2, VP9] {
+        let opened = guest.request(OPEN, 4, 9, codec, &[]);
+        assert_eq!((opened.command, opened.time, opened.extra), (OK, 9, 4), "codec {codec}");
+    }
+    let refused = Reply { command: ERR, session: 0, time: 0, extra: 1 };
+    let av1 = guest.request(OPEN, 4, 9, AV1, &[]);
+    assert!(av1 == refused || (av1.command, av1.time, av1.extra) == (OK, 9, 4), "{av1:?}");
+    for codec in [0, 77] {
+        assert_eq!(guest.request(OPEN, 4, 9, codec, &[]), refused, "codec {codec}");
+    }
+    guest.end();
+}
+
+#[test]
+fn vp9_headers_get_no_decoder_beyond_the_limits_and_no_reading_past_their_end() {
+    let mut guest = Guest::start("vp9-side");
+    let session = guest.request(OPEN, 0, 0, VP9, &[]).session;
+    let answer = |guest: &mut Guest, unit: &[u8]| {
+        let reply = guest.request(DECODE, session, 0, 0, unit);
+        assert_eq!((reply.command, reply.session), (ERR, session));
+        reply.extra
+    };
+    for (width, height) in [(65536, 65536), (8193, 64), (64, 8193)] {
+        for (profile, key) in [(0, true), (2, true), (0, false), (2, false)] {
+            let unit = vp9_whole(profile, key, width, height);
+            assert_eq!(answer(&mut guest, &unit), TOO_LARGE, "{width}x{height} {profile} {key}");
+        }
+    }
+    // Headers that end early, other profiles, and indexes that name more than there is.
+    let whole = vp9_whole(0, true, 640, 480);
+    for end in 1..10 {
+        assert_eq!(answer(&mut guest, &whole[..end]), 3, "{end} bytes");
+    }
+    for profile in [1, 3] {
+        assert_eq!(answer(&mut guest, &vp9_whole(profile, true, 640, 480)), 3);
+    }
+    let index = |mark: u8, sizes: &[u8]| [&whole, &[mark][..], sizes, &[mark]].concat();
+    let size = whole.len() as u8;
+    for unit in [
+        index(0xc0, &[size + 1]),
+        index(0xc0, &[0]),
+        index(0xc1, &[size, 1]),
+        index(0xc1, &[size - 1, 2]),
+        index(0xd8, &[0xff, 0xff, 0xff, 0xff]),
+        vec![0xc0, 0, 0xc0],
+        vec![0xdf],
+    ] {
+        assert_eq!(answer(&mut guest, &unit), 3, "{unit:?}");
+    }
+    // Two sizes in one unit: the second frame would have a decoder made for the first.
+    let two = [vp9_whole(0, true, 64, 64), vp9_whole(0, true, 8192, 4320)];
+    let index = [0xc1, two[0].len() as u8, two[1].len() as u8, 0xc1];
+    assert_eq!(answer(&mut guest, &[two.concat(), index.to_vec()].concat()), 3);
+    // The session is still good for a size it may have; what the empty frame gives is no picture.
+    assert_eq!(answer(&mut guest, &whole), 3);
+    assert_eq!(guest.request(CLOSE, session, 0, 0, &[]).command, DONE);
+    guest.end();
+}
+
+/// An OBU with its size. `bits` are filled up with zeros.
+fn obu(kind: u8, bits: Bits) -> Vec<u8> {
+    let bytes = bits
+        .0
+        .chunks(8)
+        .map(|byte| byte.iter().enumerate().fold(0, |v, (i, bit)| v | u8::from(*bit) << (7 - i)));
+    let payload: Vec<u8> = bytes.collect();
+    [vec![kind << 3 | 2, u8::try_from(payload.len()).unwrap()], payload].concat()
+}
+
+/// What a sequence header says that a decoder has to look at.
+#[derive(Clone, Copy)]
+struct Sequence {
+    profile: u32,
+    side_bits: u32,
+    width: u32,
+    height: u32,
+    odd: [u32; 5], // short header, layers, frame numbers, no colour, full range
+}
+
+const PLAIN: Sequence = Sequence { profile: 0, side_bits: 16, width: 640, height: 480, odd: [0; 5] };
+
+fn av1_sequence(s: Sequence) -> Vec<u8> {
+    let bits = Bits::default()
+        .u(3, s.profile)
+        .u(1, 0)
+        .u(1, s.odd[0])
+        .u(2, 0)
+        .u(5, 0)
+        .u(12, s.odd[1])
+        .u(5, 19)
+        .u(1, 0);
+    let bits = bits.u(4, s.side_bits - 1).u(4, s.side_bits - 1).u(s.side_bits, s.width - 1);
+    let bits = bits.u(s.side_bits, s.height - 1).u(1, s.odd[2]).u(7, 0).u(1, 0).u(2, 0b11).u(3, 0);
+    obu(1, bits.u(1, 0).u(1, s.odd[3]).u(1, 0).u(1, s.odd[4]).u(2, 0).u(1, 0).u(1, 0).u(1, 1))
+}
+
+/// A shown key frame: with a size of its own where there is one.
+fn av1_key(size: Option<(u32, u32)>) -> Vec<u8> {
+    let bits = Bits::default().u(1, 0).u(2, 0).u(1, 1).u(2, 0).u(1, u32::from(size.is_some()));
+    let bits = if let Some((width, height)) = size { bits.u(16, width - 1).u(16, height - 1) } else { bits };
+    obu(6, bits.u(32, 0).u(32, 0))
+}
+
+#[test]
+fn av1_headers_get_no_decoder_beyond_the_limits_and_no_reading_past_their_end() {
+    let mut guest = Guest::start("av1-side");
+    let opened = guest.request(OPEN, 0, 0, AV1, &[]);
+    if opened.command != OK {
+        println!("no AV1 on this Mac: its test is left out");
+        guest.end();
+        return;
+    }
+    let session = opened.session;
+    let answer = |guest: &mut Guest, unit: &[u8]| {
+        let reply = guest.request(DECODE, session, 0, 0, unit);
+        assert_eq!((reply.command, reply.session), (ERR, session));
+        reply.extra
+    };
+    for (width, height) in [(65536, 65536), (8193, 64), (64, 8193)] {
+        let unit = [av1_sequence(Sequence { width, height, ..PLAIN }), av1_key(None)].concat();
+        assert_eq!(answer(&mut guest, &unit), TOO_LARGE, "{width}x{height}");
+    }
+    // VideoToolbox would take a frame's word for its size: one beyond its sequence's is refused.
+    for size in [(641, 480), (640, 481), (65536, 65536)] {
+        assert_eq!(answer(&mut guest, &[av1_sequence(PLAIN), av1_key(Some(size))].concat()), 3, "{size:?}");
+    }
+    let mut others = vec![Sequence { profile: 1, ..PLAIN }, Sequence { profile: 2, ..PLAIN }];
+    others.extend((0..5).map(|i| Sequence { odd: std::array::from_fn(|k| u32::from(k == i)), ..PLAIN }));
+    for (n, other) in others.into_iter().enumerate() {
+        assert_eq!(answer(&mut guest, &[av1_sequence(other), av1_key(None)].concat()), 3, "sequence {n}");
+    }
+    // Units that end early, sizes that name more than there is, more frames than there may be,
+    // other units, a header with a layer, and no frame at all.
+    let (sequence, key) = (av1_sequence(PLAIN), av1_key(None));
+    let whole = [sequence.clone(), key.clone()].concat();
+    for end in 1..whole.len() {
+        assert_eq!(answer(&mut guest, &whole[..end]), 3, "{end} bytes");
+    }
+    let with = |frames: &[u8]| [&sequence, frames].concat();
+    let mut layer = key.clone();
+    layer[0] |= 4;
+    for unit in [
+        with(&[]),
+        with(&key.repeat(9)),
+        with(&layer),
+        with(&[0x32, 0xff, 0xff, 0xff, 0xff, 0x0f, 0]),
+        with(&[0x32, 0x80, 0x80, 0x80, 0x80, 0x80, 1, 0]),
+        with(&[0x32, 0]),
+        with(&[0x1a, 1, 0]),
+        with(&[0xb2, 1, 0]),
+        with(&sequence),
+        key.clone(),
+        [key.clone(), sequence.clone()].concat(),
+        vec![0x0a],
+    ] {
+        assert_eq!(answer(&mut guest, &unit), 3, "{unit:?}");
+    }
+    // The session is still good for a size it may have; what the empty frame gives is no picture.
+    assert_eq!(answer(&mut guest, &whole), 3);
+    assert_eq!(guest.request(CLOSE, session, 0, 0, &[]).command, DONE);
     guest.end();
 }
 

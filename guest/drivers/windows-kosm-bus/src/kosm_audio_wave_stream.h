@@ -131,13 +131,6 @@ NTSTATUS KosmAudioConfigureFormat(
 	Stream->WireFormat = wireFmt;
 	Stream->FrameBytes = frameBytes;
 	Stream->PeriodFrames = KOSM_AUDIO_DEFAULT_PERIOD_FRAMES;
-	Stream->MaxInflightFrames = KOSM_AUDIO_TARGET_INFLIGHT_FRAMES;
-	if (Stream->BufferBytes > 0u) {
-		ULONG halfBufFrames = (Stream->BufferBytes / frameBytes) / 2u;
-
-		if (halfBufFrames >= 256u && Stream->MaxInflightFrames > halfBufFrames)
-			Stream->MaxInflightFrames = halfBufFrames;
-	}
 
 	if (!Stream->IsCapture) {
 		KosmWriteOnce32(&Adapter->Hdr->playback_rate, Stream->SampleRate);
@@ -156,13 +149,24 @@ NTSTATUS KosmAudioConfigureFormat(
 	return STATUS_SUCCESS;
 }
 
+/*
+ * A stream begins at the start of its buffer. Windows goes STOP, ACQUIRE, PAUSE,
+ * RUN, so this is done on the way to STOP and with every new buffer, not at RUN,
+ * which may also be the end of a pause.
+ */
+static VOID KosmAudioRewindLocked(PKOSM_AUDIO_STREAM Stream)
+{
+	Stream->PushedTotalFrames = 0ULL;
+	Stream->CyclicCursorBytes = 0u;
+	Stream->LastNotifiedSlot = 0ULL;
+}
+
 NTSTATUS KosmAudioSetStreamState(
 	_In_ PKOSM_AUDIO_ADAPTER Adapter,
 	_In_ PKOSM_AUDIO_STREAM Stream,
 	_In_ KSSTATE NewState)
 {
 	KIRQL irql;
-	LARGE_INTEGER due;
 
 	if (!Adapter || !Stream || !Adapter->Hdr)
 		return STATUS_INVALID_PARAMETER;
@@ -173,39 +177,13 @@ NTSTATUS KosmAudioSetStreamState(
 
 	if (NewState == KSSTATE_RUN) {
 		if (!Stream->IsCapture) {
-			uint64_t head = KosmReadOnce64(&Adapter->PbRing->head);
-			uint64_t tail = KosmLoadAcquire64(&Adapter->PbRing->tail);
-			uint64_t used = head - tail;
-			uint64_t leftover = (Stream->FrameBytes > 0u && used <= (uint64_t)Adapter->PbCap)
-						    ? (used / Stream->FrameBytes) : 0ULL;
-
-			if (Stream->State == KSSTATE_STOP || Stream->State == KSSTATE_ACQUIRE) {
-				Stream->HwBaseFrames =
-					KosmLoadAcquire64(&Adapter->Hdr->playback_frames_consumed) +
-					leftover;
-				Stream->PushedTotalFrames = 0ULL;
-				Stream->CyclicCursorBytes = 0u;
-				Stream->LastNotifiedSlot = 0ULL;
-			}
 			Stream->State = KSSTATE_RUN;
-			Stream->HostActive = TRUE;
-			Stream->LastAudioTick100ns = KeQueryInterruptTime();
-
-			KosmStoreRelease32(&Adapter->PbRing->irq_state, KOSM_IRQ_ARMED);
-			KosmStoreRelease32(&Adapter->Hdr->playback_active, 1u);
-			KosmAudioPbFeedLocked(Adapter, TRUE);
-
-			due.QuadPart = -(LONGLONG)KOSM_AUDIO_IDLE_POLL_MS * 10000LL;
-			KeSetTimerEx(&Adapter->IdleTimer, due,
-				     (LONG)KOSM_AUDIO_IDLE_POLL_MS, &Adapter->IdleDpc);
-			Adapter->IdleTimerArmed = TRUE;
+			KosmAudioPbStartHostLocked(Adapter);
+			KosmAudioArmIdleTimerLocked(Adapter, KOSM_AUDIO_IDLE_POLL_MS);
 		} else if (Adapter->HasCapture && Adapter->CapRing) {
-			if (Stream->State == KSSTATE_STOP || Stream->State == KSSTATE_ACQUIRE) {
+			if (Stream->PushedTotalFrames == 0ULL) {
 				uint64_t head = KosmLoadAcquire64(&Adapter->CapRing->head);
 				KosmStoreRelease64(&Adapter->CapRing->tail, head);
-				Stream->PushedTotalFrames = 0ULL;
-				Stream->CyclicCursorBytes = 0u;
-				Stream->LastNotifiedSlot = 0ULL;
 			}
 			Stream->State = KSSTATE_RUN;
 			Stream->HostActive = TRUE;
@@ -216,6 +194,8 @@ NTSTATUS KosmAudioSetStreamState(
 	} else {
 		Stream->State = NewState;
 		Stream->HostActive = FALSE;
+		if (NewState == KSSTATE_STOP)
+			KosmAudioRewindLocked(Stream);
 		if (!Stream->IsCapture) {
 			KosmStoreRelease32(&Adapter->Hdr->playback_active, 0u);
 			KosmAudioRingDoorbell(Adapter, KOSM_AUDIO_QUEUE_PLAYBACK, 0u);
@@ -245,23 +225,9 @@ NTSTATUS KosmAudioGetStreamPosition(
 
 	KeAcquireSpinLock(&Stream->Lock, &irql);
 	if (!Stream->IsCapture) {
-		uint64_t consumed;
-		uint64_t delta;
-
-		if (Stream->State == KSSTATE_RUN && !Stream->HostActive &&
-		    Stream->CyclicBuf &&
-		    !KosmAudioBufferIsSilent(Stream->CyclicBuf, Stream->BufferBytes)) {
-			KosmAudioPbFeedLocked(Adapter, TRUE);
-		}
-		consumed = KosmLoadAcquire64(&Adapter->Hdr->playback_frames_consumed);
-		delta = (consumed > Stream->HwBaseFrames)
-				? (consumed - Stream->HwBaseFrames) : 0ULL;
-
-		if (delta > Stream->PushedTotalFrames)
-			delta = Stream->PushedTotalFrames;
-
-		Position->PlayOffset =
-			(delta * (uint64_t)Stream->FrameBytes) % (uint64_t)Stream->BufferBytes;
+		if (Stream->State == KSSTATE_RUN)
+			KosmAudioPbFeedLocked(Adapter);
+		Position->PlayOffset = (ULONGLONG)Stream->CyclicCursorBytes;
 		Position->WriteOffset = (ULONGLONG)Stream->CyclicCursorBytes;
 	} else {
 		if (Stream->State == KSSTATE_RUN)
@@ -278,31 +244,6 @@ NTSTATUS KosmAudioGetStreamPosition(
  * MSI-X 24/25 DPCs & Host Epoch Reset Handler
  * ------------------------------------------------------------------------ */
 
-static BOOLEAN KosmAudioShouldNotifyLocked(PKOSM_AUDIO_STREAM Stream,
-					     uint64_t TotalFrames)
-{
-	uint64_t periodBytes;
-	uint64_t totalBytes;
-	uint64_t slot;
-
-	if (!Stream->NotifyEvent)
-		return FALSE;
-	if (Stream->NotificationCount == 0u || Stream->BufferBytes == 0u ||
-	    Stream->FrameBytes == 0u) {
-		return TRUE;
-	}
-	periodBytes = (uint64_t)(Stream->BufferBytes / Stream->NotificationCount);
-	if (periodBytes == 0ULL)
-		return TRUE;
-	totalBytes = TotalFrames * (uint64_t)Stream->FrameBytes;
-	slot = totalBytes / periodBytes;
-	if (slot != Stream->LastNotifiedSlot) {
-		Stream->LastNotifiedSlot = slot;
-		return TRUE;
-	}
-	return FALSE;
-}
-
 static VOID NTAPI KosmAudioPbMsixDpc(_In_ PVOID Context, _In_ ULONG Vector)
 {
 	PKOSM_AUDIO_ADAPTER adapter = (PKOSM_AUDIO_ADAPTER)Context;
@@ -313,22 +254,14 @@ static VOID NTAPI KosmAudioPbMsixDpc(_In_ PVOID Context, _In_ ULONG Vector)
 
 	KeAcquireSpinLock(&adapter->Playback.Lock, &irql);
 	if (adapter->Playback.State == KSSTATE_RUN) {
-		uint64_t consumed;
-		uint64_t delta;
-
-		KosmAudioPbFeedLocked(adapter, FALSE);
+		KosmAudioPbFeedLocked(adapter);
 		KosmStoreRelease32(&adapter->PbRing->irq_state, KOSM_IRQ_ARMED);
 		KosmMb();
 		/* Dekker re-check: catch frames CoreAudio drained before irq_state was re-armed. */
-		KosmAudioPbFeedLocked(adapter, FALSE);
+		KosmAudioPbFeedLocked(adapter);
 
-		consumed = KosmLoadAcquire64(&adapter->Hdr->playback_frames_consumed);
-		delta = (consumed > adapter->Playback.HwBaseFrames)
-				? (consumed - adapter->Playback.HwBaseFrames) : 0ULL;
-		if (delta > adapter->Playback.PushedTotalFrames)
-			delta = adapter->Playback.PushedTotalFrames;
-		if (KosmAudioShouldNotifyLocked(&adapter->Playback, delta))
-			notifyEv = adapter->Playback.NotifyEvent;
+		notifyEv = KosmAudioPbNotifyLocked(&adapter->Playback);
+		KosmAudioPbPaceTimerLocked(adapter);
 	}
 	KeReleaseSpinLock(&adapter->Playback.Lock, irql);
 
@@ -582,7 +515,6 @@ static NTSTATUS KosmWaveStreamAllocateBufferImpl(
 	ULONG minBytes;
 	ULONG alignUnit;
 	ULONG allocBytes;
-	ULONG maxInflight;
 	PMDL mdl = NULL;
 	UCHAR *buf = NULL;
 	KIRQL irql;
@@ -600,9 +532,6 @@ static NTSTATUS KosmWaveStreamAllocateBufferImpl(
 		allocBytes = minBytes;
 	alignUnit = (NotificationCount == 3u) ? (3u * PAGE_SIZE) : PAGE_SIZE;
 	allocBytes = KosmAlignUp32(allocBytes, alignUnit);
-	maxInflight = (allocBytes / frameBytes) / 2u;
-	if (maxInflight > KOSM_AUDIO_TARGET_INFLIGHT_FRAMES)
-		maxInflight = KOSM_AUDIO_TARGET_INFLIGHT_FRAMES;
 
 	if (ws->PortStream) {
 		highest.QuadPart = (LONGLONG)0xFFFFFFFFFFFFFFFFULL;
@@ -625,8 +554,7 @@ static NTSTATUS KosmWaveStreamAllocateBufferImpl(
 		stream->CyclicMdl = mdl;
 		stream->BufferBytes = allocBytes;
 		stream->NotificationCount = NotificationCount;
-		stream->LastNotifiedSlot = 0ULL;
-		stream->MaxInflightFrames = maxInflight;
+		KosmAudioRewindLocked(stream);
 		stream->PortAllocated = TRUE;
 		KeReleaseSpinLock(&stream->Lock, irql);
 	} else {
@@ -636,8 +564,7 @@ static NTSTATUS KosmWaveStreamAllocateBufferImpl(
 			return status;
 		KeAcquireSpinLock(&stream->Lock, &irql);
 		stream->NotificationCount = NotificationCount;
-		stream->LastNotifiedSlot = 0ULL;
-		stream->MaxInflightFrames = maxInflight;
+		KosmAudioRewindLocked(stream);
 		KeReleaseSpinLock(&stream->Lock, irql);
 	}
 
@@ -679,15 +606,13 @@ static VOID STDMETHODCALLTYPE KosmWaveStream_GetHWLatency(
 	PKOSM_WAVERT_STREAM ws = CONTAINING_RECORD(This, KOSM_WAVERT_STREAM, Iface);
 
 	if (HwLatency) {
-		ULONG frameBytes = (ws->Stream && ws->Stream->FrameBytes > 0u)
-					   ? ws->Stream->FrameBytes : 4u;
-		ULONG inflight = (ws->Stream && ws->Stream->MaxInflightFrames > 0u)
-					 ? ws->Stream->MaxInflightFrames
-					 : KOSM_AUDIO_TARGET_INFLIGHT_FRAMES;
-
-		HwLatency->FifoSize = inflight * frameBytes;
+		/* No frame from the position on is read; the ring holds the delay (100 ns). */
+		HwLatency->FifoSize = 0u;
 		HwLatency->ChipsetDelay = 0u;
-		HwLatency->CodecDelay = 0u;
+		HwLatency->CodecDelay = (ws->Stream && !ws->Stream->IsCapture)
+						? (KOSM_AUDIO_TARGET_INFLIGHT_FRAMES * 10000u /
+						   (KOSM_AUDIO_DEFAULT_RATE / 1000u))
+						: 0u;
 	}
 }
 

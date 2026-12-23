@@ -15,8 +15,8 @@ use guesthouse_app_core::setup::checks::{Check, CheckState, gpu_verdict};
 use guesthouse_app_core::setup::driver::WINDOWS_DRIVER;
 use guesthouse_app_core::setup::intel_driver::INTEL_WINDOWS_DRIVER;
 use guesthouse_ui::areas::new_machine::{
-    AccessVm, AccountVm, CheckMark, CheckRowVm, DetailsVm, DriverRowVm, DriverStepVm, KindVm, NewMachineArea,
-    NewMachineDialogVm, NumberVm, RecipeViewerVm, RecipesVm, Secret, SetupVm, SourceRowVm,
+    AccessVm, AccountVm, CheckMark, CheckRowVm, DetailsVm, DriverRowVm, DriverStepVm, KindVm, NewBackendVm,
+    NewMachineArea, NewMachineDialogVm, NumberVm, RecipeViewerVm, RecipesVm, Secret, SetupVm, SourceRowVm,
 };
 use std::sync::atomic::Ordering;
 
@@ -36,6 +36,12 @@ const RECIPE_NOTE: &str = "A recipe sets a few of the machine's settings and giv
 const NO_RECIPE: &str = "Nothing extra";
 const CARD_NOTE: &str = "Windows is installed for this card's maker. It can move to another card of the same maker \
                          later, but not to another maker's.";
+const QEMU_NOTE: &str = "QEMU has everything Guesthouse offers. The native backend is Guesthouse's own VMM, which is \
+                         new and has run on few PCs.";
+const NATIVE_NOTE: &str = "Guesthouse's own VMM runs the machine. It is new and has run on few PCs.";
+const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and moves by itself at the end, which writes its disk \
+                                   again and takes a few minutes more. The disk from QEMU stays, so the machine can \
+                                   go back.";
 const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
@@ -130,6 +136,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         show_all_settings: true,
         cards,
         driver: driver_row(dialog),
+        backend: dialog.has_backends().then(|| backend(dialog, windows)),
         account: kind.filter(|kind| *kind != Kind::Plain).map(|kind| AccountVm {
             note: if kind == Kind::Windows { WINDOWS_ACCOUNT_NOTE } else { LINUX_ACCOUNT_NOTE }.to_owned(),
             user: dialog.user.clone(),
@@ -172,6 +179,18 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
             }
         }),
     }
+}
+
+/// What runs the machine, with what the native backend lacks, or why it can't run this one.
+fn backend(dialog: &Dialog, windows: bool) -> NewBackendVm {
+    let problem = dialog.native_problem();
+    let native = dialog.on_native();
+    let note = match problem {
+        Some(problem) => format!("{problem} This one runs on QEMU."),
+        None if native && windows => format!("{NATIVE_NOTE} {NATIVE_WINDOWS_NOTE}"),
+        None => if native { NATIVE_NOTE } else { QEMU_NOTE }.to_owned(),
+    };
+    NewBackendVm { native, can_choose: problem.is_none(), note }
 }
 
 fn place_line(dialog: &Dialog) -> String {

@@ -3,7 +3,7 @@
 use super::dispatch::apply_hover_cursor;
 use super::hub::AppWindowsHub;
 use super::plan::{Presence, waits_for_picture};
-use super::view::ViewRole;
+use super::view::{AppView, ViewRole};
 use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
@@ -189,6 +189,20 @@ impl AppWindowsHub {
         }
         self.frames_sent += 1;
         self.bench.record_recv_to_commit(started.elapsed());
+    }
+
+    /// Has the preview picture taken from the newest frame once one is due, also when the guest draws no
+    /// more. With no window open the guest's screen is empty, and the picture from before says more.
+    pub(super) fn keep_preview(&mut self) {
+        let shows_window =
+            |view: &AppView| view.is_window() && view.committed && view.cell.state != State::Minimized;
+        if !self.views.values().any(shows_window) || self.between.may_be_black(Instant::now()) {
+            return;
+        }
+        if let Some(frame) = &self.latest_frame {
+            let sdr_white_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
+            self.preview.frame_stays(frame, self.latest_frame_at, sdr_white_nits);
+        }
     }
 
     /// Shows the windows that wait for a picture of their own, once there is one, and any that has

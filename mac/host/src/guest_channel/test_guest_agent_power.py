@@ -95,6 +95,21 @@ class PowerTests(unittest.TestCase):
         time.sleep(1.5)
         self.assertEqual(self.calls("systemctl"), [])
 
+    def test_refused_only_while_a_program_holds_shutdowns_back(self):
+        busctl = self.dir / "busctl"
+        for held, blocked in (("shutdown:sleep", True), ("handle-power-key:sleep", False), ("", False)):
+            busctl.write_text(f"#!/bin/sh\necho 's \"{held}\"'\n")
+            busctl.chmod(0o755)
+            HELPER["power"].__globals__["power_asked"] = None
+            self.assertEqual(self.ask("off")["ok"], not blocked, held)
+        self.assertEqual(len(self.calls("systemd-run")), 2)
+        busctl.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+        HELPER["power"].__globals__["power_asked"] = None
+        self.assertFalse(self.ask("off")["ok"], "too busy to say")
+        busctl.write_text("#!/bin/sh\nexit 1\n")
+        HELPER["power"].__globals__["power_asked"] = None
+        self.assertTrue(self.ask("off")["ok"], "no logind to ask")
+
     def test_the_action_outlives_the_helper(self):
         # The helper answers on its port and is gone at once, as when the shutdown stops it.
         code = (

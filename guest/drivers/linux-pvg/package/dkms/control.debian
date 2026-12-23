@@ -8,7 +8,9 @@ Priority: optional
 Description: Guesthouse: kernel driver for the Mac's graphics device (DKMS)
  The driver pvg for Kosmodrom's device, as the Mac app gives it to a Linux
  guest: the display, its surfaces, and the memory and waits our Vulkan
- driver shares with the Mac. DKMS builds it for each installed kernel. On Debian 13 that is
+ driver shares with the Mac. With it come the drivers for the app's bus:
+ sound, the clipboard, video decoding and the guest helper.
+ DKMS builds them for each installed kernel. On Debian 13 that is
  the kernel of trixie-backports (7.3 or later); trixie's own 6.12 is too old.
  .
  Built from @SOURCE@.

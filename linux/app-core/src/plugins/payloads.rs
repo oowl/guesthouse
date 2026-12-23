@@ -448,6 +448,10 @@ fn failures(payloads: &[PlannedPayload], said: &[Said]) -> Option<Vec<String>> {
 /// was turned off or taken off: the ones they still want stay as they are, with their keys. What comes
 /// of it goes to the log, and a guest that doesn't answer has them taken out at the next start.
 pub fn take_out_now(context: &Context, machine: &Machine, id: &str) {
+    // A Windows on a drive of this PC was never given one.
+    if machine.starts_from_drive() {
+        return;
+    }
     let has_payload = listing(context).find(id).is_some_and(|entry| entry.manifest.guest.windows.is_some());
     if !has_payload || machine.kind != crate::machine::Kind::Windows || !machine.has_gpu() {
         return;

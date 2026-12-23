@@ -22,7 +22,7 @@
 
 use super::CardWork;
 use super::copies::CopyKind;
-use crate::xe::batch::{self, BlitSide, Tiling};
+use crate::xe::batch;
 use crate::xe_query::IpVersion;
 use guesthouse_backend::{
     BackendError, HostServices, MapMemoryType, MapRequest, MemoryId, SpaceId, UnmapRequest,
@@ -35,9 +35,6 @@ pub const MOVE_PIECE: u64 = 32 << 20;
 /// How many moves that went by the CPU instead the log gets at info level. The rest go to the debug
 /// log.
 const CPU_INSTEAD_TO_SAY: u64 = 16;
-
-/// The rows of a fast copy: a page, as `xe_migrate_copy` gives `emit_copy`.
-const FAST_COPY_PITCH: u32 = 0x1000;
 
 /// How the copy engine moves a piece.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,13 +68,19 @@ pub(super) struct Moves {
     copy: Option<MoveCopy>,
     /// A move's copy never ended, so later moves go by the CPU.
     stuck: bool,
-    /// Moves that went by the CPU though the card has `MEM_COPY`.
+    /// Moves that went by the CPU though the card has a copy instruction.
     cpu_instead: u64,
 }
 
 impl Moves {
-    pub fn for_card(ip: Option<IpVersion>) -> Self {
-        Self { copy: ip.and_then(MoveCopy::for_version), ..Self::default() }
+    pub fn for_card(device: u16, ip: Option<IpVersion>) -> Self {
+        // DG2 predates GMD_ID, so xe can report its graphics version as 0.00.
+        let copy = if crate::generation::is_dg2(device) {
+            Some(MoveCopy::FastCopy)
+        } else {
+            ip.and_then(MoveCopy::for_version)
+        };
+        Self { copy, ..Self::default() }
     }
 }
 
@@ -89,6 +92,11 @@ struct Piece {
 }
 
 impl CardWork {
+    /// The startup copy couldn't prove the move's instruction on this card.
+    pub(crate) fn move_by_cpu_only(&mut self) {
+        self.moves.copy = None;
+    }
+
     /// Moves `size` bytes from a buffer on the card to the guest's pages adopted as `to`, by the copy
     /// engine in `own_space` where it can, and by the CPU where it can't.
     pub fn preserve(
@@ -217,7 +225,11 @@ fn copy_instructions(
 ) -> Result<Vec<u32>, BackendError> {
     match copy {
         MoveCopy::MemCopy => mem_copies(source, target, length, mocs.unwrap_or(0)),
-        MoveCopy::FastCopy => fast_copy_rows(source, target, length, mocs),
+        MoveCopy::FastCopy => batch::fast_copy_pages(source, target, length)
+            .map(|copy| copy.to_vec())
+            .map_err(|batch::NotEncodable(why)| {
+                BackendError::new(format!("the fast copy can't be given this: {why}"))
+            }),
     }
 }
 
@@ -238,28 +250,6 @@ fn mem_copies(source: u64, target: u64, length: u64, mocs: u32) -> Result<Vec<u3
         done += bytes;
     }
     Ok(words)
-}
-
-/// One `XY_FAST_COPY_BLT` of `length` bytes in rows of [`FAST_COPY_PITCH`], each row a page of
-/// 32-bit pixels, as `emit_xy_fast_copy` writes it.
-fn fast_copy_rows(
-    source: u64,
-    target: u64,
-    length: u64,
-    mocs: Option<u32>,
-) -> Result<Vec<u32>, BackendError> {
-    let pitch = u64::from(FAST_COPY_PITCH);
-    if !length.is_multiple_of(pitch) {
-        return Err(BackendError::new(format!("{length:#x} bytes aren't whole rows of the fast copy")));
-    }
-    let rows =
-        u32::try_from(length / pitch).map_err(|_| BackendError::new("too many rows for one fast copy"))?;
-    let side = |address| BlitSide { address, pitch: FAST_COPY_PITCH, tiling: Tiling::Linear, x: 0, y: 0 };
-    let width = FAST_COPY_PITCH / batch::FAST_COPY_PIXEL_BYTES;
-    let copy = batch::fast_copy(&side(source), &side(target), width, rows, mocs).map_err(
-        |batch::NotEncodable(why)| BackendError::new(format!("the fast copy can't be given this: {why}")),
-    )?;
-    Ok(copy.to_vec())
 }
 
 #[cfg(test)]
@@ -367,7 +357,31 @@ mod tests {
     }
 
     #[test]
+    fn dg2_without_a_reported_ip_moves_by_fast_copy_unless_the_self_test_failed() {
+        let mut card = card::tests::battlemage();
+        card.pci.device = 0x56A5;
+        card.config.device_id = card.pci.device;
+        card.gts[0].ip = IpVersion::default();
+        let xe = FakeXe::default();
+        let work = CardWork::new(Box::new(xe.clone()), &card, Stage::Everything, Keying::BindingIndex);
+        let mut rig = Rig::on(work.unwrap(), xe);
+        assert_eq!(rig.work.moves.copy, Some(MoveCopy::FastCopy));
+        let (from, to, pages, picture) = rig.ends(0x1_0000);
+        rig.preserve(from, to, 0x1_0000);
+        assert_eq!(pages.bytes(), picture);
+        assert_eq!(rig.xe.calls_named("exec").len(), 1);
+        assert_eq!(rig.mappings_left(), 0);
+        rig.work.move_by_cpu_only();
+        let (from, to, pages, picture) = rig.ends(0x1_0000);
+        rig.preserve(from, to, 0x1_0000);
+        assert_eq!(pages.bytes(), picture);
+        assert_eq!(rig.xe.calls_named("exec").len(), 1, "no second copy on the card");
+    }
+
+    #[test]
     fn each_card_moves_as_the_kernel_does() {
+        assert_eq!(Moves::for_card(0x56A5, None).copy, Some(MoveCopy::FastCopy));
+        assert_eq!(Moves::for_card(0, None).copy, None);
         let version = |major, minor| MoveCopy::for_version(IpVersion { major, minor, revision: 0 });
         assert_eq!(version(20, 1), Some(MoveCopy::MemCopy), "Battlemage");
         assert_eq!(version(30, 0), Some(MoveCopy::MemCopy));

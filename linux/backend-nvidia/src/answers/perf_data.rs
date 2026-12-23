@@ -37,7 +37,9 @@ fn put_word(answer: &mut [u8], at: usize, value: u32) {
 }
 
 fn hertz(megahertz: Option<u32>) -> Option<u64> {
-    megahertz.map(|megahertz| u64::from(megahertz) * HERTZ_PER_MEGAHERTZ)
+    megahertz
+        .filter(|&mhz| mhz != 0 && mhz != u32::MAX)
+        .map(|megahertz| u64::from(megahertz) * HERTZ_PER_MEGAHERTZ)
 }
 
 /// A blank answer of the size asked for, holding the node or adapter number the guest sent.
@@ -141,6 +143,24 @@ mod tests {
         assert_eq!(word(&out, ADAPTER_TEMPERATURE), 400);
         assert_eq!(word(&out, ADAPTER_POWER), 100, "60 W of 600 W is 10.0%");
         assert_eq!(out[ADAPTER_POWERED_ON], 1);
+    }
+
+    #[test]
+    fn an_absent_memory_clock_keeps_thermal_and_power_readings() {
+        for missing in [None, Some(0), Some(u32::MAX)] {
+            let snapshot = Snapshot { memory_megahertz: missing, memory_most_megahertz: missing, ..live() };
+            let mut out = Vec::new();
+            let query = query(QUERY_ADAPTER_SPEED, ADAPTER_SIZE, &[1; 8]);
+            assert_eq!(answer(&query, &snapshot, &mut out), Some(Status::SUCCESS));
+            assert_eq!(&out[..8], &[1; 8]);
+            assert_eq!(long(&out, ADAPTER_MEMORY_FREQUENCY), 0);
+            assert_eq!(long(&out, ADAPTER_MOST_MEMORY_FREQUENCY), 0);
+            assert_eq!(word(&out, ADAPTER_TEMPERATURE), 400);
+            assert_eq!(word(&out, ADAPTER_POWER), 100);
+            let snapshot = Snapshot { memory_most_megahertz: missing, ..live() };
+            let out = adapter_answer(&query, &snapshot);
+            assert_eq!(long(&out, ADAPTER_MOST_MEMORY_FREQUENCY), 14_000_000_000);
+        }
     }
 
     #[test]

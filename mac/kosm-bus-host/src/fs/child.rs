@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Seatbelt-sandboxed `guesthouse-fsd --shm` child process management.
+//! Spawn and reap `guesthouse-fsd --shm` with fixed descriptors for the shared slabs.
 
-use super::shm::{GHFS_CTRL_FD, GHFS_SHM_FD, move_fd_above};
+#[cfg(target_os = "macos")]
+use super::shm::move_fd_above;
+use super::shm::{GHFS_CTRL_FD, GHFS_SHM_FD};
 use crate::FsConfig;
-use crate::shm::{set_nonblock, set_nosigpipe};
-use std::ffi::{CString, c_char, c_int};
+use crate::shm::set_nonblock;
+#[cfg(target_os = "macos")]
+use crate::shm::set_nosigpipe;
+use std::ffi::c_int;
+#[cfg(target_os = "macos")]
+use std::ffi::{CString, c_char};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn posix_spawn_file_actions_addchdir_np(
         file_actions: *mut libc::posix_spawn_file_actions_t,
@@ -55,6 +65,63 @@ pub(super) struct FsdChild {
 }
 
 impl FsdChild {
+    #[cfg(target_os = "linux")]
+    pub(super) fn spawn(spec: &FsdSpawnSpec, shm_fd: RawFd, ctrl_fd: RawFd) -> io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        debug_assert!(shm_fd > GHFS_CTRL_FD && ctrl_fd > GHFS_CTRL_FD);
+        let (req_r, req_w) = std::io::pipe()?;
+        let (rep_r, rep_w) = std::io::pipe()?;
+        set_nonblock(req_w.as_raw_fd())?;
+        set_nonblock(rep_r.as_raw_fd())?;
+        let parent = std::process::id();
+        let mut cmd = Command::new(&spec.fsd_bin);
+        cmd.env_clear()
+            .current_dir("/")
+            .arg("--shm")
+            .arg(spec.mode_arg)
+            .arg(&spec.share_path)
+            .stdin(req_r)
+            .stdout(rep_w)
+            .stderr(Stdio::null());
+        if spec.cache_ms > 0 {
+            cmd.arg(spec.cache_ms.to_string());
+        }
+        // SAFETY: both sources are held above fd 4 for the duration of spawn.
+        // Only async-signal-safe operations run between fork and exec. Mark
+        // descriptors >= 5 CLOEXEC so the std exec-error pipe still works.
+        unsafe {
+            cmd.pre_exec(move || {
+                // The child must never gain privileges by executing a setuid file.
+                #[cfg(target_arch = "x86_64")]
+                guesthouse_jail::no_new_privileges()?;
+                // guesthouse-jail's Linux seccomp tables are x86_64-only.
+                #[cfg(not(target_arch = "x86_64"))]
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                if libc::dup2(shm_fd, GHFS_SHM_FD) < 0
+                    || libc::dup2(ctrl_fd, GHFS_CTRL_FD) < 0
+                    || libc::syscall(libc::SYS_close_range, 5u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // Reaping is shared with the supervisor through waitpid.
+        let pid = cmd.spawn()?.id() as libc::pid_t;
+        Ok(Self { pid, req_tx: req_w.into(), rep_rx: rep_r.into(), started_at: Instant::now() })
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn spawn(spec: &FsdSpawnSpec, shm_fd: RawFd, ctrl_fd: RawFd) -> io::Result<Self> {
         let c_bin = CString::new(spec.fsd_bin.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "fsd_bin contains NUL"))?;

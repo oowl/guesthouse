@@ -49,7 +49,7 @@ static UINT clamp_setting(DWORD value)
 	return value > CAP_MOST ? CAP_MOST : (UINT)value;
 }
 
-static BOOL is_compositor(void)
+BOOL umd_is_compositor(void)
 {
 	WCHAR image[MAX_PATH];
 	DWORD n = GetModuleFileNameW(NULL, image, MAX_PATH), i;
@@ -81,7 +81,7 @@ static BOOL CALLBACK read_setting(INIT_ONCE *once, void *arg, void **context)
 		for (i = 0; i < n && text[i] >= '0' && text[i] <= '9'; i++)
 			value = value * 10 + (DWORD)(text[i] - '0');
 	}
-	if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 || is_compositor())
+	if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 || umd_is_compositor())
 		value = CAP_OFF;
 	ticks_a_second = (ULONGLONG)frequency.QuadPart;
 	setting = clamp_setting(value);

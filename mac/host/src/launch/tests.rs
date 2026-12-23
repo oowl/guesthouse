@@ -27,6 +27,7 @@ fn launch() -> Launch {
         firmware_vars: "/m/win/edk2-arm-vars.fd".into(),
         stick: None,
         manual_linux: false,
+        disk_first: false,
         installer: None,
         disc: None,
         answer_disc: None,

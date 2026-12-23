@@ -1,35 +1,42 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! `smoltcp 0.14` TCP transparent proxy, `kqueue` BSD socket NAT engine,
+//! `smoltcp 0.14` TCP transparent proxy, nonblocking socket NAT engine,
 //! `hostfwd`/`guestfwd` bridges, UDP NAT, DNS proxy, and ICMP ping for Kosm-Net.
 
 mod dispatch;
 mod dns_tcp;
-mod kqueue;
 mod smol;
 mod sockets;
+mod tags;
 mod tcp;
+#[cfg(test)]
+mod tests_v6;
 mod udp_icmp;
 
-pub(crate) use self::kqueue::NetKqueue;
-
-use self::kqueue::{
+use self::smol::{SmolShmDevice, build_smoltcp_iface};
+use self::sockets::{open_tcp_listener, open_udp_bound};
+use self::tags::{
     TAG_DNS_UDP, TAG_DOORBELL, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP_PING, TAG_STOP, TAG_TCP_CONN,
     TAG_UDP_NAT, make_tag, split_tag,
 };
-use self::smol::{SmolShmDevice, build_smoltcp_iface};
-use self::sockets::{open_tcp_listener, open_udp_bound};
 use self::tcp::{HostFwdTcpListener, TCP_HALF_OPEN_TIMEOUT, TcpConn, TcpFourTuple};
 use self::udp_icmp::{
     DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, IcmpPingEntry, UDP_IDLE_TIMEOUT,
     UdpNatEntry, UdpNatKey,
 };
+#[cfg(target_os = "linux")]
+use crate::net::address_watch::AddressWatch;
 use crate::net::dhcp_dns::{
     ETH_HLEN, GUEST_IPV4, GW_IPV4, GW_IPV6_LL, GW_MAC, build_arp_reply, build_ipv6_icmp_frame,
-    discover_upstream_dns,
+    snapshot_helper_dns,
 };
-use crate::net::egress::{EgressPolicy, NatBudget};
+use crate::net::egress::{
+    DNS_PORT, EgressPolicy, HostIpSnapshot, NatBudget, current_nofile_limit, discover_upstream_dns,
+    snapshot_host_ips,
+};
+use crate::net::reach::Reach;
 use crate::net::ring::{NetRingSet, NetTxRings};
-use crate::shm::PipePair;
+use crate::os_poll::Poller;
+use crate::shm::{Doorbell, PipePair};
 use crate::{NetConfig, NetGuestFwd, NetHostFwd};
 use smoltcp::iface::{Interface, PollResult, SocketSet};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
@@ -37,7 +44,7 @@ use smoltcp::wire::EthernetAddress;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -92,6 +99,67 @@ impl PreboundHostFwds {
     pub(crate) fn bound_ports(&self) -> &[(u16, bool)] {
         &self.bound_ports
     }
+
+    /// Another descriptor of each TCP forward's listener.
+    pub(crate) fn tcp_listeners(&self) -> io::Result<Vec<OwnedFd>> {
+        self.tcp.iter().map(|listener| listener.fd.try_clone()).collect()
+    }
+}
+
+/// Captured before sandbox entry and reused for every authenticated session.
+/// Keep the addresses independent of the effective loopback policy negotiated in HELLO.
+#[derive(Clone)]
+pub(super) struct NetEnvironment {
+    host_ips: HostIpSnapshot,
+    upstream_dns: Vec<SocketAddr>,
+    nofile: usize,
+    refresh: bool,
+    reach: Reach,
+    #[cfg(target_os = "linux")]
+    watch: Option<Arc<AddressWatch>>,
+}
+
+impl NetEnvironment {
+    fn capture(upstream_dns: Vec<SocketAddr>, refresh: bool) -> Self {
+        Self {
+            host_ips: snapshot_host_ips(),
+            upstream_dns,
+            nofile: current_nofile_limit(),
+            refresh,
+            reach: Reach::Anywhere,
+            #[cfg(target_os = "linux")]
+            watch: None,
+        }
+    }
+
+    pub(super) fn for_helper(reach: Reach, bridged: bool) -> io::Result<Self> {
+        let environment = match &reach {
+            // Seatbelt permits periodic discovery. The Linux helper has the watch below for the
+            // addresses, and may no longer be able to read the resolver configuration.
+            Reach::Anywhere => Self::capture(snapshot_helper_dns(), cfg!(target_os = "macos")),
+            // The host's own name servers are never asked for these, so they aren't looked up, and
+            // no refresh may bring them in later.
+            Reach::HostOnly => Self::capture(Vec::new(), false),
+            Reach::OnlyThrough(only) => Self::capture(vec![SocketAddr::new(only.dns, DNS_PORT)], false),
+        };
+        // A guest that could reach an address the host only got later would have every service there
+        // that listens on all of them. A bridge hands each frame on, whomever it is for.
+        #[cfg(target_os = "linux")]
+        let watch =
+            (!bridged && reach != Reach::HostOnly).then(|| AddressWatch::open().map(Arc::new)).transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = bridged;
+        Ok(Self {
+            reach,
+            #[cfg(target_os = "linux")]
+            watch,
+            ..environment
+        })
+    }
+
+    pub(super) fn uses_loopback_dns(&self) -> bool {
+        self.upstream_dns.iter().any(|sa| sa.ip().is_loopback())
+    }
 }
 
 /// Startup result returned synchronously from binding `host_fwds` before spawning the worker.
@@ -101,14 +169,17 @@ pub(crate) struct PreparedNetEngine {
 }
 
 pub(crate) struct NetEngine {
-    kq: NetKqueue,
+    kq: Poller,
     stop_pipe: Arc<PipePair>,
-    doorbells: Arc<[Option<PipePair>; 8]>,
+    doorbells: Arc<[Option<Doorbell>; 8]>,
     reset_flag: Arc<AtomicBool>,
     stats: Arc<NetStats>,
 
     mtu: u32,
     egress: EgressPolicy,
+    reach: Reach,
+    /// The log has been told that the one interface has gone.
+    told_cut: bool,
     budget: NatBudget,
     tx_batch_truncated: bool,
     guest_mac: EthernetAddress,
@@ -121,10 +192,8 @@ pub(crate) struct NetEngine {
     next_id: usize,
     next_ephemeral_port: u16,
     last_neighbor_refresh: Instant,
-    last_dns_refresh: Instant,
+    last_dns_refresh: Option<Instant>,
     upstream_dns: Vec<SocketAddr>,
-    #[cfg(test)]
-    dns_override_pinned: bool,
 
     tx_rings: Option<NetTxRings>,
     dev: SmolShmDevice,
@@ -165,14 +234,24 @@ impl NetEngine {
         mtu: u32,
         guest_mac: EthernetAddress,
         rings: NetRingSet,
-        doorbells: Arc<[Option<PipePair>; 8]>,
+        doorbells: Arc<[Option<Doorbell>; 8]>,
         stop_pipe: Arc<PipePair>,
         reset_flag: Arc<AtomicBool>,
         stats: Arc<NetStats>,
     ) -> io::Result<PreparedNetEngine> {
         let prebound = PreboundHostFwds::bind(&cfg.host_fwds)?;
         Self::prepare_with_prebound(
-            cfg, mtu, guest_mac, rings, doorbells, stop_pipe, reset_flag, stats, prebound, false,
+            cfg,
+            mtu,
+            guest_mac,
+            rings,
+            doorbells,
+            stop_pipe,
+            reset_flag,
+            stats,
+            prebound,
+            NetEnvironment::capture(discover_upstream_dns(), true),
+            false,
         )
         .map_err(|(_, err)| err)
     }
@@ -180,19 +259,20 @@ impl NetEngine {
     /// Prepares a `NetEngine` using already-bound `PreboundHostFwds` (no `bind()`/`listen()`
     /// syscalls performed), returning `prebound` intact on error so the caller can reuse it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_with_prebound(
+    pub(super) fn prepare_with_prebound(
         cfg: &NetConfig,
         mtu: u32,
         guest_mac: EthernetAddress,
         rings: NetRingSet,
-        doorbells: Arc<[Option<PipePair>; 8]>,
+        doorbells: Arc<[Option<Doorbell>; 8]>,
         stop_pipe: Arc<PipePair>,
         reset_flag: Arc<AtomicBool>,
         stats: Arc<NetStats>,
         mut prebound: PreboundHostFwds,
+        environment: NetEnvironment,
         tcp_tx_csum: bool,
     ) -> Result<PreparedNetEngine, (PreboundHostFwds, io::Error)> {
-        let kq = match NetKqueue::new() {
+        let kq = match Poller::new() {
             Ok(kq) => kq,
             Err(err) => return Err((prebound, err)),
         };
@@ -233,9 +313,15 @@ impl NetEngine {
         let guest_fwd_ips: Vec<Ipv4Addr> =
             cfg.guest_fwds.iter().map(|g| Ipv4Addr::from_bits(g.guest_ipv4)).collect();
 
-        let upstream_dns = discover_upstream_dns();
-        let egress = EgressPolicy::new(cfg.host_loopback);
-        let budget = NatBudget::for_current_rlimit(512);
+        let egress =
+            EgressPolicy::from_snapshot(cfg.host_loopback, environment.host_ips, environment.refresh);
+        let egress = if environment.reach == Reach::HostOnly { egress.closed() } else { egress };
+        #[cfg(target_os = "linux")]
+        let egress = match environment.watch {
+            Some(watch) => egress.watching(watch),
+            None => egress,
+        };
+        let budget = NatBudget::for_rlimit(environment.nofile);
 
         let mut engine = Self {
             kq,
@@ -245,6 +331,8 @@ impl NetEngine {
             stats,
             mtu,
             egress,
+            reach: environment.reach,
+            told_cut: false,
             budget,
             tx_batch_truncated: false,
             guest_mac,
@@ -256,10 +344,8 @@ impl NetEngine {
             next_id: 1,
             next_ephemeral_port: 49_152,
             last_neighbor_refresh: start_time - NEIGHBOR_REFRESH_INTERVAL,
-            last_dns_refresh: start_time,
-            upstream_dns,
-            #[cfg(test)]
-            dns_override_pinned: false,
+            last_dns_refresh: environment.refresh.then_some(start_time),
+            upstream_dns: environment.upstream_dns,
             tx_rings: Some(tx_rings),
             dev,
             iface,
@@ -313,7 +399,23 @@ impl NetEngine {
         }
         if let Some(servers) = upstream_dns_override {
             self.upstream_dns = servers;
-            self.dns_override_pinned = true;
+            self.last_dns_refresh = None;
+        }
+    }
+
+    /// Says once in the log that the interface the guest is held to has gone. The kernel refuses its
+    /// sockets by itself, and without this nothing would say why the guest is offline.
+    pub(super) fn note_if_cut(&mut self, err: &io::Error) {
+        if self.told_cut || err.raw_os_error() != Some(libc::ENODEV) {
+            return;
+        }
+        if let Some(interface) = self.reach.interface() {
+            eprintln!(
+                "kosm-net-helper: {} went away, so this machine's network is cut until the machine is \
+                 started again",
+                interface.name()
+            );
+            self.told_cut = true;
         }
     }
 
@@ -381,12 +483,11 @@ impl NetEngine {
         }
     }
 
-    /// Main `kqueue` event loop running on the dedicated `kosm-net-io` thread.
+    /// Main event loop running on the dedicated `kosm-net-io` thread.
     /// Returns the pre-bound `hostfwd` sockets on clean shutdown so an out-of-process helper
     /// can retain them across sessions or drop them cleanly.
     pub(crate) fn run(mut self) -> PreboundHostFwds {
-        // SAFETY: zero-initialized `libc::kevent` array is valid output storage for `kevent()`.
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 64];
+        let mut events = [crate::os_poll::Event::default(); 64];
 
         loop {
             if self.reset_flag.swap(false, Ordering::AcqRel) {
@@ -409,7 +510,7 @@ impl NetEngine {
                 self.tcp_reap_needed = true;
             }
 
-            // 4. O(ready) TCP pumping driven by guest TX packets & kqueue readiness tokens.
+            // 4. O(ready) TCP pumping driven by guest TX packets & socket readiness.
             let pumped = self.pump_ready_tcp_conns();
 
             // 5. Burst-flush newly-queued host->guest TCP segments & window updates into SHM.
@@ -439,7 +540,7 @@ impl NetEngine {
             self.dev.tx_sink.rings.flush_rx_irqs();
 
             // If a full TX batch was drained or progress was made and more TX work is waiting,
-            // keep spinning without blocking in kevent to sustain multi-Gbit/s streaming.
+            // keep spinning without blocking to sustain multi-Gbit/s streaming.
             if (drained_tx > 0 || pumped) && self.has_immediate_tx_work() {
                 continue;
             }
@@ -449,7 +550,7 @@ impl NetEngine {
                 continue;
             }
 
-            // 9. Compute exact kqueue sleep timeout (None = 0 idle wakeups/s when idle!).
+            // 9. Compute the poll timeout (None = 0 idle wakeups/s when idle!).
             let timeout = self.compute_wait_timeout();
 
             let n = match self.kq.wait(&mut events, timeout) {
@@ -463,7 +564,7 @@ impl NetEngine {
 
             let mut should_stop = false;
             for ev in &events[..n] {
-                let (kind, id) = split_tag(ev.udata as usize);
+                let (kind, id) = split_tag(ev.tag);
                 match kind {
                     TAG_STOP => {
                         self.stop_pipe.drain();
@@ -485,7 +586,7 @@ impl NetEngine {
                         self.read_hostfwd_udp(id);
                     }
                     TAG_TCP_CONN => {
-                        self.handle_tcp_host_event(id, ev.filter, ev.flags);
+                        self.handle_tcp_host_event(id, ev.writable);
                     }
                     TAG_UDP_NAT => {
                         self.read_udp_nat(id);
@@ -569,6 +670,8 @@ impl NetEngine {
         let now = self.smol_now();
         self.iface = build_smoltcp_iface(&mut self.dev, now);
         self.refresh_guest_neighbor(true);
+        // The new interface has no neighbours, and the guest comes back with the address it had.
+        self.guest_ipv6 = None;
     }
 
     fn shutdown_all_sockets(&mut self) {

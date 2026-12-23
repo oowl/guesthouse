@@ -27,7 +27,7 @@ pub(super) const MAX_AUDIO_PERIOD_FRAMES: u32 = 16_384;
 const PCM_CHUNK_BYTES: usize = 4096;
 const CAPTURE_CHUNK_FRAMES: usize = 512;
 
-/// Self-contained `MAP_SHARED` mapping of a received POSIX SHM descriptor used by
+/// Self-contained `MAP_SHARED` mapping of a received SHM descriptor used by
 /// `AudioHelperServer` without modifying `crate::shm`.
 pub(super) struct MappedAudioShm {
     _fd: OwnedFd,
@@ -49,7 +49,7 @@ impl MappedAudioShm {
                 "audio SHM size must be non-zero and 16 KiB aligned",
             ));
         }
-        // SAFETY: `fd` has been validated as a POSIX SHM descriptor of exact `size` bytes.
+        // SAFETY: `fd` has been validated as a SHM descriptor of exact `size` bytes.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -157,23 +157,27 @@ pub(super) fn clamp_audio_period(raw: u32) -> u32 {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct MachTimebaseInfo {
     numer: u32,
     denom: u32,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 pub(super) struct MonotonicClock {
     numer: u64,
     denom: u64,
 }
 
+#[cfg(target_os = "macos")]
 impl MonotonicClock {
     pub(super) fn new() -> Self {
         let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
@@ -192,6 +196,21 @@ impl MonotonicClock {
         // SAFETY: `mach_absolute_time` is a lock-free userspace counter read on macOS.
         let ticks = unsafe { mach_absolute_time() };
         ((u128::from(ticks) * u128::from(self.numer)) / u128::from(self.denom)) as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(super) struct MonotonicClock;
+
+#[cfg(target_os = "linux")]
+impl MonotonicClock {
+    pub(super) fn new() -> Self {
+        Self
+    }
+
+    pub(super) fn now_ns(&self) -> u64 {
+        crate::shm::monotonic_ns()
     }
 }
 
@@ -319,6 +338,7 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
 
 /// Real-time variant invoked from the CoreAudio HAL render callback: offloads
 /// playback MSI-X delivery to `kosm-audio-mgr` so the RT thread never traps into HVF GIC.
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn render_playback_frames_rt(state: &PlaybackRenderState, out: &mut [f32]) -> bool {
     render_playback_frames_inner(state, out, true)
 }

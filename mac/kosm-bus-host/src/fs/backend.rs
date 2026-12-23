@@ -2,10 +2,11 @@
 //! Backend abstraction (`Local` in-process vs `Supervised` out-of-process) for `FsWorker`.
 
 use super::child::{FsdChild, FsdSpawnSpec};
-use super::limiter::{FsKqueue, RestartDecision, RestartLimiter};
+use super::limiter::{RestartDecision, RestartLimiter};
 use super::shm::{CtrlShmRegion, GHFS_DB_FLAG_FULL_INVAL, GHFS_DB_INVAL, GhfsDoorbell};
 use super::supervisor_client::{SupervisorClient, SupervisorEvent};
 use super::watcher::{InvalEvent, InvalQueue};
+use crate::os_poll::Poller;
 use guesthouse_kosm_bus_proto::{KOSM_FS_INVAL_PATH_MAX, KOSM_FS_INVAL_RING};
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -197,7 +198,7 @@ impl FsBackend {
     /// `SUP_REQ_NOTIFY_ACK` to `FsdSupervisor`. Returns `false` if the supervisor disconnected.
     pub(super) fn credit_notify(
         &mut self,
-        kq: &FsKqueue,
+        kq: &Poller,
         sup_write_tag: usize,
         credit: u64,
         dropped: u64,
@@ -272,7 +273,7 @@ impl FsBackend {
     /// Requests a respawn from `FsdSupervisor`; returns `false` if the supervisor disconnected.
     pub(super) fn request_supervised_respawn(
         &mut self,
-        kq: &FsKqueue,
+        kq: &Poller,
         sup_write_tag: usize,
         reason: u64,
     ) -> bool {
@@ -288,9 +289,9 @@ impl FsBackend {
         client.flush_tx(kq, sup_write_tag)
     }
 
-    pub(super) fn detach_supervisor(&mut self, kq: &FsKqueue) {
+    pub(super) fn detach_supervisor(&mut self, kq: &Poller) {
         if let Self::Supervised { client, .. } = self {
-            client.detach_from_kqueue(kq);
+            client.detach_from_poller(kq);
         }
     }
 }

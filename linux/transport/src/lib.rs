@@ -8,7 +8,10 @@ mod frame;
 mod ranges;
 mod stream;
 
-pub use frame::{FrameFlags, FrameHeader, FrameKind, HEADER_SIZE, MAX_OUTGOING_PAYLOAD};
+pub use frame::{
+    EVENT_ANSWERS_RESETS, EVENT_AT_REST, FLAG_ANSWER_RESETS, FrameFlags, FrameHeader, FrameKind, HEADER_SIZE,
+    MAX_OUTGOING_PAYLOAD,
+};
 pub use ranges::{GpaRange, GpaRanges, split_ranges};
 pub use stream::{Frame, FrameStream};
 

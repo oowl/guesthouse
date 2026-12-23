@@ -3,13 +3,13 @@
 //! and unprivileged ICMPv4 ping proxy.
 
 use super::NetEngine;
-use super::kqueue::{TAG_DNS_UDP, TAG_ICMP_PING, TAG_UDP_NAT, make_tag};
 use super::sockets::{open_icmp_v4_dgram, open_udp_client, recvfrom_addr, sendto_addr};
+use super::tags::{TAG_DNS_UDP, TAG_ICMP_PING, TAG_UDP_NAT, make_tag};
 use crate::net::dhcp_dns::{
     DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, GUEST_IPV4, GW_IPV4, GW_MAC, build_ipv4_icmp_frame,
-    build_ipv4_udp_frame, build_ipv6_udp_frame, discover_upstream_dns,
+    build_ipv4_udp_frame, build_ipv6_udp_frame,
 };
-use crate::net::egress::{validate_dns_query, validate_dns_response};
+use crate::net::egress::{discover_upstream_dns, validate_dns_query, validate_dns_response};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -73,12 +73,8 @@ impl NetEngine {
     // -----------------------------------------------------------------------
 
     fn refresh_upstream_dns(&mut self) {
-        #[cfg(test)]
-        if self.dns_override_pinned {
-            return;
-        }
-        if self.last_dns_refresh.elapsed() >= DNS_REFRESH_INTERVAL {
-            self.last_dns_refresh = Instant::now();
+        if self.last_dns_refresh.is_some_and(|last| last.elapsed() >= DNS_REFRESH_INTERVAL) {
+            self.last_dns_refresh = Some(Instant::now());
             self.upstream_dns = discover_upstream_dns();
         }
     }
@@ -122,10 +118,11 @@ impl NetEngine {
             }
         }
 
-        let Ok(fd) = open_udp_client(upstream.is_ipv6()) else {
+        let Ok(fd) = open_udp_client(upstream.is_ipv6(), self.reach.interface()) else {
             return;
         };
-        if sendto_addr(fd.as_raw_fd(), payload, upstream).is_err() {
+        if let Err(err) = sendto_addr(fd.as_raw_fd(), payload, upstream) {
+            self.note_if_cut(&err);
             return;
         }
         let id = self.alloc_id();
@@ -249,7 +246,7 @@ impl NetEngine {
             }
 
             let is_ipv6 = target.is_ipv6();
-            let Ok(sock_fd) = open_udp_client(is_ipv6) else {
+            let Ok(sock_fd) = open_udp_client(is_ipv6, self.reach.interface()) else {
                 return;
             };
             let id = self.alloc_id();
@@ -265,8 +262,11 @@ impl NetEngine {
             raw
         };
 
-        if sendto_addr(fd, payload, target).is_ok() {
-            self.stats.udp_packets_nat.fetch_add(1, Ordering::Relaxed);
+        match sendto_addr(fd, payload, target) {
+            Ok(_) => {
+                self.stats.udp_packets_nat.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => self.note_if_cut(&err),
         }
     }
 
@@ -425,7 +425,7 @@ impl NetEngine {
                 }
             }
 
-            let Ok(sock_fd) = open_icmp_v4_dgram() else {
+            let Ok(sock_fd) = open_icmp_v4_dgram(self.reach.interface()) else {
                 return;
             };
             let id = self.alloc_id();
@@ -448,7 +448,9 @@ impl NetEngine {
             raw
         };
 
-        let _ = sendto_addr(fd, icmp_pkt, SocketAddr::new(IpAddr::V4(dst_ip), 0));
+        if let Err(err) = sendto_addr(fd, icmp_pkt, SocketAddr::new(IpAddr::V4(dst_ip), 0)) {
+            self.note_if_cut(&err);
+        }
     }
 
     pub(super) fn read_icmp_ping(&mut self, id: usize) {

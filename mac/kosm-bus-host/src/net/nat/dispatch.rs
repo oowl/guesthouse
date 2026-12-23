@@ -15,6 +15,8 @@ use smoltcp::wire::EthernetAddress;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 
+const NEIGHBOR_ADVERTISEMENT: u8 = 136;
+
 impl NetEngine {
     pub(crate) fn drain_guest_tx_batch(&mut self) -> usize {
         // Move independent TX rings & reusable scratch buffers onto stack for zero-copy
@@ -54,7 +56,7 @@ impl NetEngine {
         drained
     }
 
-    fn process_guest_frame(&mut self, frame: &[u8]) {
+    pub(super) fn process_guest_frame(&mut self, frame: &[u8]) {
         if frame.len() < ETH_HLEN {
             return;
         }
@@ -62,6 +64,7 @@ impl NetEngine {
         if src_mac.is_unicast() && src_mac != self.guest_mac {
             self.guest_mac = src_mac;
             self.refresh_guest_neighbor(true);
+            self.guest_ipv6 = None;
         }
 
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
@@ -104,9 +107,13 @@ impl NetEngine {
                 let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
                 if udp_len >= 8 {
                     let old_mac = self.guest_mac;
-                    if let Some(reply) =
-                        handle_dhcpv4(&l4[8..udp_len], self.mtu, &mut self.ip_id, &mut self.guest_mac)
-                    {
+                    if let Some(reply) = handle_dhcpv4(
+                        &l4[8..udp_len],
+                        self.mtu,
+                        self.reach.has_gateway(),
+                        &mut self.ip_id,
+                        &mut self.guest_mac,
+                    ) {
                         self.dev.tx_sink.send_frame(&reply);
                     }
                     if self.guest_mac != old_mac {
@@ -265,6 +272,10 @@ impl NetEngine {
     }
 
     fn process_guest_ipv6(&mut self, frame: &[u8]) {
+        // Without a router's or a neighbour's answer the guest never gets an address to send from.
+        if !self.reach.has_ipv6() {
+            return;
+        }
         let ip6 = &frame[ETH_HLEN..];
         if ip6.len() < 40 || (ip6[0] >> 4) != 6 {
             return;
@@ -298,6 +309,16 @@ impl NetEngine {
             || src_ip == GW_IPV6_ULA
             || src_ip == DNS_IPV6_ULA
         {
+            return;
+        }
+
+        // smoltcp forgets a guest that has sent nothing for a minute, and asks for it before it sends
+        // more. This is the answer, without which a quiet connection gets nothing until the guest
+        // happens to send.
+        if next_hdr == IPPROTO_ICMPV6 && l4.len() >= 24 && l4[0] == NEIGHBOR_ADVERTISEMENT {
+            let mut target = [0u8; 16];
+            target.copy_from_slice(&l4[8..24]);
+            self.seed_ipv6_neighbor(Ipv6Addr::from(target));
             return;
         }
 

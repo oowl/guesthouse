@@ -11,6 +11,7 @@
 use crate::launch;
 use crate::process::{self, Pid};
 use crate::protocol::{GraphicsNews, MachineState, StateChange};
+use crate::snapshots::{self, Denied};
 use crate::state::{self, Event, Refused, Status};
 use crate::store;
 use crate::tools::Programs;
@@ -58,7 +59,9 @@ const POLL: Duration = Duration::from_millis(200);
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
 /// Windows woke the display and carried on, and the next press shut it down in about 4 s). A
 /// press during a shutdown already under way is ignored by Windows, so the second one does no harm.
-const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
+/// How long after the power button Windows is asked whether it passes over it.
+pub(crate) const LOOK_AFTER: Duration = Duration::from_millis(700);
 /// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const TERM_WAIT: Duration = Duration::from_secs(5);
@@ -76,6 +79,10 @@ pub(crate) struct StartAsk<'a> {
     pub share_program: Option<&'a str>,
     /// The guest restarted by itself: the start goes on with the run that was.
     pub again: bool,
+    /// It follows a restart, of the guest's or the user's. The machine is said to be starting already.
+    pub restart: bool,
+    /// Since when it waits for others who are at the machine: one limit for all of its waits.
+    pub began: Option<Instant>,
 }
 
 /// What a restart starts the machine with once its VMM has gone: a `Start`'s inputs, kept for
@@ -178,7 +185,7 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
-    /// Continue was requested, but QEMU has not yet acknowledged it.
+    /// Continue was requested, by itself or by a shutdown, but QEMU has not yet acknowledged it.
     resume_pending: bool,
     /// Serialize pause, continue and snapshots per QEMU. One silent machine must not
     /// take the other machines' entire sleep budget.
@@ -201,6 +208,9 @@ struct Slot {
     install: install::InstallSlot,
     /// A restart the user asked for: the machine is started again with this once it stopped.
     again: Option<StartAgain>,
+    /// Why the guest may not shut down, or runs on, though it was asked to. Until it is asked for
+    /// something else.
+    held_up: Option<&'static str>,
     /// What this run was started with, for the start after a restart of the guest's own.
     started: StartAgain,
     /// When the guest restarted, for the limit.
@@ -216,6 +226,9 @@ impl Slot {
     fn told(&self, id: &str, status: &Status) -> MachineState {
         let mut state = MachineState::new(id, status);
         state.snapshotting = self.snapshotting;
+        if matches!(status, Status::Running | Status::ShuttingDown { .. }) {
+            state.reason = self.held_up.map(str::to_owned);
+        }
         state.graphics = self.graphics.is_news().then(|| self.graphics.clone());
         state
     }
@@ -371,10 +384,11 @@ impl Agent {
         rmhost: Option<&str>,
         pvg_host: Option<&str>,
         ask: StartAsk,
-    ) -> Result<(), String> {
-        let StartAsk { scale, refresh_hz, share_program, again } = ask;
+    ) -> Result<(), Denied> {
+        let ask = StartAsk { began: Some(Instant::now()), ..ask };
+        let StartAsk { scale, refresh_hz, share_program, again, .. } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
-        crate::snapshots::finish_going_back(&machine)?;
+        snapshots::finish_going_back(&machine, &|waited| self.waits(id, &ask, waited))?;
         // A driver update restarts its guest halfway: the snapshot from before it stays.
         if !(again && machine.launch.as_ref().is_some_and(|launch| launch.stick.is_some())) {
             crate::auto_snapshot::before_start(
@@ -389,7 +403,7 @@ impl Agent {
             .ok_or("this machine has no firmware files in machine.json, so it cannot be started")?;
         if let Some(scale) = scale {
             if !launch::SCALES.contains(&scale) {
-                return Err(format!("{scale} is not a scale a guest takes (1 or 2)."));
+                return Err(format!("{scale} is not a scale a guest takes (1 or 2).").into());
             }
             launch.scale = scale;
         }
@@ -398,14 +412,17 @@ impl Agent {
                 return Err(format!(
                     "{hz} Hz is not a refresh rate a guest takes (1 to {}).",
                     crate::screen_size::MAX_REFRESH_HZ
-                ));
+                )
+                .into());
             }
             launch.modes = launch::modes_at_refresh(&launch.modes, hz);
         }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
+            // The disc stays in until the user ejects it. Windows' waits for a key instead.
+            launch.disk_first = again;
         }
-        let event = if again { Event::StartAgain } else { Event::Start };
+        let event = if ask.restart { Event::StartAgain } else { Event::Start };
         let run = self.begin(id, event).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);
         if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.run == run) {
@@ -421,13 +438,24 @@ impl Agent {
                 slot.guest_restarts.clear();
             }
         }
-        if let Err(reason) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, ask) {
-            let event = Event::StartRefused { reason: reason.clone() };
+        if let Err(denied) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, ask) {
+            let event = Event::StartRefused { reason: denied.why.clone() };
             self.apply(id, Some(run), event);
-            return Err(reason);
+            return Err(denied);
         }
         crate::auto_snapshot::remember_started(&machine);
         Ok(())
+    }
+
+    /// Whether a start goes on waiting for a lock after `waited`. One after a restart is in no hurry,
+    /// and is given up at once when the machine is forced off.
+    fn waits(&self, id: &str, ask: &StartAsk, waited: Duration) -> bool {
+        let waited = ask.began.map_or(waited, |began| began.elapsed());
+        if !ask.restart {
+            return snapshots::asked_for(waited);
+        }
+        let status = lock(&self.shared.slots).get(id).map(Slot::status);
+        snapshots::restarting(waited, status == Some(Status::Starting))
     }
 
     fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {
@@ -442,6 +470,32 @@ impl Agent {
         let current = lock(&self.shared.slots).get(id).map(|slot| slot.ticket);
         if current == Some(ticket) {
             self.apply(id, None, Event::ShutdownStalled);
+        }
+    }
+
+    /// Tells `why` the guest may not go at the shutdown of `ticket`, which goes on, or that nothing is
+    /// known to hold it up any more.
+    fn hold_up(&self, id: &str, ticket: u64, why: Option<&'static str>) {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket) else { return };
+        if matches!(slot.status(), Status::ShuttingDown { .. }) && slot.held_up != why {
+            slot.held_up = why;
+            self.storage_changed(id, slot);
+        }
+    }
+
+    /// The guest passes over the shutdown of `ticket`: it runs on, and `why` is told with that. A
+    /// restart that was to follow is off, or the guest's own shutdown later would set it going.
+    fn pass_over(&self, id: &str, ticket: u64, why: &'static str) {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket) else { return };
+        if matches!(slot.status(), Status::ShuttingDown { .. })
+            && let Ok(new) = state::next(&slot.status(), &Event::ShutdownPassedOver)
+        {
+            eprintln!("guesthouse-agent: {id}: {why}");
+            slot.again = None;
+            slot.held_up = Some(why);
+            self.set(id, slot, new);
         }
     }
 
@@ -476,8 +530,10 @@ impl Agent {
         let new = state::next(&before, &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
         slot.again = again;
+        // Kept until the guest goes on: if this request cannot get it to, the next one has to.
+        slot.resume_pending |= before == Status::Paused;
         self.set(id, slot, new);
-        Ok((slot.ticket, before == Status::Paused || slot.resume_pending))
+        Ok((slot.ticket, slot.resume_pending))
     }
 
     /// Applies something that happened, for the run it belongs to (or any run with `None`). A
@@ -524,12 +580,15 @@ impl Agent {
         if new == Status::Stopped {
             slot.graphics = GraphicsNews::default();
         }
+        if new != Status::Running && !new.stalled() {
+            slot.held_up = None;
+        }
         let line = StateChange::line(slot.told(id, &new));
         slot.status = Some(new);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
     }
 
-    /// Storage changes leave the power state alone. Tell other windows to refresh their cards.
+    /// Storage changes, and what holds a shutdown up, leave the power state alone. Tell other windows to refresh their cards.
     fn storage_changed(&self, id: &str, slot: &Slot) {
         let line = StateChange::line(slot.told(id, &slot.status()));
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());

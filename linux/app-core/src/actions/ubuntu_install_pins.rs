@@ -70,6 +70,24 @@ fn every_refusal_before_an_ubuntu_install_and_its_first_step() {
     assert_eq!(task.said.lock().unwrap().as_slice(), ["Preparing the install"]);
 }
 
+/// The disk an install makes is a qcow2, which the native backend can't start from.
+#[test]
+fn an_ubuntu_machine_whose_backend_could_not_start_after_an_install_keeps_its_disk() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let host = RecordingHost::default();
+    let native = crate::machine::Machine {
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..ubuntu_to_install(&context, &scratch.write("ubuntu.iso", "disc").display().to_string())
+    };
+    fs::write(&native.disk, "all the user has").unwrap();
+    let mut task = Task::new(&context, &host, "install", native.clone());
+    let refused = install(&mut task).unwrap_err().0;
+    assert!(refused.contains("native backend"), "{refused}");
+    assert_eq!(fs::read(&native.disk).unwrap(), b"all the user has");
+    assert!(host.said().is_empty() && task.said.lock().unwrap().is_empty());
+}
+
 /// A file the install takes from the disc that isn't on it.
 #[test]
 fn a_disc_without_the_installers_kernel_is_not_a_server_disc() {

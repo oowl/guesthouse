@@ -16,6 +16,7 @@ use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
 use crate::frames::{FrameSource, RingSyncFds};
+use crate::preview_picture::PreviewPicture;
 use crate::session::ABS_MIN_INTERVAL;
 use crate::session::clipboard_worker::ClipboardWorker;
 use crate::session::files_worker::{FileEvent, FileLink};
@@ -35,7 +36,7 @@ use guesthouse_app_core::context::Context;
 use guesthouse_app_core::input::Guest;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::Machine;
-use guesthouse_app_core::screen_gpu::memory_frames;
+use guesthouse_app_core::screen_gpu::{machine_card, memory_frames};
 use guesthouse_app_core::tasks::{State as VmState, slot_of, status as vm_status};
 use guesthouse_daemon::slot::Slot;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -122,6 +123,7 @@ pub struct AppWindowsHub {
     /// The newest frame that was left out between two modes and since when, to show after all once the
     /// guest has drawn nothing more: then it is the guest's screen as it stands.
     pub(super) left_out: Option<(HeldFrame, Instant)>,
+    pub(super) preview: PreviewPicture,
     pub scale_follow: ScaleFollow,
     pub size_follow: SizeFollow,
     pub(super) resting: Resting,
@@ -194,6 +196,8 @@ impl AppWindowsHub {
         let files = Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx));
         let sizer = GuestSizer::start(context.clone(), machine.clone(), slot);
         let mem = memory_frames(&context, &machine);
+        let card = machine_card(&context, &machine);
+        let preview = PreviewPicture::new(context.clone(), machine.clone(), card);
 
         let (data_tx, data_rx) = calloop::channel::channel::<crate::wayland::clipboard::WaylandDataEvent>();
         let mut hub = Self {
@@ -251,6 +255,7 @@ impl AppWindowsHub {
             has_layout: false,
             between: BetweenModes::default(),
             left_out: None,
+            preview,
             scale_follow: ScaleFollow::default(),
             size_follow: SizeFollow::default(),
             resting: Resting::default(),
@@ -356,11 +361,13 @@ impl AppWindowsHub {
             }
             hub.flush_pending_abs_if_due();
             hub.pump_frames();
+            hub.keep_preview();
             let _ = hub.conn.flush();
         }
 
         hub.release_held_input();
         hub.published.clear();
+        hub.preview.finish(None);
         if let Some(f) = hub.files.take() {
             f.stop();
         }

@@ -133,6 +133,10 @@ impl GuestMemory for SparseMemory {
         self.views.swap_remove(index);
     }
 
+    fn holds_pages(&self) -> bool {
+        !self.views.is_empty()
+    }
+
     /// A view's bytes are kept at its made-up address, which is past any window.
     fn read_view(&self, view: PagesView, offset: u64, out: &mut [u8]) -> usize {
         let length = view.size.saturating_sub(offset).min(out.len() as u64) as usize;

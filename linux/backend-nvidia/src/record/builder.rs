@@ -8,7 +8,7 @@ use super::card::{
 };
 use super::host::HostFacts;
 use crate::answers::nodes::{ENGINE_VIDEO_DECODE, ENGINE_VIDEO_ENCODE, Node, copy_record_flags, node_entry};
-use crate::profile::{Generation, RecordLayout};
+use crate::profile::{Generation, MemoryArchitecture, RecordLayout};
 use crate::rm::classes::BUS_ENTRIES_THAT_CLEAR;
 use crate::rm::{Rm, RmError};
 use guesthouse_backend::Refusal;
@@ -60,7 +60,12 @@ pub(super) const TABLE_ENTRY_SIZE: usize = 8;
 
 const FB_RAM: u32 = 7;
 const FB_BAR1: u32 = 5;
+const FB_TOTAL_RAM: u32 = 8;
 const FB_HEAP: u32 = 9;
+const FB_MAPPABLE_HEAP: u32 = 0x0A;
+const FB_LARGEST_FREE_REGION: u32 = 0x12;
+const FB_HEAP_FREE: u32 = 0x16;
+const FB_RAM_LOCATION: u32 = 0x17;
 const FB_BAR1_AVAILABLE: u32 = 0x1D;
 const FB_BAR1_CONTIGUOUS: u32 = 0x1F;
 const FB_USABLE: u32 = 0x20;
@@ -134,6 +139,9 @@ fn class_word(generation: &Generation) -> u32 {
 
 /// (index, value) pairs, as the record lays them out.
 type Table = Vec<(u32, u32)>;
+
+/// Keep unsupported entries distinct from zero until the memory profile is known.
+type Framebuffer = [Option<u32>; FRAMEBUFFER_ENTRIES as usize];
 
 /// Everything goes wrong the same way here: the backend can't start.
 fn card_failed(error: RmError) -> Refusal {
@@ -239,6 +247,15 @@ fn put_engines<R: Rm>(
     Ok(())
 }
 
+/// Some SoCs omit chipset, bus or framebuffer properties. Only an explicit
+/// "not supported" means absent. Report other errors to the caller.
+fn optional<T>(answer: Result<T, RmError>, absent: impl FnOnce() -> T) -> Result<T, RmError> {
+    match answer {
+        Err(RmError::Refused { status: crate::rm::STATUS_NOT_SUPPORTED, .. }) => Ok(absent()),
+        other => other,
+    }
+}
+
 /// What the guest's video runtimes choose from: the generation's classes, and the engines they may use.
 fn put_video(record: &mut Record, layout: &RecordLayout, generation: &Generation, nodes: &[Node]) {
     let flags = &generation.video_record_flags;
@@ -253,13 +270,12 @@ fn put_video(record: &mut Record, layout: &RecordLayout, generation: &Generation
 }
 
 /// The framebuffer table, with the fields the RM leaves for another OS filled in.
-fn windows_memory_table<R: Rm>(card: &mut CardReader<'_, R>) -> Result<Vec<(u32, u32)>, RmError> {
-    let mut values = Vec::with_capacity(FRAMEBUFFER_ENTRIES as usize);
-    for index in 0..FRAMEBUFFER_ENTRIES {
-        values.push((index, card.entry(FRAMEBUFFER_INFO, index)?));
+fn windows_memory_table<R: Rm>(card: &mut CardReader<'_, R>) -> Result<Framebuffer, RmError> {
+    let mut values = [None; FRAMEBUFFER_ENTRIES as usize];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = optional(card.entry(FRAMEBUFFER_INFO, index as u32).map(Some), || None)?;
     }
-    let value = |index: u32| values[index as usize].1;
-    let bar1 = value(FB_BAR1);
+    let bar1 = values[FB_BAR1 as usize].unwrap_or_default();
     let changes = [
         (FB_RECLAIMABLE, 0),
         (FB_BAR1_AVAILABLE, bar1),
@@ -269,7 +285,7 @@ fn windows_memory_table<R: Rm>(card: &mut CardReader<'_, R>) -> Result<Vec<(u32,
         (FB_MAILBOX[2], MAILBOX_BAR1_LIMIT),
     ];
     for (index, new) in changes {
-        values[index as usize].1 = new;
+        values[index as usize] = Some(new);
     }
     Ok(values)
 }
@@ -280,7 +296,7 @@ fn put_cpu<R: Rm>(
     card: &mut CardReader<'_, R>,
     host: &HostFacts,
 ) -> Result<(), RmError> {
-    let mut cpu = card.read(CPU_INFO, &[])?;
+    let mut cpu = optional(card.read(CPU_INFO, &[]), || vec![0; CPU_KEPT])?;
     cpu.truncate(CPU_KEPT);
     let capabilities = word(&cpu, CPU_CAPS_FIELD) | if host.has_avx { CPU_CAP_AVX } else { 0 };
     cpu[CPU_CAPS_FIELD..CPU_CAPS_FIELD + 4].copy_from_slice(&capabilities.to_le_bytes());
@@ -288,7 +304,7 @@ fn put_cpu<R: Rm>(
     record.put(layout.cpu, &cpu);
     let short = [&cpu[0..1], &cpu[4..7], &cpu[8..12]].concat();
     record.put(layout.cpu_short, &short);
-    let megabytes = (host.total_ram_kib / 1024) as u32;
+    let megabytes = u32::try_from(host.total_ram_kib / 1024).unwrap_or(u32::MAX);
     layout.ram_megabytes.iter().for_each(|&field| record.word(field, megabytes));
     Ok(())
 }
@@ -305,7 +321,7 @@ fn put_tables<R: Rm>(
     layout: &RecordLayout,
     card: &mut CardReader<'_, R>,
     generation: &Generation,
-) -> Result<(Table, Table), Refusal> {
+) -> Result<(Table, Framebuffer), Refusal> {
     let mut graphics = Vec::with_capacity(GRAPHICS_ENTRIES as usize);
     for index in 0..GRAPHICS_ENTRIES {
         graphics.push((index, card.entry(GRAPHICS_INFO, index).map_err(card_failed)?));
@@ -314,11 +330,13 @@ fn put_tables<R: Rm>(
     let sm_version = graphics[GRAPHICS_SM_VERSION as usize].1;
     record.word(layout.shader_set, shader_set(generation, sm_version)?);
     let framebuffer = windows_memory_table(card).map_err(card_failed)?;
-    record.table(layout.framebuffer_table, &framebuffer);
     let mut bus = Vec::with_capacity(BUS_ENTRIES as usize);
     for index in 0..BUS_ENTRIES {
         let left = BUS_ENTRIES_THAT_CLEAR.contains(&index);
-        bus.push((index, if left { 0 } else { card.entry(BUS_INFO, index).map_err(card_failed)? }));
+        bus.push((
+            index,
+            if left { 0 } else { optional(card.entry(BUS_INFO, index), || 0).map_err(card_failed)? },
+        ));
     }
     record.table(layout.bus_table, &bus);
     Ok((graphics, framebuffer))
@@ -370,6 +388,18 @@ pub fn build<R: Rm>(
     host: &HostFacts,
     nodes: &[Node],
 ) -> Result<Vec<u8>, Refusal> {
+    build_with_memory(layout, generation, card, host, nodes, None).map(|(record, _)| record)
+}
+
+/// The same profile guides RM allocations, the adapter record and WDDM's segment answer.
+pub(crate) fn build_with_memory<R: Rm>(
+    layout: &RecordLayout,
+    generation: &Generation,
+    card: &mut CardReader<'_, R>,
+    host: &HostFacts,
+    nodes: &[Node],
+    requested_share: Option<u64>,
+) -> Result<(Vec<u8>, MemoryArchitecture), Refusal> {
     let mut record = Record { data: vec![0; layout.size] };
     put_fixed_fields(&mut record, layout);
     record.put(layout.system_ram, &(host.total_ram_kib << 10).to_le_bytes());
@@ -382,7 +412,7 @@ pub fn build<R: Rm>(
     record.words(layout.pci, &[extended, subsystem, revision, device]);
     put_cpu(&mut record, layout, card, host).map_err(card_failed)?;
 
-    let chipset = card.read(CHIPSET_INFO, &[]).map_err(card_failed)?;
+    let chipset = optional(card.read(CHIPSET_INFO, &[]), || vec![0; CHIPSET_INFO.1]).map_err(card_failed)?;
     record.put(layout.chipset, &chipset[0..4]);
     let bridge_vendor = u16::from_le_bytes([chipset[8], chipset[9]]);
     let bridge_device = u16::from_le_bytes([chipset[10], chipset[11]]);
@@ -410,13 +440,35 @@ pub fn build<R: Rm>(
     record.word(layout.ecid, card.entry(GPU_INFO, ECID_LOW).map_err(card_failed)?);
     record.word(layout.ecid + 4, card.entry(GPU_INFO, ECID_HIGH).map_err(card_failed)?);
 
-    let ram = u64::from(framebuffer[FB_RAM as usize].1) << 10;
-    let heap = u64::from(framebuffer[FB_HEAP as usize].1) << 10;
-    record.put(layout.dedicated, &heap.to_le_bytes());
-    let usable = u64::from(framebuffer[FB_USABLE as usize].1) << 10;
-    let sizes = [usable, heap, (host.total_ram_kib << 10) / 2, ram];
+    let memory = MemoryArchitecture::from_rm(
+        framebuffer[FB_RAM_LOCATION as usize],
+        framebuffer[FB_HEAP as usize].map(u64::from),
+        framebuffer[FB_BAR1 as usize].unwrap_or_default(),
+        host.total_ram_kib,
+        requested_share,
+    )?;
+    let mut framebuffer: Table = (0..).zip(framebuffer.map(Option::unwrap_or_default)).collect();
+    let sizes = match memory {
+        MemoryArchitecture::Discrete { vram_bytes, .. } => {
+            let ram = u64::from(framebuffer[FB_RAM as usize].1) << 10;
+            let usable = u64::from(framebuffer[FB_USABLE as usize].1) << 10;
+            [usable, vram_bytes, (host.total_ram_kib << 10) / 2, ram]
+        }
+        MemoryArchitecture::Unified { guest_share_bytes, .. } => {
+            for (index, value) in &mut framebuffer {
+                if let Some(replacement) = unified_fb_value(*index, guest_share_bytes, guest_share_bytes) {
+                    *value = replacement;
+                }
+            }
+            [guest_share_bytes, 0, guest_share_bytes, guest_share_bytes]
+        }
+    };
+    record.table(layout.framebuffer_table, &framebuffer);
+    record.put(layout.dedicated, &sizes[1].to_le_bytes());
     for (index, size) in sizes.into_iter().enumerate() {
         record.put(layout.memory + index * 8, &size.to_le_bytes());
+        // Branch 617 mirrors just the low words here, including on cards over 4 GiB.
+        // Never reconstruct a size or a budget from these compatibility fields.
         record.word(layout.memory_low + index * 4, size as u32);
     }
 
@@ -435,7 +487,21 @@ pub fn build<R: Rm>(
     record.put(layout.short_name, card.text(SHORT_NAME, 0).map_err(card_failed)?.as_bytes());
     record.put(layout.registry_key, &utf16(DISPLAY_CLASS_KEY));
     record.word(layout.size_field, layout.size as u32);
-    Ok(record.data)
+    Ok((record.data, memory))
+}
+
+/// The same view for FB_GET_INFO_V2 escapes and the startup record. The
+/// GPU can use this heap, but it does not occupy a dedicated PCI BAR.
+pub(crate) fn unified_fb_value(index: u32, share: u64, free: u64) -> Option<u32> {
+    let kib = |bytes| u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+    match index {
+        FB_RAM | FB_TOTAL_RAM | FB_HEAP | FB_MAPPABLE_HEAP | FB_USABLE => Some(kib(share)),
+        FB_RAM_LOCATION => Some(MemoryArchitecture::SYS_SHARED),
+        FB_HEAP_FREE | FB_LARGEST_FREE_REGION => Some(kib(free.min(share))),
+        FB_BAR1 | FB_BAR1_AVAILABLE | FB_BAR1_CONTIGUOUS | FB_RECLAIMABLE => Some(0),
+        index if FB_MAILBOX.contains(&index) => Some(0),
+        _ => None,
+    }
 }
 
 fn utf16(text: &str) -> Vec<u8> {
@@ -445,7 +511,40 @@ fn utf16(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{ADA, AMPERE, BLACKWELL, TURING};
+    use crate::profile::{ADA, AMPERE, BLACKWELL, GUEST_617, HOST_615, TURING};
+    use crate::rm::device::Device;
+    use crate::rm::fake::FakeRm;
+    use crate::rm::fake_card;
+
+    #[test]
+    fn unified_record_caps_mappable_heap_and_largest_free_region() {
+        let mut rm = FakeRm::new();
+        fake_card::install(&mut rm);
+        rm.answer(FRAMEBUFFER_INFO.0, |params| {
+            let value = match word(params, 4) {
+                FB_HEAP => 0,
+                FB_MAPPABLE_HEAP | FB_LARGEST_FREE_REGION => 128_u32 << 20,
+                _ => return crate::rm::STATUS_NOT_SUPPORTED,
+            };
+            params[8..12].copy_from_slice(&value.to_le_bytes());
+            0
+        });
+        let mut device = Device::open(rm, &HOST_615).unwrap();
+        let mut card = CardReader::new(&mut device);
+        let host =
+            HostFacts { total_ram_kib: 128 << 20, has_avx: false, cpu_megahertz: 0, rated_clocks: (0, 0) };
+        let layout = &GUEST_617.record;
+        let (record, memory) =
+            build_with_memory(layout, &BLACKWELL, &mut card, &host, &[], Some(8 << 30)).unwrap();
+        assert_eq!(memory.unified_share(), Some(8 << 30));
+        for index in [0x0A, 0x12] {
+            let at = layout.framebuffer_table + index * TABLE_ENTRY_SIZE;
+            assert_eq!(word(&record, at + 4), 8 << 20);
+        }
+        assert_eq!(unified_fb_value(0x0A, 8 << 30, 2 << 30), Some(8 << 20));
+        assert_eq!(unified_fb_value(0x12, 8 << 30, 2 << 30), Some(2 << 20));
+        assert_eq!(unified_fb_value(0x12, 8 << 30, 9 << 30), Some(8 << 20));
+    }
 
     /// What native Windows gave each card in this word: the 5090's real record, and the class lists
     /// of the 3050 Laptop, 4080 and 1660 SUPER card reports (driver 621) put through the table.

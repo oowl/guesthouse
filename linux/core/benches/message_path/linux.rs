@@ -52,6 +52,10 @@ impl GuestMemory for FlatMemory {
     }
     fn unmap_pages(&mut self, _view: PagesView) {}
 
+    fn holds_pages(&self) -> bool {
+        false
+    }
+
     fn read_view(&self, _view: PagesView, _offset: u64, _out: &mut [u8]) -> usize {
         0
     }

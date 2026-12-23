@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process Ethernet frame bridge (`NetHelperFrameBridge`) connecting a
 //! sandboxed `virtio-net-pci` device inside `guesthouse-vmm` to an isolated
-//! `BoundNetHelper` process over an anonymous 1-queue POSIX SHM ring pair.
+//! `BoundNetHelper` process over an anonymous 1-queue SHM ring pair.
 //!
 //! Performs zero `smoltcp` initialization, zero host `AF_INET`/`AF_INET6` sockets,
 //! and zero `/etc/resolv.conf` reads inside the caller process; once [`NetHelperFrameBridge::connect`]
 //! completes, the VMM can enter strict `(deny default)` Seatbelt while exchanging raw
-//! Ethernet frames over queue 0 TX/RX SHM rings and doorbell/IRQ pipes.
+//! Ethernet frames over queue 0 TX/RX SHM rings with doorbells and an IRQ pipe.
 
 use super::helper_client::{NetHelperClient, spawn_irq_thread};
 use super::helper_proto::NET_HELLO_F_TCP_TX_CSUM;
 use super::init_net_shm;
 use super::ring::{MAX_ACCEPT_FRAME_LEN, align_arena_len, alloc_arena_slot};
-use crate::shm::{PipePair, ShmRegion, shm_read_bytes, shm_write_bytes, write_wake_byte};
+use crate::shm::{
+    PipePair, ShmRegion, kick_doorbell_fd, set_cloexec, set_nonblock, shm_read_bytes, shm_write_bytes,
+};
 use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, RaiseMsixHandler};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN,
@@ -21,7 +23,7 @@ use guesthouse_kosm_bus_proto::{
 };
 use std::io;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};
@@ -34,8 +36,18 @@ struct TxProducerState {
     arena_head: u32,
 }
 
+/// What became of a frame given to [`NetHelperFrameBridge::push_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramePush {
+    Sent,
+    /// The helper has not caught up. It wakes the caller once there is room again.
+    Full,
+    /// No Ethernet frame has this length.
+    Invalid,
+}
+
 /// Raw Ethernet frame bridge talking to an out-of-process `net-helper` over queue 0
-/// of an anonymous 16 MiB POSIX SHM `NetRingSet`.
+/// of an anonymous 16 MiB SHM `NetRingSet`.
 pub struct NetHelperFrameBridge {
     shm: Arc<ShmRegion>,
     tx_ring_off: usize,
@@ -54,10 +66,12 @@ pub struct NetHelperFrameBridge {
     client: Mutex<Option<NetHelperClient>>,
     stop_pipe: Arc<PipePair>,
     irq_worker: Option<JoinHandle<()>>,
+    /// The helper's wakes, for a caller that waits for them itself.
+    wake_rd: Option<OwnedFd>,
 }
 
 impl NetHelperFrameBridge {
-    /// Allocates an anonymous 1-queue POSIX SHM ring slab (`KOSM_BUS_BAR4_NET_SIZE`),
+    /// Allocates an anonymous 1-queue SHM ring slab (`KOSM_BUS_BAR4_NET_SIZE`),
     /// connects to `helper_socket` via `HELLO` (`num_queues = 1`), and spawns the quiescent
     /// `kosm-net-irq` listener invoking `on_rx_ready` when host->guest frames arrive.
     pub fn connect(
@@ -68,6 +82,46 @@ impl NetHelperFrameBridge {
         host_loopback: bool,
         on_rx_ready: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
+        let (mut bridge, irq_rd) = Self::open(run_dir, helper_socket, mac, mtu, host_loopback)?;
+
+        let rx_vec = u32::from(KOSM_BUS_MSIX_NET_RX_BASE);
+        let tx_vec = u32::from(KOSM_BUS_MSIX_NET_TX_BASE);
+        let callbacks = Arc::new(HostCallbacks {
+            raise_msix: RaiseMsixHandler::Rust(Arc::new(move |vec| {
+                if vec == rx_vec || vec == tx_vec {
+                    on_rx_ready();
+                }
+            })),
+            clock_offset: ClockOffsetHandler::None,
+        });
+
+        bridge.irq_worker = Some(spawn_irq_thread(irq_rd, Arc::clone(&bridge.stop_pipe), 1, callbacks)?);
+        Ok(bridge)
+    }
+
+    /// [`Self::connect`] without a thread: the caller polls [`Self::wake_fd`] itself. A sandbox that
+    /// holds for later threads only can then still be entered after this.
+    pub fn connect_unwatched(
+        run_dir: &Path,
+        helper_socket: &Path,
+        mac: [u8; 6],
+        mtu: u32,
+        host_loopback: bool,
+    ) -> io::Result<Self> {
+        let (mut bridge, irq_rd) = Self::open(run_dir, helper_socket, mac, mtu, host_loopback)?;
+        set_cloexec(irq_rd.as_raw_fd())?;
+        set_nonblock(irq_rd.as_raw_fd())?;
+        bridge.wake_rd = Some(irq_rd);
+        Ok(bridge)
+    }
+
+    fn open(
+        run_dir: &Path,
+        helper_socket: &Path,
+        mac: [u8; 6],
+        mtu: u32,
+        host_loopback: bool,
+    ) -> io::Result<(Self, OwnedFd)> {
         let cfg = NetConfig {
             mac,
             num_queues: 1,
@@ -79,8 +133,8 @@ impl NetHelperFrameBridge {
         let init = init_net_shm(run_dir, &cfg)?;
 
         let (irq_rd, irq_wr) = PipePair::new()?.into_fds();
-        let (tx_rd, tx_wr) = PipePair::new()?.into_fds();
-        let (rx_rd, rx_wr) = PipePair::new()?.into_fds();
+        let (tx_rd, tx_wr) = crate::shm::doorbell_fds()?;
+        let (rx_rd, rx_wr) = crate::shm::doorbell_fds()?;
 
         let hello_fds = [init.shm.as_raw_fd(), irq_wr.as_raw_fd(), tx_rd.as_raw_fd(), rx_rd.as_raw_fd()];
 
@@ -99,27 +153,13 @@ impl NetHelperFrameBridge {
         drop(tx_rd);
         drop(rx_rd);
 
-        let rx_vec = u32::from(KOSM_BUS_MSIX_NET_RX_BASE);
-        let tx_vec = u32::from(KOSM_BUS_MSIX_NET_TX_BASE);
-        let callbacks = Arc::new(HostCallbacks {
-            raise_msix: RaiseMsixHandler::Rust(Arc::new(move |vec| {
-                if vec == rx_vec || vec == tx_vec {
-                    on_rx_ready();
-                }
-            })),
-            clock_offset: ClockOffsetHandler::None,
-        });
-
-        let stop_pipe = Arc::new(PipePair::new()?);
-        let irq_worker = spawn_irq_thread(irq_rd, Arc::clone(&stop_pipe), 1, callbacks)?;
-
         let hdr = init.shm.net_header();
         let tx_ring = net_tx_ring_offset(0).expect("queue 0 tx ring offset") as usize;
         let rx_ring = net_rx_ring_offset(0).expect("queue 0 rx ring offset") as usize;
         let tx_arena_off = hdr.tx_arena_off[0].load(Ordering::Relaxed) as usize;
         let rx_arena_off = hdr.rx_arena_off[0].load(Ordering::Relaxed) as usize;
 
-        Ok(Self {
+        let bridge = Self {
             shm: init.shm,
             tx_ring_off: tx_ring,
             tx_ctrl_off: tx_ring + KOSM_NET_RING_CTRL_OFF as usize,
@@ -135,20 +175,41 @@ impl NetHelperFrameBridge {
             tx_state: Mutex::new(TxProducerState { arena_head: 0 }),
             rx_state: Mutex::new(()),
             client: Mutex::new(Some(client)),
-            stop_pipe,
-            irq_worker: Some(irq_worker),
-        })
+            stop_pipe: Arc::new(PipePair::new()?),
+            irq_worker: None,
+            wake_rd: None,
+        };
+        Ok((bridge, irq_rd))
+    }
+
+    /// Readable when the helper wants the caller, of a bridge from [`Self::connect_unwatched`].
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_rd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Takes wakes that have come, of which some may be left for the next poll: the helper must not keep
+    /// the caller in here by writing on. `false` once the helper has gone, which no later wake undoes.
+    pub fn take_wakes(&self) -> bool {
+        let Some(fd) = &self.wake_rd else { return true };
+        let mut sink = [0u8; 256];
+        // SAFETY: `sink` is writable for `sink.len()` bytes and `fd` is non-blocking.
+        unsafe { libc::read(fd.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) != 0 }
     }
 
     /// Pushes one raw Ethernet frame (14..=65,550 bytes) into queue 0 TX ring and wakes
     /// `net-helper` via TX doorbell queue 0 when needed. Returns `false` if invalid or full.
     pub fn send_frame(&self, eth_frame: &[u8]) -> bool {
+        self.push_frame(eth_frame) == FramePush::Sent
+    }
+
+    /// [`Self::send_frame`] for a caller that keeps a frame there is no room for yet.
+    pub fn push_frame(&self, eth_frame: &[u8]) -> FramePush {
         let len = eth_frame.len();
         if len < KOSM_NET_MIN_FRAME_LEN as usize || len > MAX_ACCEPT_FRAME_LEN {
-            return false;
+            return FramePush::Invalid;
         }
         let Some(aligned) = align_arena_len(len) else {
-            return false;
+            return FramePush::Invalid;
         };
 
         let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,11 +241,11 @@ impl NetHelperFrameBridge {
                 continue;
             }
             hdr.prod_full.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return FramePush::Full;
         };
 
         let Some(dst_ptr) = self.shm.ptr_at(self.tx_arena_off + data_off as usize, len) else {
-            return false;
+            return FramePush::Invalid;
         };
         // SAFETY: `dst_ptr` lies inside our producer-owned unoccupied arena span before `head`
         // is published with `Release` ordering.
@@ -200,7 +261,7 @@ impl NetHelperFrameBridge {
         let slot = (head & mask) as usize;
         let desc_off = self.tx_desc_base_off + slot * size_of::<KosmNetDesc>();
         let Some(desc_ptr) = self.shm.ptr_at(desc_off, size_of::<KosmNetDesc>()) else {
-            return false;
+            return FramePush::Invalid;
         };
         // SAFETY: `desc_ptr` is 8-byte aligned within mapped SHM; we own `slot` before `head` release.
         unsafe { std::ptr::write_volatile(desc_ptr.cast::<KosmNetDesc>(), desc) };
@@ -209,13 +270,13 @@ impl NetHelperFrameBridge {
         hdr.head.store(head.wrapping_add(1), Ordering::Release);
         fence(Ordering::SeqCst);
         if hdr.cons_sleeping.load(Ordering::Acquire) != 0 {
-            write_wake_byte(self.tx_db_wr.as_raw_fd(), 1);
+            kick_doorbell_fd(self.tx_db_wr.as_raw_fd());
         }
-        true
+        FramePush::Sent
     }
 
     /// Re-arms coalesced RX and TX-drain IRQ notifications (`KOSM_IRQ_ARMED` + `SeqCst` fence)
-    /// before checking [`Self::has_rx_frames`] and parking on `kevent`.
+    /// before checking [`Self::has_rx_frames`] and waiting for another interrupt.
     #[inline]
     pub fn arm_rx_irq(&self) {
         irq_arm(&self.shm.ring_hdr_at(self.rx_ring_off).irq_state);
@@ -230,7 +291,8 @@ impl NetHelperFrameBridge {
     }
 
     /// Pops the next raw Ethernet frame from queue 0 RX ring into `dst` (updating consumer
-    /// cursors with `Release` ordering and kicking the RX replenish doorbell when needed).
+    /// cursors with `Release` ordering and kicking the RX replenish doorbell when needed). `false`
+    /// also after a whole ring of descriptors without a frame, so ask [`Self::has_rx_frames`] before a wait.
     pub fn recv_frame(&self, dst: &mut Vec<u8>) -> bool {
         let _rx_guard = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
         let hdr = self.shm.ring_hdr_at(self.rx_ring_off);
@@ -238,7 +300,8 @@ impl NetHelperFrameBridge {
         let cap = u64::from(KOSM_NET_RING_ENTRIES);
         let mask = cap - 1;
 
-        loop {
+        // The helper may write on while its descriptors are left out, and the caller has to be able to stop.
+        for _ in 0..cap {
             let tail = hdr.tail.load(Ordering::Relaxed);
             let head = hdr.head.load(Ordering::Acquire);
             if head == tail {
@@ -249,7 +312,7 @@ impl NetHelperFrameBridge {
                 hdr.tail.store(head, Ordering::Release);
                 fence(Ordering::SeqCst);
                 if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
-                    write_wake_byte(self.rx_db_wr.as_raw_fd(), 1);
+                    kick_doorbell_fd(self.rx_db_wr.as_raw_fd());
                 }
                 return false;
             }
@@ -277,7 +340,7 @@ impl NetHelperFrameBridge {
                 hdr.tail.store(tail.wrapping_add(1), Ordering::Release);
                 fence(Ordering::SeqCst);
                 if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
-                    write_wake_byte(self.rx_db_wr.as_raw_fd(), 1);
+                    kick_doorbell_fd(self.rx_db_wr.as_raw_fd());
                 }
                 continue;
             }
@@ -296,10 +359,11 @@ impl NetHelperFrameBridge {
             hdr.tail.store(tail.wrapping_add(1), Ordering::Release);
             fence(Ordering::SeqCst);
             if hdr.prod_sleeping.load(Ordering::Acquire) != 0 {
-                write_wake_byte(self.rx_db_wr.as_raw_fd(), 1);
+                kick_doorbell_fd(self.rx_db_wr.as_raw_fd());
             }
             return true;
         }
+        false
     }
 
     /// Sends `NET_REQ_RESET` over `NetHelperClient`, waits for the helper's ring epoch bump,
@@ -354,5 +418,41 @@ impl Drop for NetHelperFrameBridge {
         if let Some(handle) = self.irq_worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::helper::{NetHelperConfig, NetHelperServer};
+    use super::super::helper_test_support::TempDir;
+    use super::*;
+
+    #[test]
+    fn a_helper_that_writes_on_with_nothing_but_invalid_descriptors_does_not_keep_the_reader() {
+        let dir = TempDir::new("invalid-descriptors");
+        let socket_path = dir.path().join("net.sock");
+        let net = NetConfig { num_queues: 1, ..NetConfig::default() };
+        let mac = net.mac;
+        let config = NetHelperConfig { socket_path: socket_path.clone(), net, bridge_interface: None };
+        // It has nothing to send, so the ring is the test's.
+        let _helper = NetHelperServer::start(config).unwrap();
+        let bridge =
+            NetHelperFrameBridge::connect(dir.path(), &socket_path, mac, 1500, false, Arc::new(|| ()))
+                .unwrap();
+        let cap = u64::from(KOSM_NET_RING_ENTRIES);
+        let ring = bridge.shm.ring_hdr_at(bridge.rx_ring_off);
+        // Nothing has been written to the descriptors, and a frame has a length.
+        let fill = || ring.head.store(ring.tail.load(Ordering::Acquire) + cap, Ordering::Release);
+        fill();
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| bridge.recv_frame(&mut Vec::new()));
+            let end = Instant::now() + Duration::from_millis(200);
+            while !reader.is_finished() && Instant::now() < end {
+                fill();
+            }
+            assert!(!reader.join().unwrap());
+        });
+        assert_eq!(ring.tail.load(Ordering::Acquire), cap);
+        assert!(bridge.has_rx_frames());
     }
 }

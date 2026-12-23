@@ -68,6 +68,24 @@ impl Guest {
         self.asked.lock().unwrap().iter().filter(|script| script.contains(words)).count()
     }
 
+    /// How many times the driver's installer ran. Sending its file names it too, and is not a run.
+    fn installs(&self) -> usize {
+        let run = format!("& '{}' ", guest_file("sign-and-install.ps1"));
+        self.asked.lock().unwrap().iter().filter(|script| script.starts_with(&run)).count()
+    }
+
+    /// How many times a file was written to this place in the driver's folder.
+    fn sent(&self, inside: &str) -> usize {
+        self.asked_for(&format!("WriteAllBytes('{}'", guest_file(inside)))
+    }
+
+    /// Whether this asks for a script of Guesthouse's folder to be run on the user's desktop.
+    fn is_for_the_desktop(asked: &str, script: &str) -> bool {
+        asked.lines().any(|line| {
+            line.contains("Invoke-SessionScript") && line.contains(&format!("'{}'", in_program(script)))
+        })
+    }
+
     fn show_frames(&self) {
         let note = ScreenNote { width: 1920, height: 1080, hdr: false, daemon: DAEMON_PID, frames: false };
         let note = ScreenNote { frames: self.lands_frames.load(Ordering::Relaxed), ..note };
@@ -112,12 +130,10 @@ impl GuestAgent for Guest {
             *self.device.lock().unwrap() = "missing";
             *self.screen.lock().unwrap() = ON_BASIC;
             "removed".to_owned()
-        } else if script
-            .contains("Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\apply-display.ps1'")
-        {
+        } else if Self::is_for_the_desktop(script, "apply-display.ps1") {
             self.show_frames();
             (*self.screen.lock().unwrap()).to_owned()
-        } else if script.contains("Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\display.ps1'") {
+        } else if Self::is_for_the_desktop(script, "display.ps1") {
             "screen 1920x1080".to_owned()
         } else {
             String::new()
@@ -189,38 +205,39 @@ fn a_machine_with_no_driver_gets_it_and_ends_up_on_our_display() {
     assert_eq!(state.package, "build 1");
     assert_eq!(state.reason, "");
     assert!(state.running.unwrap().on_driver);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
-    assert_eq!(
-        guest.asked_for("C:\\Program Files\\Guesthouse\\idd\\LICENSE-MS-PL"),
-        1,
-        "the licences go with it"
-    );
-    assert_eq!(guest.asked_for("C:\\Program Files\\Guesthouse\\idd\\LICENSE'"), 1);
-    assert_eq!(
-        guest.asked_for("C:\\Program Files\\Guesthouse\\idd\\pkg\\LICENSE"),
-        0,
-        "the catalog covers all of pkg"
-    );
+    assert_eq!(guest.installs(), 1);
 }
 
+/// Beside the package, as its catalog lists what is in `pkg` and would not match with more in there.
 #[test]
-fn the_sessions_helper_runs_the_display_scripts_and_the_take_over_is_left_for_every_sign_in() {
-    let (mut rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
-    rig.machine.user = "ana".to_owned();
+fn both_licences_go_to_the_guest_and_neither_into_the_signed_folder() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
     fake_package(&rig.scratch, "build 1");
     rig.run(boot_display);
+    for licence in ["LICENSE", "LICENSE-MS-PL"] {
+        assert_eq!(guest.sent(licence), 1, "{licence}");
+        assert_eq!(guest.sent(&format!("pkg\\{licence}")), 0, "{licence}");
+    }
+}
+
+/// The machine has a Windows account of its own, and still nothing that is asked depends on whose session
+/// is there: whoever signs in gets the display.
+#[test]
+fn an_install_leaves_the_take_over_for_later_and_the_desktop_gets_the_mode_now() {
+    let (mut rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
+    rig.machine.user = "Quillan".to_owned();
+    fake_package(&rig.scratch, "build 1");
+    rig.run(boot_display);
+    let left = format!("& '{}' 1920 1080 144", guest_file("install-take-over.ps1"));
     let asked = guest.asked.lock().unwrap();
-    let take_over = asked
-        .iter()
-        .find(|script| script.contains("& 'C:\\Program Files\\Guesthouse\\idd\\install-take-over.ps1'"))
-        .unwrap();
-    assert!(take_over.ends_with("install-take-over.ps1' 1920 1080 144"), "{take_over}");
-    let apply = asked.iter().find(|script| script.contains("apply-display.ps1' -Seconds")).unwrap();
-    assert!(apply.starts_with(". 'C:\\Program Files\\Guesthouse\\session.ps1'"), "{apply}");
-    assert!(
-        !asked.iter().any(|script| script.contains("-UserId") || script.contains("explorer")),
-        "no script picks an account"
-    );
+    let at = asked.iter().position(|script| *script == left).expect("the take-over at this machine's mode");
+    let applied = |script: &String| Guest::is_for_the_desktop(script, "apply-display.ps1");
+    assert!(asked[at..].iter().any(applied), "this boot has the mode set by the other script, after it");
+    for script in asked.iter() {
+        for picks_somebody in ["-UserId", "explorer", "Quillan"] {
+            assert!(!script.contains(picks_somebody), "{picks_somebody} in {script}");
+        }
+    }
 }
 
 #[test]
@@ -250,12 +267,12 @@ fn a_build_that_failed_isnt_tried_at_every_start_but_can_be_asked_for() {
     fake_package(&rig.scratch, "build 1");
     rig.run(boot_display);
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
     rig.run(install_again);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 2);
+    assert_eq!(guest.installs(), 2);
     fake_package(&rig.scratch, "build 2");
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 3, "a new build gets its own try");
+    assert_eq!(guest.installs(), 3, "build 2 has not failed yet");
 }
 
 #[test]
@@ -267,6 +284,37 @@ fn a_driver_that_sends_no_picture_is_taken_out_so_the_vm_stays_usable() {
     assert!(state.reason.contains("sent no picture"));
     assert_eq!(guest.asked_for("take it out"), 1);
     assert!(!state.running.unwrap().on_driver);
+}
+
+/// A Windows on a drive of this PC has the driver its own setup gave it, or none.
+#[test]
+fn a_drives_windows_is_shown_as_it_is_and_its_driver_never_put_in_changed_or_taken_out() {
+    for (device, frames, driver, says) in [
+        ("missing", true, Driver::Absent, "no Guesthouse display driver"),
+        ("broken", true, Driver::Absent, "does not work"),
+        ("working", true, Driver::Installed, ""),
+        ("working", false, Driver::Installed, "It is left there"),
+    ] {
+        let (mut rig, guest) = Rig::new().with(|context| Guest::new(context, device, INSTALLED, frames));
+        fake_package(&rig.scratch, "build 2");
+        rig.machine.system_drive = crate::host_drives::system_drive::tests::chosen();
+        fs::create_dir_all(rig.machine.windows_folder(&rig.context)).unwrap();
+        crate::agent::make_token(&rig.context, &rig.machine).unwrap();
+        let before = rig.machine.folder(&rig.context).join("display.json");
+        // 180 Hz, which the driver's own settings don't have.
+        rig.machine.refresh_hz = 180;
+        let state = rig.run(boot_display);
+        let said = format!("{} {}", state.reason, state.note);
+        assert_eq!(state.driver, driver, "{device}: {said}");
+        assert!(said.contains(says), "{device}: {said}");
+        for script in ["sign-and-install", "take it out", "DriverControl", "install-take-over"] {
+            assert_eq!(guest.asked_for(script), 0, "{device}: {script}");
+        }
+        assert!(!before.exists(), "what is known of the image's Windows is kept apart");
+        // Asked for from the app's page as well, which only looks again.
+        rig.run(apply_settings);
+        assert_eq!(guest.asked_for("DriverControl") + guest.asked_for("sign-and-install"), 0, "{device}");
+    }
 }
 
 #[test]
@@ -287,7 +335,7 @@ fn a_working_driver_is_left_alone_and_a_newer_build_goes_on_it() {
     assert_eq!(guest.asked_for("sign-and-install"), 0);
     fake_package(&rig.scratch, "build 2");
     assert_eq!(rig.run(boot_display).package, "build 2");
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
 }
 
 #[test]
@@ -334,7 +382,11 @@ fn a_rate_the_driver_lacks_is_given_to_it_and_windows_takes_it() {
         assert_eq!(guest.asked_for("x1080x180,"), 1, "the command has the new mode");
         assert!(offered_settings(&guest).contains("<g_refresh_rate>180</g_refresh_rate>"));
         assert_eq!(guest.asked_for("$modeWait = 15"), 1, "Windows gets time to show it");
-        assert_eq!(guest.asked_for("-Seconds 60"), 1, "and the script that long to answer");
+        assert_eq!(
+            guest.asked_for("apply-display.ps1' -Seconds 60"),
+            1,
+            "with that much more for the script"
+        );
         assert_eq!(state.running.unwrap().hz, 180);
         assert_eq!(state.note, "");
     }
@@ -348,8 +400,7 @@ fn only_a_wait_for_a_new_mode_makes_the_apply_longer() {
     rig.scratch.write("program/display-driver/vdd_settings.xml", SHIPPED_SETTINGS);
     rig.run(boot_display);
     assert_eq!(guest.asked_for("$modeWait = 0"), 1);
-    assert_eq!(guest.asked_for("-Seconds 45"), 1);
-    assert_eq!(guest.asked_for("-Seconds 60"), 0);
+    assert_eq!((guest.asked_for("-Seconds 45"), guest.asked_for("-Seconds 60")), (1, 0));
 }
 
 #[test]
@@ -454,10 +505,10 @@ fn a_lost_upload_leaves_a_working_driver_as_it_is_and_the_next_boot_tries_again(
         (Driver::Installed, "build 1", "")
     );
     assert!(state.running.unwrap().on_driver);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0);
+    assert_eq!(guest.installs(), 0);
     guest.loses_uploads.store(false, Ordering::Relaxed);
     assert_eq!(rig.run(boot_display).package, "build 2");
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
 }
 
 #[test]
@@ -561,7 +612,7 @@ fn a_driver_file_that_cant_be_read_is_no_package_at_all() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
     let state = rig.run(boot_display);
     assert!(state.reason.contains("no display driver"), "{}", state.reason);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0);
+    assert_eq!(guest.installs(), 0);
 }
 
 #[test]
@@ -743,11 +794,11 @@ fn the_first_start_after_an_older_app_gives_an_intel_hardware_desktop_its_displa
         guesthouse_backend_intel::stage::Desktop::Hardware
     );
     let state = rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "the older app's mark is not kept");
+    assert_eq!(guest.installs(), 1, "a mark with no version on it is no reason not to");
     assert_eq!(state.failed_package, "build 1", "it failed again, on this version");
     assert_eq!(state.failed_on, crate::updates::VERSION);
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "once per version, as for any card");
+    assert_eq!(guest.installs(), 1, "this version has had its try");
 }
 
 #[test]
@@ -758,13 +809,13 @@ fn an_older_apps_mark_gets_one_try_under_this_app_on_any_card() {
     fs::write(crate::display::state_file(&rig.context, &rig.machine), OLDER_APPS_STATE).unwrap();
     guest.sends_frames.store(false, Ordering::Relaxed);
     let state = rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "the older app's mark is not kept");
+    assert_eq!(guest.installs(), 1, "a mark with no version on it is no reason not to");
     assert_eq!(
         (state.failed_package.as_str(), state.failed_on.as_str()),
         ("build 1", crate::updates::VERSION)
     );
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "once per version");
+    assert_eq!(guest.installs(), 1, "this version has had its try");
 }
 
 #[test]
@@ -807,7 +858,7 @@ fn a_build_the_setup_installed_is_taken_as_it_is() {
     let state = rig.run(boot_display);
     assert_eq!(state.driver, Driver::Installed);
     assert_eq!(state.package, "build 1");
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0, "no second install");
+    assert_eq!(guest.installs(), 0, "no second install");
     assert_eq!(guest.asked_for("WriteAllBytes('C:\\Program Files\\Guesthouse\\idd"), 0, "nothing sent");
     assert_eq!(guest.asked_for("install-take-over.ps1' 1920 1080 144"), 1, "at this machine's size");
     assert!(state.running.unwrap().on_driver);
@@ -824,7 +875,7 @@ fn a_build_the_guest_has_but_windows_hasnt_is_installed_from_there() {
     *guest.folder.lock().unwrap() = folder_holding(&rig, &SETUP_LAYOUT);
     let state = rig.run(boot_display);
     assert_eq!(state.package, "build 1");
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
     assert_eq!(guest.asked_for("idd\\pkg\\GuesthouseDisplay"), 0, "the build isn't sent again");
     assert_eq!(guest.asked_for("idd\\vdd_settings.xml"), 0);
     assert_eq!(guest.asked_for("idd\\LICENSE-MS-PL"), 1, "what it lacks is sent");
@@ -845,7 +896,7 @@ fn another_build_in_windows_is_replaced_and_its_catalog_goes() {
         1
     );
     assert_eq!(guest.asked_for("idd\\pkg\\GuesthouseDisplay.dll'"), 1);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
 }
 
 #[test]
@@ -864,12 +915,12 @@ fn a_build_with_a_signed_catalog_sends_it_and_keeps_the_one_that_covers_it() {
     layout.push(("GuesthouseDisplay.cat", "pkg\\GuesthouseDisplay.cat"));
     *guest.folder.lock().unwrap() = folder_holding(&rig, &layout);
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0);
+    assert_eq!(guest.installs(), 0);
     // One whose catalog isn't this build's is installed again.
     *guest.folder.lock().unwrap() = folder_holding(&rig, &SETUP_LAYOUT);
     rig.say_this_build_is_in("build 0");
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
     assert_eq!(guest.asked_for("Remove-Item"), 0);
 }
 
@@ -894,5 +945,5 @@ fn a_guest_with_later_tools_keeps_their_driver_and_gets_none_of_this_apps() {
     assert!(log.contains("display driver: left as it is, as Guesthouse Tools 99.0.0"), "{log}");
     // The same start of a guest with this app's tools gets the driver.
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.installs(), 1);
 }

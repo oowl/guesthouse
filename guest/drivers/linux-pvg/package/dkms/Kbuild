@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+# The two folders of modules in pvg-dkms, built in one go: the graphics device's
+# (linux-pvg/driver) and the bus's (linux-kosm-bus, as bus/).
+obj-m := driver/ bus/

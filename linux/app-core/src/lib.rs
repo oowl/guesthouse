@@ -11,6 +11,8 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 /// Optional Linux scheduling for the selected VM's vCPU threads.
+pub mod backend_offer;
+pub mod backend_switch;
 pub mod cpu_scheduling;
 
 pub mod account;
@@ -27,9 +29,13 @@ pub mod carry;
 pub mod clock;
 pub mod context;
 pub mod cpu_placement;
+mod cut;
 pub mod daemon;
 pub mod defaults;
+#[cfg(test)]
+mod delete_rules_tests;
 pub mod disk_image;
+pub(crate) mod disk_users;
 pub mod display;
 pub mod downloads;
 pub mod driver_modes;
@@ -76,11 +82,18 @@ pub mod machine_save;
 pub mod machine_use;
 pub mod macos_part;
 pub mod macos_setup;
+pub mod made_for_native;
 pub mod monitor;
+pub mod native_limits;
+mod native_screendump;
+pub mod native_vmm;
 pub mod network;
 pub mod network_settings;
+pub mod old_disk;
 pub mod only_through;
 pub mod overlay;
+pub(crate) mod own_files;
+pub mod own_socket;
 pub mod parking;
 pub mod paths;
 pub mod pause;
@@ -112,6 +125,7 @@ pub mod start_checks;
 pub mod started_on;
 mod startup_ram;
 pub mod stopped;
+pub mod system_drive;
 pub mod tasks;
 #[doc(hidden)]
 pub mod testing;
@@ -126,6 +140,8 @@ pub mod vcpu_pin;
 pub mod vm_args;
 pub mod vm_control;
 pub mod vm_host;
+pub mod vmm_backend;
+pub mod vmm_control;
 pub mod writable_copy;
 pub mod zones;
 

@@ -111,6 +111,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             show_all_settings: false,
             cards: None,
             driver: None,
+            backend: None,
             account: linux.map(|_| {
                 let (user_problem, password_problem) = st.linux_account_problems();
                 AccountVm {

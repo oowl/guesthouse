@@ -163,7 +163,9 @@ $apt -y install --no-install-recommends "$work"/pvg-dkms_*.deb "$work"/pvg-mesa_
 fi
 dkms status -m pvg -v "$version" -k "$(uname -r)" | grep -q installed ||
 	fail module "$(dkms status -m pvg 2>&1)"
-modinfo -k "$(uname -r)" pvg > /dev/null || fail module "modinfo finds no pvg"
+for m in pvg kosm_bus kosm_stream; do
+	modinfo -k "$(uname -r)" $m > /dev/null || fail module "modinfo finds no $m"
+done
 account=$(head -1 /etc/guesthouse/desktop-user 2>/dev/null)
 desktop=guesthouse-desktop@$account.service
 [ -n "$chosen" ] && desktop=guesthouse-$chosen-up@$account.service

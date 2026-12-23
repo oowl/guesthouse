@@ -1,14 +1,19 @@
 # Copies the driver's files to where a normal install puts them, so programs find them by name. The
 # app sends the list. A file already there stays unless this one is newer: the file version decides,
 # then the date.
-# Usage: nv-files.ps1 LIST [-StoreFolder NAME] [-Check]
+# Usage: nv-files.ps1 LIST [-StoreFolder NAME] [-Check | -Compare -Driver VERSION]
 # The files are taken from the driver's folder in the host driver store: NVIDIA's unless another is named.
 # -StoreRoot is for the tests, which give a folder that stands in for the store.
 # With -Check nothing is copied: it says how many files a run would copy or fail on, as "to place N".
+# With -Compare nothing is copied either, for a Windows whose files are its own to keep: it names each
+# file that isn't there or isn't the one the driver VERSION would put there, and says how many as
+# "differs N". A newer file counts too, as it is another driver's.
 param(
     [Parameter(Mandatory)][string]$List,
     [string]$StoreFolder = 'nv_dispi.inf_amd64_gpupv',
     [switch]$Check,
+    [switch]$Compare,
+    [version]$Driver = '0.0',
     [string]$StoreRoot = 'C:\Windows\System32\HostDriverStore\FileRepository'
 )
 $store = Join-Path $StoreRoot $StoreFolder
@@ -23,6 +28,24 @@ function Test-Newer($source, $target) {
         if ($newVersion -ne $oldVersion) { return $newVersion -gt $oldVersion }
     }
     return $new.LastWriteTimeUtc -gt $old.LastWriteTimeUtc
+}
+
+# What tells one build of a file from another: its version and its size. Nothing for a file that isn't there.
+function Get-Build($path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $file = Get-Item -LiteralPath $path -Force
+    [pscustomobject]@{ Version = $file.VersionInfo.FileVersionRaw; Length = $file.Length }
+}
+
+# How the file in Windows ($there) is not the driver's own ($own), or nothing if it is. A file with a
+# version that isn't the driver's is one other programs bring as well, as the Vulkan loader is, and
+# there a newer one is right: the driver's own installer leaves it. Without the driver's copy to look
+# at, being there is enough.
+function Get-Difference($own, $there, $driver) {
+    if (-not $there) { return 'missing' }
+    if (-not $own) { return }
+    if ($own.Version -ne $driver -and $there.Version -gt $own.Version) { return }
+    if ($there.Version -ne $own.Version -or $there.Length -ne $own.Length) { 'other' }
 }
 
 # A file a program has loaded can't be written over, but it can be renamed. So what is there is moved
@@ -42,6 +65,18 @@ function Copy-Over($source, $target) {
         if ($aside) { Move-Item -LiteralPath $aside -Destination $target -Force -ErrorAction SilentlyContinue }
         throw
     }
+}
+
+if ($Compare) {
+    $differs = 0
+    foreach ($line in Get-Content -LiteralPath $List) {
+        $folder, $name, $target = $line -split "`t"
+        $path = Join-Path (Join-Path $env:windir $folder) $target
+        $how = Get-Difference (Get-Build (Join-Path $store $name)) (Get-Build $path) $Driver
+        if ($how) { $differs++; "$how $folder\$target" }
+    }
+    "differs $differs"
+    return
 }
 
 $copied = 0

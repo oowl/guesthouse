@@ -6,15 +6,18 @@ use crate::disk_image::backing::BackingFile;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::network::{self, Forward, Mode};
+use crate::own_files;
 use crate::settings::write_json;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 mod drive;
+mod system_drive;
 
 pub use drive::Drive;
-use drive::NOT_A_DRIVE_NAME;
+use drive::drive_name_problem;
+pub use system_drive::{DRIVES_FOLDER, SystemDrive};
 
 /// The sizes offered, which the display driver has.
 pub const SCREENS: [&str; 3] = ["1920x1080", "2560x1440", "3840x2160"];
@@ -122,6 +125,16 @@ fn default_bridge() -> String {
 #[serde(deny_unknown_fields)]
 pub struct ExtraDisk {
     pub path: String,
+    /// Guesthouse made it for this machine, so it goes with the machine's folder. Any other is the user's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made: bool,
+}
+
+impl ExtraDisk {
+    /// One the user has.
+    pub fn attached(path: String) -> Self {
+        Self { path, made: false }
+    }
 }
 
 /// Fields beyond the first three can be missing: older files don't have them, and each default keeps
@@ -282,6 +295,10 @@ pub struct Machine {
     /// an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
+    /// The drive of this PC it starts from in place of `disk`. Left out of the file when none, and an
+    /// app from before this setting refuses a file with it, so it can't start the image by mistake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_drive: Option<SystemDrive>,
     /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
     /// the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -368,6 +385,10 @@ pub struct Machine {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_color: Option<String>,
+    /// Which hypervisor backend runs this machine (`qemu`, `native`, or `auto`). Left out of the
+    /// file when `qemu`, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "crate::vmm_backend::VmmBackend::is_default")]
+    pub vmm_backend: crate::vmm_backend::VmmBackend,
 }
 
 impl Machine {
@@ -421,6 +442,7 @@ impl Machine {
             gpu_maker: None,
             user: String::new(),
             drives: Vec::new(),
+            system_drive: None,
             extra_disks: Vec::new(),
             backing_files: Vec::new(),
             window_speed_off: false,
@@ -440,6 +462,7 @@ impl Machine {
             allow_mcp: false,
             icon: None,
             icon_color: None,
+            vmm_backend: crate::vmm_backend::VmmBackend::default(),
         }
     }
 
@@ -461,9 +484,9 @@ impl Machine {
         self.folder(context).join(THUMBNAIL_FILE)
     }
 
-    /// The token the guest's agent wants. Each machine has its own.
+    /// The token the guest's agent wants. Each machine has its own, and so has a drive's Windows.
     pub fn token_file(&self, context: &Context) -> PathBuf {
-        self.folder(context).join(TOKEN_FILE)
+        self.windows_folder(context).join(TOKEN_FILE)
     }
 
     /// The key the shared folder is served under, which is part of the address the guest is given.
@@ -701,6 +724,7 @@ impl Machine {
         }
         found.extend(self.network_problems());
         found.extend(self.drive_problems());
+        found.extend(self.system_drive_problems());
         if self.vram_gib > max_vram_gib {
             found.push(format!("The video memory cap must be a whole number up to {max_vram_gib} GiB."));
         }
@@ -722,9 +746,10 @@ impl Machine {
         }
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());
-            if !drive.has_valid_id() {
-                found.push(String::from(NOT_A_DRIVE_NAME));
-            } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
+            let named_before = self.drives[..at].iter().any(|before| before.id == drive.id);
+            if let Some(problem) = drive_name_problem(&drive.id) {
+                found.push(problem);
+            } else if named_before {
                 // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));
             }
@@ -785,6 +810,16 @@ impl Machine {
         self.write(context)
     }
 
+    /// The same, for a save that names other disks than before: once this returns, a power cut can't take
+    /// it back, and before that it leaves the settings that name the old ones.
+    pub(crate) fn save_disks(&self, context: &Context) -> Result<()> {
+        self.check_to_save(context)?;
+        let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
+        own_files::replace(context, self, &self.folder(context).join(MACHINE_FILE), |new| {
+            Ok(fs::write(new, text + "\n")?)
+        })
+    }
+
     /// Whether the saved file has the switch `name` on, or nothing if there's no file to say.
     fn saved_switch(&self, context: &Context, name: &str) -> Option<bool> {
         let text = fs::read_to_string(self.folder(context).join(MACHINE_FILE)).ok()?;
@@ -792,12 +827,13 @@ impl Machine {
         Some(saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
+    pub(crate) fn check_to_save(&self, context: &Context) -> Result<()> {
+        let found = self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next();
+        found.map_or(Ok(()), |problem| Err(Failure(problem)))
+    }
+
     fn write(&self, context: &Context) -> Result<()> {
-        if let Some(problem) =
-            self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next()
-        {
-            return Err(Failure(problem));
-        }
+        self.check_to_save(context)?;
         write_json(&self.folder(context).join(MACHINE_FILE), self)
     }
 }
@@ -830,7 +866,7 @@ pub fn read_refresh(text: &str) -> Result<u32> {
 }
 
 /// Whether this file is in this folder, going by where both really are.
-fn is_inside(file: &str, folder: &Path) -> bool {
+pub(crate) fn is_inside(file: &str, folder: &Path) -> bool {
     let Ok(folder) = fs::canonicalize(folder) else { return false };
     let inside = format!("{}{MAIN_SEPARATOR}", folder.display());
     fs::canonicalize(file).is_ok_and(|real| real.to_string_lossy().starts_with(&inside))

@@ -255,6 +255,7 @@ fn linux_desktop_launch() -> Launch {
         firmware_vars: "/vm/vars.fd".into(),
         stick: None,
         manual_linux: false,
+        disk_first: false,
         installer: None,
         disc: None,
         answer_disc: None,
@@ -587,6 +588,14 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
     assert_eq!(flag_values(&args, "--acpi"), ["0"]);
     assert_eq!(flag_values(&args, "--smbios"), ["1"]);
     assert_eq!(flag_values(&args, "--smbios-oem"), ["ds=nocloud"]);
+    // A cloud image's answers are a disk, there before cloud-init looks for them, not a USB disc.
+    let answers: serde_json::Value =
+        serde_json::from_str(flag_values(&args, "--disk-spec").last().unwrap()).unwrap();
+    assert_eq!(
+        answers,
+        json!({"path": "/vm/seed.iso", "read_only": true, "controller": "virtio-blk", "serial": "answers"})
+    );
+    assert_absent(&args, &["--answer-disc"]);
     assert_eq!(flag_values(&args, "--disk-controller"), ["nvme"]);
     assert_eq!(flag_values(&args, "--pvg-slot"), ["0x10"]);
 
@@ -762,6 +771,10 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
         "--cdrom=/iso/custom.iso --boot-order=cd,hd --serial-sock=/s/Run/vm/serial.sock",
     );
     assert_absent(&manual_args, &["--console-log"]);
+    // Its guest restarts, and may have been installed by now.
+    let restarted = Launch { disk_first: true, ..manual_iso };
+    let restarted_args = command_args_with_env(&restarted, run_dir, None, svc, env);
+    assert_flags(&restarted_args, "--cdrom=/iso/custom.iso --boot-order=hd,cd");
 
     // 3. Ubuntu direct kernel boot emits --kernel, --initrd, --append, --cdrom, --answer-disc,
     //    and omits --boot-order cd,hd; empty command_line omits --append.

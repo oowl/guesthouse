@@ -38,8 +38,10 @@ const HDR10: Colour = Colour { primaries: 9, transfer: 16, matrix: 0, full_range
 /// How long the first frame of a ring gets to come. A still screen sends one as soon as the ring is
 /// made, so this is only waited out when there is no picture at all.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
+/// How long a producer that has stopped taking viewers is waited for.
+const CONNECT_WAIT: Duration = Duration::from_secs(2);
 
-pub(super) struct RawFrame {
+pub(crate) struct RawFrame {
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -64,7 +66,7 @@ impl RawFrame {
     }
 }
 
-pub(super) enum GrabError {
+pub(crate) enum GrabError {
     /// The daemon has gone, or another viewer took this one's place.
     Closed,
     /// No picture came in time, or the one that came couldn't be read.
@@ -145,7 +147,7 @@ impl Shared {
     }
 }
 
-pub(super) struct FrameClient {
+pub(crate) struct FrameClient {
     shared: Arc<Shared>,
     last_frame: Option<RawFrame>,
 }
@@ -159,7 +161,12 @@ impl Drop for FrameClient {
 
 impl FrameClient {
     pub fn connect(run_folder: &Path) -> Option<Self> {
-        let socket = FrameSocket::connect(&run_folder.join(SOCKET_NAME)).ok()?;
+        Self::connect_at(&run_folder.join(SOCKET_NAME))
+    }
+
+    /// As [`Self::connect`], at a socket of another name.
+    pub fn connect_at(socket: &Path) -> Option<Self> {
+        let socket = FrameSocket::connect_within(socket, CONNECT_WAIT).ok()?;
         let hello = Hello {
             formats: vec![
                 Format { fourcc: XR24, modifier: LINEAR },
@@ -180,6 +187,12 @@ impl FrameClient {
     /// The screen as it is now: the newest frame, or the last one read if nothing has changed since.
     pub fn grab(&mut self) -> Result<&RawFrame, GrabError> {
         self.grab_within(FIRST_FRAME_WAIT)
+    }
+
+    /// The one frame a caller that then goes is after.
+    pub fn into_frame(mut self) -> Result<RawFrame, GrabError> {
+        self.grab()?;
+        self.last_frame.take().ok_or(GrabError::Transient)
     }
 
     /// The daemon closed the socket: it went, or another viewer took this one's place.
@@ -244,6 +257,11 @@ fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
         .ok()
         .and_then(|stride| stride.checked_mul(desc.height as usize))
         .ok_or_else(|| "frame buffer overflow".to_owned())?;
+    // The ring's size is only what the other side says it is, and this much memory is about to be asked for.
+    let shared = file.metadata().map_err(|e| format!("size of memfd: {e}"))?.len();
+    if !desc.fits(shared) {
+        return Err("frame descriptor exceeds the slot's memory".into());
+    }
     let mut pixels = vec![0u8; total];
     file.read_exact_at(&mut pixels, desc.offset).map_err(|e| format!("read memfd: {e}"))?;
     Ok(RawFrame {

@@ -15,7 +15,7 @@ use crate::machine::{Kind, Machine, load};
 use crate::pause::{IdleAction, on_purpose, read_settings, refusal};
 use crate::processes::running_machine;
 use crate::tasks::{State, TASK_PROGRAM, launch, status};
-use crate::vm_control::{QmpControl, VmmControl};
+use crate::vm_control::vm_in_slot;
 use guesthouse_daemon::slot::Slot;
 use std::fs;
 use std::path::PathBuf;
@@ -213,7 +213,7 @@ fn gentle_shutdown(context: &Context, machine: &Machine) {
     if machine.kind == Kind::Windows {
         let _ = context.ask_guest(machine, "Stop-Computer", GENTLE_SHUTDOWN_SECONDS, None);
     } else {
-        let _ = QmpControl::new(context, None).powerdown();
+        let _ = vm_in_slot(context, None).powerdown();
     }
 }
 

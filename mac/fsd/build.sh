@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-# Builds guesthouse-fsd (the sandboxed macOS VirtIO-FS / Kosm-FS helper) standalone
+# Builds guesthouse-fsd (the sandboxed VirtIO-FS / Kosm-FS helper, for macOS and Linux) standalone
 # from mac/fsd/src/guesthouse-fsd.c using the vendored Linux FUSE header in
 # mac/fsd/include/, without requiring a QEMU source checkout or build.
 #
 #   sh mac/fsd/build.sh [--out FILE] [--helpers FOLDER]
 #
-#   --out FILE        write the signed arm64 binary to FILE (default: mac/build/guesthouse-fsd)
+#   --out FILE        write the binary to FILE (default: mac/build/guesthouse-fsd), on macOS signed arm64
 #   --helpers FOLDER  also stage guesthouse-fsd into FOLDER/ and guest mount units into
 #                     FOLDER/Resources/virtiofs/ for mac/nightly.sh --helpers
 set -eu
@@ -30,8 +30,15 @@ if [ -n "$helpers" ]; then
     case $helpers in /*) ;; *) helpers=$PWD/$helpers ;; esac
 fi
 
-[ "$(uname -s)" = Darwin ] || { echo "fsd/build.sh: guesthouse-fsd builds on macOS only" >&2; exit 1; }
-command -v xcrun >/dev/null 2>&1 || { echo "fsd/build.sh: xcrun is missing" >&2; exit 1; }
+system=$(uname -s)
+case $system in
+    Darwin) command -v xcrun >/dev/null 2>&1 || { echo "fsd/build.sh: xcrun is missing" >&2; exit 1; } ;;
+    Linux)
+        [ -z "$helpers" ] || { echo "fsd/build.sh: --helpers is for the Mac app" >&2; exit 2; }
+        command -v "${CC:-cc}" >/dev/null 2>&1 || { echo "fsd/build.sh: ${CC:-cc} is missing" >&2; exit 1; }
+        ;;
+    *) echo "fsd/build.sh: guesthouse-fsd builds on macOS and Linux only" >&2; exit 1 ;;
+esac
 
 src=$here/src/guesthouse-fsd.c
 inc=$here/include
@@ -49,6 +56,18 @@ cleanup() {
     rm -f "$tmp_out"
 }
 trap cleanup EXIT INT TERM HUP
+
+if [ "$system" = Linux ]; then
+    # Undefined first, as some compilers have a lower one of their own. macOS's headers always do 2.
+    "${CC:-cc}" -std=gnu11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror \
+        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
+        -fPIE -pie -fstack-protector-strong -Wl,-z,relro,-z,now \
+        -I "$inc" \
+        -ffile-prefix-map="$repo=guesthouse" \
+        "$src" -o "$tmp_out" -lpthread
+    mv -f "$tmp_out" "$out"
+    exit 0
+fi
 
 xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror \
     -arch arm64 \

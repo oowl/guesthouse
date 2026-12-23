@@ -410,7 +410,10 @@ impl IntelBackend {
         }
         self_test_verdict(&summary)?;
         let keying = render_keying(&self.card, &summary);
-        let work = CardWork::new(xe, &self.card, asked, keying).ok_or(Fallback::NoMemoryRegion)?;
+        let mut work = CardWork::new(xe, &self.card, asked, keying).ok_or(Fallback::NoMemoryRegion)?;
+        if generation::is_dg2(self.card.pci.device) && !summary.copy_passed {
+            work.move_by_cpu_only();
+        }
         Ok((work, summary.compressed_copy))
     }
 }
@@ -584,8 +587,10 @@ impl Backend for IntelBackend {
                 })?;
                 let card = CardFacts::read(&node)
                     .map_err(|error| Refusal(format!("Opening the Intel card failed: {error}")))?;
+                let device = card.pci.device;
                 let mut backend = Self::from_card(card)?;
-                let open = || xe::device::XeCard::open(&node.device_file).map(|card| Box::new(card) as _);
+                let open =
+                    || xe::device::XeCard::open(&node.device_file, device).map(|card| Box::new(card) as _);
                 backend.start_work_on_card(asked, open, Some(&node.sysfs));
                 backend
             }

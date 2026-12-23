@@ -5,8 +5,10 @@
 // surface for the window, which the user-mode driver is not told (run rn43).
 // The kernel driver notes where each blt went (blt_present.c); this file
 // asks it, then draws into an exported target with isolated context state.
-// Sampling can convert RGBA to BGRA. With RUXNUMD_BLT_WINDOW=1 and a
-// CPU-only target, umd_blt_window uses a staging readback after PresentCb.
+// Sampling can convert RGBA to BGRA. A target only the CPU reads is written
+// by the kernel driver, during the present, once the frame is finished
+// (umd_blt_prepare; RUXNUMD_BLT_CPU=0 turns it off). The two bridges of
+// umd_blt_window go other ways to such a window and are off by default.
 
 #include "umd_inner.h"
 #include "umd_compose.h"
@@ -57,6 +59,7 @@ struct umd_blt {
 	ULONG use_clock;
 	ULONG presents, draws;
 	BOOL cpu_window, gpu_window, attempted;
+	BOOL fill_cpu;			// the kernel driver may write a CPU target
 	struct umd_compose *composition;
 	HWND target;
 	ULONG64 game_token, tokens[2];
@@ -223,6 +226,9 @@ static struct umd_blt *ensure_copier(UMD_DEVICE *dev)
 		b->gpu_window = !b->cpu_window && !umd_compose_worker() &&
 				GetEnvironmentVariableA("RUXNUMD_GPU_WINDOW", value, sizeof(value)) == 1 &&
 				value[0] == '1';
+		b->fill_cpu = !b->cpu_window && !b->gpu_window &&
+			      !(GetEnvironmentVariableA("RUXNUMD_BLT_CPU", value, sizeof(value)) == 1 &&
+				value[0] == '0');
 		if (FAILED(make_copier(dev, b))) {
 			umd_log("blt: the copier could not be made", 0);
 			b->broken = TRUE;
@@ -382,28 +388,45 @@ void umd_blt_overlay(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT sub)
 	umd_unlock(dev);
 }
 
-// Before a blt present of src: its frame into the compositor's surface,
-// once the kernel has named it. The caller has waited for the program's
-// own work (umd_present.c).
-void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
+// What the kernel driver answered of src's last blt. Its table is small and
+// shared by all programs, so that it no longer knows a source takes back
+// nothing learned before.
+static void learn(UMD_RESOURCE *src, HRESULT hr, const struct ruxnwddm_escape_blt_dest *q)
+{
+	enum umd_blt_goes before = src->blt_goes;
+
+	if (SUCCEEDED(hr) && q->dst_token)
+		src->blt_goes = UMD_BLT_DEVICE;
+	else if (SUCCEEDED(hr) && q->cpu_read)
+		src->blt_goes = UMD_BLT_CPU;
+	else if (before == UMD_BLT_UNSEEN)
+		src->blt_goes = UMD_BLT_NOWHERE;
+	if (src->blt_goes == before)
+		return;
+	if (src->blt_goes == UMD_BLT_CPU) {
+		umd_log("blt: CPU target format, width, height",
+			(ULONG64)q->format << 32 | q->width << 16 | q->height);
+	} else if (src->blt_goes == UMD_BLT_NOWHERE) {
+		umd_log("blt: missing destination for source", src->surface_token);
+		umd_log("blt: escape HRESULT, status", (ULONG64)(UINT)hr << 32 | q->header.status);
+	}
+}
+
+// The frame of src into the compositor's surface, once the kernel has named
+// one on the device. Under the device's lock.
+static void copy_on_device(UMD_DEVICE *dev, struct umd_blt *b, UMD_RESOURCE *src)
 {
 	struct ruxnwddm_escape_blt_dest q;
-	struct umd_blt *b;
-	ULONG64 src_tok;
+	ULONG64 src_tok = inner_token_of(src);
+	BOOL asked = ++src->blt_count % ASK_EVERY == 0;
 
-	if (!dev->inner || !src || !src->surface_token)
-		return;
-	src_tok = inner_token_of(src);
-	umd_lock(dev);
-	b = ensure_copier(dev);
-	if (!b || b->broken) {
-		umd_unlock(dev);
-		return;
-	}
 	b->presents++;
-	if (!b->copy_pair || b->copy_pair->src_token != src_tok || b->presents % ASK_EVERY == 0) {
+	if (src->blt_goes == UMD_BLT_DEVICE)
+		asked |= !b->copy_pair || b->copy_pair->src_token != src_tok;
+	if (asked) {
 		HRESULT hr = ask(dev, src->surface_token, &q);
 
+		learn(src, hr, &q);
 		if (SUCCEEDED(hr) && q.dst_token) {
 			if (!b->copy_pair || b->copy_pair->dst_token != q.dst_token) {
 				umd_log("blt: destination token", q.dst_token);
@@ -422,15 +445,9 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 		} else {
 			// A lookup for a different back buffer must never draw the previous pair.
 			b->copy_pair = NULL;
-			if (SUCCEEDED(hr) && q.cpu_read) {
-				if (b->presents == 2 || b->presents == 120)
-					umd_log("blt: CPU target format, width, height",
-						(ULONG64)q.format << 32 | q.width << 16 | q.height);
-			} else if (b->presents == 1 || b->presents == 3 || b->presents % 120 == 0) {
-				umd_log("blt: missing destination for source", src->surface_token);
-				umd_log("blt: escape HRESULT, status", (ULONG64)(UINT)hr << 32 | q.header.status);
-			}
 		}
+	} else if (src->blt_goes != UMD_BLT_DEVICE) {
+		b->copy_pair = NULL;
 	}
 	if (b->copy_pair) {
 		float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -462,7 +479,51 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 		if (b->draws == 1 || b->presents % 120 == 0)
 			umd_log("blt: presents, window draws", (ULONG64)b->presents << 32 | b->draws);
 	}
+}
+
+// Before a blt present of src, by either DXGI entry: copies the frame if its
+// target is on the device, and answers whether the present must find the
+// frame finished, and whether the kernel driver is to write it should the
+// target be one only the CPU reads.
+//
+// The kernel names a target only in the present itself, so a source's first
+// present is made as if for the CPU: the window may never draw another. The
+// kernel driver writes nothing but such targets. A flip-model window looks
+// the same at first, as DXGI calls its presents blts too and the kernel sees
+// none. DXGI rotates its buffers after each present, though, so from the
+// second present of each it waits no more. For a CPU target waiting costs
+// nothing: Windows waits in that present until it is done.
+BOOL umd_blt_prepare(UMD_DEVICE *dev, UMD_RESOURCE *src, BOOL *fill_cpu)
+{
+	struct umd_blt *b;
+	BOOL wait;
+
+	*fill_cpu = FALSE;
+	if (!dev->inner || !src || !src->surface_token)
+		return FALSE;
+	umd_lock(dev);
+	b = ensure_copier(dev);
+	if (b && !b->broken)
+		copy_on_device(dev, b, src);
+	wait = src->blt_goes == UMD_BLT_UNSEEN || src->blt_goes == UMD_BLT_CPU ||
+	       (src->blt_goes == UMD_BLT_NOWHERE && !src->rotated);
+	*fill_cpu = wait && b && b->fill_cpu;
 	umd_unlock(dev);
+	return wait;
+}
+
+// After such a present was taken: where it went, while the kernel driver
+// still knows.
+void umd_blt_presented(UMD_DEVICE *dev, UMD_RESOURCE *src)
+{
+	struct ruxnwddm_escape_blt_dest q;
+
+	if (!dev->inner || !src || !src->surface_token ||
+	    (src->blt_goes != UMD_BLT_UNSEEN && src->blt_goes != UMD_BLT_NOWHERE))
+		return;
+	HRESULT hr = ask(dev, src->surface_token, &q);
+
+	learn(src, hr, &q);
 }
 
 // Optional bridge for legacy Blt windows on a CPU-composited desktop.

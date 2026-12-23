@@ -2,7 +2,7 @@
 //! starting one. Actions themselves are in [`crate::actions`].
 
 use crate::auto_snapshot::{RestorePoint, restore_point};
-use crate::context::{Context, SLOT_VARIABLE};
+use crate::context::{Context, SLOT_VARIABLE, make_private_folder};
 use crate::daemon::detached;
 use crate::display::{read_state, ring_in, screen_text};
 use crate::failure::{Failure, Result};
@@ -310,6 +310,21 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
     }
 }
 
+/// Held from the look for a free slot until the task's record says that it is taken. Two commands at the
+/// same moment would find the same slot free, and the second's record would be written over the first's.
+fn one_launch_at_a_time(context: &Context) -> Result<fs::File> {
+    make_private_folder(&context.paths.runtime)?;
+    let folder = fs::File::open(&context.paths.runtime)?;
+    folder.lock()?;
+    Ok(folder)
+}
+
+/// Has the task program wait until whoever launched it has written its record, so that what it says of itself
+/// is not written over, however soon it ends. It goes on without if that can't be told.
+pub(crate) fn wait_for_launch(context: &Context) {
+    drop(one_launch_at_a_time(context));
+}
+
 /// Starts a task that will outlive the app, and returns at once. It runs in the machine's slot, or
 /// the one named, or a free one. Everything it does follows from that.
 pub fn launch(
@@ -319,6 +334,7 @@ pub fn launch(
     arguments: &[String],
     slot: Option<Slot>,
 ) -> Result<Child> {
+    let _alone = one_launch_at_a_time(context)?;
     let slot = slot
         .or_else(|| slot_of(context, machine))
         .or_else(|| if context.second_instance() { Some(context.slot) } else { free_slot(context) })
@@ -362,6 +378,58 @@ mod tests {
 
     fn machine() -> Machine {
         Machine::new("sample", "Sample", "/d", "/v")
+    }
+
+    #[test]
+    fn tasks_launched_at_the_same_moment_get_a_slot_each() {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        // The tasks are real processes here, and are looked for as such.
+        context.processes = "/proc".into();
+        context.paths.binaries = scratch.root().to_owned();
+        scratch.program(TASK_PROGRAM, "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
+        fs::create_dir_all(context.paths.log_file().parent().unwrap()).unwrap();
+        let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+        let together = std::sync::Barrier::new(ids.len());
+        let start_one = |id: &String| {
+            let machine = Machine::new(id, id, "/d", "/v");
+            together.wait();
+            launch(&context, "start", &machine, &[], None)
+        };
+        let start = &start_one;
+        let launched: Vec<Result<Child>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = ids.iter().map(|id| scope.spawn(move || start(id))).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        let mut recorded: Vec<String> =
+            slots::all().map(|slot| read_task(&context, Some(slot)).machine).collect();
+        recorded.sort();
+        let failures: Vec<String> =
+            launched.iter().filter_map(|made| Some(made.as_ref().err()?.0.clone())).collect();
+        for mut task in launched.into_iter().flatten() {
+            let _ = task.kill();
+            let _ = task.wait();
+        }
+        assert_eq!((recorded, failures), (ids, Vec::new()));
+    }
+
+    /// The launch is as far as having started the task, and has not written its record yet.
+    #[test]
+    fn a_task_that_ends_at_once_has_the_last_word_on_itself() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let host = crate::vm_host::stand_in::RecordingHost::default();
+        let launching = one_launch_at_a_time(&context).unwrap();
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| crate::actions::run_task(&context, &host, "start", "gone", &[]));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!task_path(&context, None).exists(), "it waits");
+            write_task(&context, None, &record("gone", 4242, "")).unwrap();
+            drop(launching);
+            task.join().unwrap().unwrap_err();
+        });
+        let said = read_task(&context, None);
+        assert!(said.pid == 0 && !said.error.is_empty(), "{said:?}");
     }
 
     /// QEMU and the daemon may write anything in the run folder, so a record there is not the task's.

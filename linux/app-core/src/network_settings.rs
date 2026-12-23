@@ -9,6 +9,7 @@ use crate::only_through;
 use crate::processes::running_vms;
 use crate::slots;
 use crate::vm_args::passt_installed;
+use crate::vmm_backend::VmmBackend;
 use guesthouse_jail::launch::CUT_FILE;
 use std::collections::BTreeMap;
 
@@ -186,16 +187,27 @@ pub fn network_start_problems(context: &Context, machine: &Machine, others: &[Ma
             ));
         }
     }
+    // The native backend's own net helper is its NAT and holds a machine to an interface, so it
+    // needs no passt for either.
+    let native = VmmBackend::from_env().unwrap_or(machine.vmm_backend) == VmmBackend::Native;
     found.extend(only_through_problems(
         machine,
-        passt_installed(),
-        || only_through::passt_too_old_now(&crate::vm_args::only_through_probe_words()),
+        native || passt_installed(),
+        || {
+            if native {
+                return None;
+            }
+            only_through::passt_too_old_now(&crate::vm_args::only_through_probe_words())
+        },
         |interface| only_through::dns_now(&machine.dns, interface),
     ));
     // A machine held to one interface needs the newest passt, which the check above asks for.
     let held = machine.kind != Kind::Linux && !machine.only_through.trim().is_empty();
-    if machine.network_mode == Mode::Nat && machine.passt && !held {
+    if machine.network_mode == Mode::Nat && machine.passt && !held && !native {
         found.extend(crate::vm_args::passt_start_problem());
+    }
+    if native {
+        found.extend(crate::native_vmm::card_problem(machine));
     }
     for item in &machine.forwards {
         let taken = || {
@@ -379,6 +391,34 @@ mod tests {
         let taken = Forward::new(Protocol::Tcp, listener.local_addr().unwrap().port(), 80);
         let machine = Machine { forwards: vec![taken], ..saved(&context) };
         assert!(network_start_problems(&context, &machine, &[])[0].contains("another program"));
+    }
+
+    #[test]
+    fn the_native_backend_holds_a_machine_without_passt() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let native =
+            Machine { vmm_backend: VmmBackend::Native, virtio_net: true, ..held_to("lo", "10.64.0.1") };
+        assert!(network_start_problems(&context, &native, &[]).is_empty(), "whatever passt this PC has");
+        let gone = Machine { only_through: "no-such0".into(), ..native };
+        assert_eq!(
+            network_start_problems(&context, &gone, &[]),
+            ["no-such0 is not there. Connect the VPN first."]
+        );
+    }
+
+    /// The start would otherwise wait for an agent that has no way to answer, and say only that.
+    #[test]
+    fn a_windows_without_the_virtio_driver_does_not_start_on_the_native_backend() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let windows = Machine { kind: Kind::Windows, vmm_backend: VmmBackend::Native, ..saved(&context) };
+        let found = network_start_problems(&context, &windows, &[]);
+        assert!(matches!(&found[..], [why] if why.contains("no driver")), "{found:?}");
+        let moved = Machine { virtio_net: true, ..windows.clone() };
+        assert!(network_start_problems(&context, &moved, &[]).is_empty());
+        let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..windows };
+        assert!(network_start_problems(&context, &on_qemu, &[]).is_empty());
     }
 
     #[test]

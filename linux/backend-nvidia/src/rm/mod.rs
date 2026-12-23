@@ -4,6 +4,7 @@
 //! Everything else in this crate goes through [`Rm`], which is what lets the tests run with no
 //! card. `linux.rs` is the real one, and `fake.rs` plays its part in tests.
 
+pub(crate) mod abi;
 pub mod classes;
 pub mod device;
 pub mod dmabuf;

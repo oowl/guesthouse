@@ -11,17 +11,26 @@
 // The cases and their reasons follow Triton's tritonGetCaps (MIT, Copyright
 // Turing Software LLC).
 //
-// Feature level 11.0 for every process. The runtime takes compute at 11.0
+// Feature level 11.1, and 11.0 for the desktop compositor, which keeps the
+// level it was measured at. The runtime takes compute at 11.0
 // from the shader caps' "compute plus raw and structured buffers in shader
 // 4.x" bit: without it, its trace said "Driver doesn't support compute on
 // FL11" (run rn35), D3D11CreateDevice failed with 0x887a0020 and the
 // compositor failed over and over (rn32, rn33); with it, a device at 11.0
 // ran d3d11tri's compute test right (rn36).
 //
-// Lab switches, per process: RUXNUMD_PIPELINE=101 gives 10.1 as before,
-// =111 adds 11.1 (not yet proven: rn35 tried it before the shader bit was
-// found); RUXNUMD_THREADS=1 adds free-threaded creates (every create and
-// destroy holds the device's lock, umd_view.c).
+// What 11.1 adds to 11.0 and who carries it: logic operations (DXMT, on a
+// host that has them), 64 unordered access views, in every stage (umd_view.c
+// and DXMT). Target-independent rasterization, more samples than the colour
+// target has, is not carried: Metal's passes have one sample count, so DXMT
+// draws at the target's. Apple's GPUs are tile-based, which this driver says
+// at 11.1; a figure Direct2D draws then has the same edges as at 11.0. A
+// program that asks for it all the same shows in the log (umd_state.c).
+//
+// Switches, per process: RUXNUMD_PIPELINE=110 goes back to 11.0 (and to no
+// word of the tiles), =101 to 10.1, =111 gives 11.1 to the compositor too;
+// RUXNUMD_THREADS=1 adds free-threaded creates (every create and destroy
+// holds the device's lock, umd_view.c).
 
 #include "umd.h"
 
@@ -55,9 +64,11 @@ static enum pipeline pipeline_level(void)
 {
 	if (lab_switch(L"RUXNUMD_PIPELINE", L"101"))
 		return PIPELINE_10_1;
+	if (lab_switch(L"RUXNUMD_PIPELINE", L"110"))
+		return PIPELINE_11_0;
 	if (lab_switch(L"RUXNUMD_PIPELINE", L"111"))
 		return PIPELINE_11_1;
-	return PIPELINE_11_0;
+	return umd_is_compositor() ? PIPELINE_11_0 : PIPELINE_11_1;
 }
 
 static UINT64 offered_versions[] = {
@@ -131,7 +142,8 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 		// loads of the additional formats: what DXMT's own D3D11 device
 		// reports (d3d11_inspection.cpp). Without the last the runtime
 		// refuses any shader flagged as using it, before the driver sees
-		// it (Wukong's -dx11 CreateComputeShader, E_INVALIDARG).
+		// it (Wukong's -dx11 CreateComputeShader, E_INVALIDARG). A
+		// program sees ROVs only on a device at 11.1.
 		if (pipeline_level() >= PIPELINE_11_0)
 			caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
 				     D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF | D3D11DDICAPS_SHADER_ROVS |
@@ -149,6 +161,14 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 		umd_log("GetCaps logic op", caps->OutputMergerLogicOp);
 		break;
 	}
+	case D3D11_1DDICAPS_ARCHITECTURE_INFO: {
+		D3D11_1DDI_ARCHITECTURE_INFO_DATA *caps = args->pData;
+
+		// As Apple's GPUs are (head of this file).
+		caps->TileBasedDeferredRenderer = pipeline_level() >= PIPELINE_11_1;
+		umd_log("GetCaps tile-based", caps->TileBasedDeferredRenderer);
+		break;
+	}
 	case D3DWDDM2_0DDICAPS_GPUVA_CAPS: {
 		D3DWDDM2_0DDI_GPUVA_CAPS_DATA *caps = args->pData;
 
@@ -164,9 +184,8 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 	}
 	default:
 		umd_log("GetCaps answered as none", (ULONG64)args->Type);
-		// Threading, shader extras, the 11.1 and later options, the
-		// architecture (not a tile-based renderer, which would change how
-		// the compositor draws): all off, as zeroed above.
+		// Shader extras and the 11.1 and later options: all off, as
+		// zeroed above.
 		break;
 	}
 	return S_OK;

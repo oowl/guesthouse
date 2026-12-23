@@ -202,11 +202,12 @@ void umd11_stats_log(UMD_DEVICE *dev, const char *phase)
 	UMD11_STATS *s = &dev->stats;
 
 	umd_logf("umd11 stats v=1 pid=%u device=%u phase=%s mode=%s presents=%u blts=%u draws=%u resources=%u "
-		 "maps=%u unmaps=%u copies=%u updates=%u resolves=%u dispatches=%u indirect=%u queries=%u",
+		 "maps=%u unmaps=%u copies=%u updates=%u resolves=%u dispatches=%u indirect=%u queries=%u left_out=%u",
 		 GetCurrentProcessId(), s->id, UMD_S(phase), UMD_S(dev->inner ? "drawing" : "counting"),
 		 dev->presents, dev->blt_presents, dev->draws, dev->resources,
 		 (ULONG)s->maps, (ULONG)s->unmaps, (ULONG)s->copies, (ULONG)s->updates, (ULONG)s->resolves,
-		 (ULONG)s->dispatches, (ULONG)s->indirect, (ULONG)s->queries);
+		 (ULONG)s->dispatches, (ULONG)s->indirect, (ULONG)s->queries,
+		 umd_inner_draws_left_out());
 }
 
 static void stats_start(UMD_DEVICE *dev, D3D10DDIARG_CREATEDEVICE *args)

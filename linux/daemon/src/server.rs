@@ -339,6 +339,10 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         while let Some(index) = self.ports.iter().position(|port| port.backlog) {
             self.handle_frames(index);
         }
+        // Not urgent, but the machine waits for it with no guest running.
+        if self.router.owes_answers() && !self.waiting.any() {
+            self.waiting = Waiting::Background;
+        }
         self.router.session_mut().offer_frames(&mut self.viewers);
         if let Some(mirror) = &mut self.mirror {
             mirror.offer_mirror(self.router.session_mut());

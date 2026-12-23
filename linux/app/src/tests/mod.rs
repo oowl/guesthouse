@@ -4,6 +4,7 @@
 //! the scratch store only. Each area has its own file here.
 
 mod all_machines;
+mod backend;
 mod devices;
 mod dialogs;
 mod display;
@@ -17,6 +18,7 @@ mod printers;
 mod quiet;
 mod settings;
 mod shell;
+mod start_drive;
 mod storage;
 mod updates;
 

@@ -133,6 +133,9 @@ static void APIENTRY create_raster(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDI_RASTE
 	d.MultisampleEnable = ddi->MultisampleEnable;
 	d.AntialiasedLineEnable = ddi->AntialiasedLineEnable;
 	d.ForcedSampleCount = ddi->ForcedSampleCount;
+	// Carried without a colour target only (umd_adapter.c).
+	if (d.ForcedSampleCount > 1)
+		umd_log("CreateRasterizerState forced samples, not with a colour target", d.ForcedSampleCount);
 	umd_lock(dev);
 	umd_inner_clear_failures();
 	hr = ID3D11Device1_CreateRasterizerState1(dev->inner, &d, (ID3D11RasterizerState1 **)&s->inner);

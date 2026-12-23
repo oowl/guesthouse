@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index ff3efdb..543a541 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -419,6 +419,7 @@ public:
+     index_offset = 0;
+     expand_pass_ = nullptr;
+     expand_before_ = nullptr;
++    pass_writes_of_ = nullptr;
+     recent_clear_count_ = 0;
+ 
+     dirty_state_.clrAll();
+@@ -1555,6 +1556,7 @@ public:
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+     // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+     // optimization hints later)
++    NotePassWrites(Count, barriers);
+   };
+ 
+   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+@@ -2214,6 +2216,129 @@ public:
+     }
+   }
+ 
++  // The buffers the open render pass (pass_writes_of_) may have written, as
++  // GPU address ranges. Passes wait for each other, but Metal runs the
++  // vertex work of all of a pass's draws first and expansions go before the
++  // pass, so an ExecuteIndirect whose arguments or count the pass's own
++  // draws wrote needs that pass ended. A program has to say so with a
++  // barrier: out of unordered access, or one of unordered access (all that
++  // is left of an enhanced barrier here). Only looked up then, as most of
++  // these barriers are for something else and ending a pass is not free.
++  static constexpr unsigned kPassWrites = 16;
++  struct PassWrite {
++    uint64_t begin, end;
++  } pass_writes_[kPassWrites];
++  unsigned pass_write_count_ = 0;
++  EncoderData *pass_writes_of_ = nullptr;
++
++  void
++  NotePassWrites(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    auto open = allocator_->encoder_current;
++    if (!open || open->type != EncoderType::Render)
++      return;
++    for (UINT i = 0; i < Count; i++) {
++      auto &barrier = barriers[i];
++      PassWrite write = {0, UINT64_MAX};
++      ID3D12Resource *resource;
++      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
++        resource = barrier.UAV.pResource;
++      } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++                 (barrier.Transition.StateBefore &
++                  (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_STREAM_OUT))) {
++        resource = barrier.Transition.pResource;
++        if (!resource)
++          continue;
++      } else {
++        continue;
++      }
++      if (resource) {
++        auto &buffer = static_cast<MTLD3D12Resource *>(resource)->buffer;
++        if (!buffer)
++          continue;
++        write.begin = buffer->current()->gpuAddress();
++        write.end = write.begin + buffer->length();
++      }
++      if (pass_writes_of_ != open) {
++        pass_writes_of_ = open;
++        pass_write_count_ = 0;
++      }
++      if (pass_write_count_ == kPassWrites) {
++        // Too many to tell apart: the range over all.
++        for (auto &other : pass_writes_) {
++          write.begin = std::min(write.begin, other.begin);
++          write.end = std::max(write.end, other.end);
++        }
++        pass_write_count_ = 0;
++      }
++      pass_writes_[pass_write_count_++] = write;
++    }
++  }
++
++  bool
++  PassWrote(ID3D12Resource *resource) {
++    if (!resource || !pass_writes_of_ || pass_writes_of_ != allocator_->encoder_current)
++      return false;
++    auto &buffer = static_cast<MTLD3D12Resource *>(resource)->buffer;
++    if (!buffer)
++      return false;
++    uint64_t begin = buffer->current()->gpuAddress(), end = begin + buffer->length();
++    for (unsigned i = 0; i < pass_write_count_; i++)
++      if (begin < pass_writes_[i].end && pass_writes_[i].begin < end)
++        return true;
++    return false;
++  }
++
++  // The compute pass an expansion goes to; the application's compute state
++  // is bound again by the next PreDispatch. A draw's expansion met with a
++  // render pass open goes before that pass, with the pass's other
++  // expansions, and the pass stays open: closing it for each (BeamNG: 80
++  // a frame) made as many more render passes, each storing and loading
++  // its targets. What the expansion reads was written before the pass
++  // opened: ExecuteIndirect ends a pass whose own draws wrote it.
++  // RUXN_EXPAND_BEFORE_PASS=0 gives each expansion its own place again.
++  // apart: a pass of its own here, whatever is open.
++  static bool
++  HoistExpansions() {
++    static const bool hoist = []() {
++      char value[4] = {};
++      return !(GetEnvironmentVariableA("RUXN_EXPAND_BEFORE_PASS", value, sizeof(value)) == 1 && value[0] == '0');
++    }();
++    return hoist;
++  }
++
++  ComputeEncoderData *
++  ExpansionPass(bool apart) {
++    auto open = allocator_->encoder_current;
++    ComputeEncoderData *compute;
++    bool before = HoistExpansions() && !apart && open && open->type == EncoderType::Render;
++    if (before && expand_before_ == open && allocator_->encoder_last == expand_pass_) {
++      compute = expand_pass_;
++    } else {
++      if (before) {
++        compute = allocator_->InsertComputePassBeforeCurrent();
++      } else {
++        compute = StartCommandListPass<ComputeEncoderData>();
++        dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature, DirtyState::ComputePipelineState);
++      }
++      expand_pass_ = compute;
++      expand_before_ = before ? open : nullptr;
++    }
++    return compute;
++  }
++
++  // Once the draws' render pass is open: when it follows its expansion, the
++  // pass's next expansions join that one.
++  void
++  JoinExpansionPass(ComputeEncoderData *compute) {
++    if (HoistExpansions() && allocator_->encoder_last == compute && allocator_->encoder_current &&
++        allocator_->encoder_current->type == EncoderType::Render)
++      expand_before_ = allocator_->encoder_current;
++  }
++
++#ifdef DXMT_PVG
++#include "d3d12_command_list_multi_draw.inc"
++#endif
++
+   // A count buffer, root constants or root descriptors: a compute pass of
+   // our dxmt_indirect_expand helper writes each command's Metal indirect
+   // arguments (zeros past the count) and its copy of the root arguments
+@@ -2267,33 +2392,7 @@ public:
+       params[11 + 4 * k] = 0;
+     }
+ 
+-    // The expansion's own compute pass; the application's compute state
+-    // is bound again by the next PreDispatch. A draw's expansion met with a
+-    // render pass open goes before that pass, with the pass's other
+-    // expansions, and the pass stays open: closing it for each (BeamNG: 80
+-    // a frame) made as many more render passes, each storing and loading
+-    // its targets. What the expansion reads was written before the pass
+-    // opened, unless the pass's own draws write it (not looked for);
+-    // RUXN_EXPAND_BEFORE_PASS=0 gives each expansion its own place again.
+-    static const bool hoist = []() {
+-      char value[4] = {};
+-      return !(GetEnvironmentVariableA("RUXN_EXPAND_BEFORE_PASS", value, sizeof(value)) == 1 && value[0] == '0');
+-    }();
+-    auto open = allocator_->encoder_current;
+-    ComputeEncoderData *compute;
+-    bool before = hoist && !dispatch && open && open->type == EncoderType::Render;
+-    if (before && expand_before_ == open && allocator_->encoder_last == expand_pass_) {
+-      compute = expand_pass_;
+-    } else {
+-      if (before) {
+-        compute = allocator_->InsertComputePassBeforeCurrent();
+-      } else {
+-        compute = StartCommandListPass<ComputeEncoderData>();
+-        dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature, DirtyState::ComputePipelineState);
+-      }
+-      expand_pass_ = compute;
+-      expand_before_ = before ? open : nullptr;
+-    }
++    ComputeEncoderData *compute = ExpansionPass(dispatch);
+ 
+     auto &cmd_pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>(compute);
+     cmd_pso.type = WMTComputeCommandSetPSO;
+@@ -2347,11 +2446,7 @@ public:
+     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
+     DrawCallStatus status = PreDraw();
+-    // The pass this draw opened follows its expansion: the pass's next
+-    // expansions join that one.
+-    if (hoist && !before && allocator_->encoder_last == compute && allocator_->encoder_current &&
+-        allocator_->encoder_current->type == EncoderType::Render)
+-      expand_before_ = allocator_->encoder_current;
++    JoinExpansionPass(compute);
+     if (status == DrawCallStatus::Invalid)
+       return;
+     if (status != DrawCallStatus::Ordinary) {
+@@ -2397,6 +2492,8 @@ public:
+   ) {
+     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
+     auto arg_buffer = static_cast<MTLD3D12Resource *>(pArgBuffer);
++    if (PassWrote(pArgBuffer) || PassWrote(pCountBuffer))
++      EndCommandListPass();
+     if (!arg_buffer || !arg_buffer->buffer)
+       return;
+ #ifdef DXMT_PVG
+@@ -2404,6 +2501,8 @@ public:
+     // are read on the GPU first (d3d12_command_list_indirect_routes.inc).
+     if (ExecuteIndirectRoute(sig, MaxCommandCount, arg_buffer, ArgBufferOffset, pCountBuffer, CountBufferOffset))
+       return;
++    if (ExecuteIndirectMulti(sig, MaxCommandCount, arg_buffer, ArgBufferOffset, pCountBuffer, CountBufferOffset))
++      return;
+ #endif
+     if (sig->Expandable) {
+       if (sig->Direct && !pCountBuffer)
+diff --git a/src/d3d12/d3d12_command_list_multi_draw.inc b/src/d3d12/d3d12_command_list_multi_draw.inc
+new file mode 100644
+index 0000000..86371d6
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_multi_draw.inc
+@@ -0,0 +1,92 @@
++// Included inside the command list class (DXMT_PVG): ExecuteIndirect of many
++// draws whose commands hold nothing but the draw. The Mac's GPU reads the
++// arguments and the count and builds the draws (winemetal's
++// PrepareMultiDraw, in the expansions' compute pass); one MultiDraw in the
++// render pass draws them. So neither the list nor the encoding grows with
++// MaxCommandCount, which engines set to the most there can be (GravityMark:
++// seven times 240,000 an image).
++
++  static constexpr uint32_t kMultiDrawWaiting = 1u << 19;
++
++  // The next slot, and the commands and slots that wait in one expansion
++  // pass for the draws of the render pass behind it.
++  uint32_t multi_draw_slot_ = 0;
++  ComputeEncoderData *multi_draw_pass_ = nullptr;
++  uint32_t multi_draw_waiting_ = 0, multi_draw_slots_waiting_ = 0;
++
++  // False when these commands are not for it; nothing is recorded then.
++  bool
++  ExecuteIndirectMulti(
++      MTLD3D12CommandSignature *sig, UINT MaxCommandCount, MTLD3D12Resource *arg_buffer, UINT64 ArgBufferOffset,
++      ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
++  ) {
++    static const uint32_t least = RuxnKosmMultiDraw();
++    bool indexed = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
++    if (!least || MaxCommandCount < least || MaxCommandCount > WMT_MULTI_DRAW_WAITING_MOST || !sig->Expandable ||
++        !sig->ExpandOps.empty() || (sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW && !indexed))
++      return false;
++    // What PreDraw would refuse or draw another way.
++    if (!pso_graphics_ || pso_graphics_->is_geometry || pso_graphics_->is_tess || (indexed && !index_buffer))
++      return false;
++    WMTPrimitiveType primitive_type;
++    uint32_t cp_count;
++    if (!to_metal_primitive_type(topology_, primitive_type, cp_count) || cp_count)
++      return false;
++    auto count_buffer = static_cast<MTLD3D12Resource *>(pCountBuffer);
++    if (count_buffer && !count_buffer->buffer)
++      return true;
++    // What the Mac takes no record of: nothing would be drawn, so all of its
++    // limits are looked at here. (sig->Expandable: the draw lies whole in a
++    // stride of whole words.)
++    auto holds = [](MTLD3D12Resource *resource, UINT64 offset, UINT64 bytes) {
++      UINT64 length = resource->buffer->length();
++      return offset <= length && length - offset >= bytes &&
++             !((resource->buffer->current()->gpuAddress() + offset) & 3);
++    };
++    if (sig->ByteStride > WMT_MULTI_DRAW_STRIDE_MOST ||
++        !holds(arg_buffer, ArgBufferOffset + sig->DrawSrcWord * sizeof(uint32_t), sig->DrawWords * sizeof(uint32_t)) ||
++        (count_buffer && !holds(count_buffer, CountBufferOffset, sizeof(uint32_t))) ||
++        (indexed && (index_buffer_address & (index_type == WMTIndexTypeUInt32 ? 3 : 1))))
++      return false;
++
++    // Metal needs about 700 bytes for each command there can be, held from
++    // here to the draw. So a pass whose draws would hold too much at once
++    // ends, and these begin another.
++    uint32_t slots = (MaxCommandCount + WMT_MULTI_DRAW_MOST - 1) / WMT_MULTI_DRAW_MOST;
++    auto last = expand_pass_;
++    bool full = last && last == multi_draw_pass_ &&
++                (multi_draw_waiting_ + MaxCommandCount > kMultiDrawWaiting ||
++                 multi_draw_slots_waiting_ + slots > WMT_MULTI_DRAW_SLOTS);
++    auto compute = ExpansionPass(full);
++    if (compute != last || compute != multi_draw_pass_) {
++      multi_draw_pass_ = compute;
++      multi_draw_waiting_ = multi_draw_slots_waiting_ = 0;
++    }
++    multi_draw_waiting_ += MaxCommandCount;
++    multi_draw_slots_waiting_ += slots;
++    uint32_t first_slot = multi_draw_slot_;
++    for (UINT first = 0; first < MaxCommandCount; first += WMT_MULTI_DRAW_MOST) {
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_prepare_multi_draw>(compute);
++      cmd.type = WMTComputeCommandPrepareMultiDraw;
++      cmd.indirect_args_buffer = arg_buffer->buffer->current()->buffer();
++      cmd.indirect_args_offset = ArgBufferOffset + sig->DrawSrcWord * sizeof(uint32_t) + (UINT64)first * sig->ByteStride;
++      cmd.count_buffer = count_buffer ? count_buffer->buffer->current()->buffer().handle : 0;
++      cmd.count_offset = CountBufferOffset;
++      cmd.index_buffer = indexed ? index_buffer.handle : 0;
++      cmd.index_buffer_offset = indexed ? index_offset : 0;
++      cmd.stride = sig->ByteStride;
++      cmd.max_count = std::min<UINT>(MaxCommandCount - first, WMT_MULTI_DRAW_MOST);
++      cmd.first = count_buffer ? first : 0;
++      cmd.slot = multi_draw_slot_++ % WMT_MULTI_DRAW_SLOTS;
++      cmd.primitive_type = primitive_type;
++      cmd.index_type = index_type;
++    }
++    PreDraw();
++    JoinExpansionPass(compute);
++    for (uint32_t slot = first_slot; slot != multi_draw_slot_; slot++) {
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_multi_draw>();
++      cmd.type = WMTRenderCommandMultiDraw;
++      cmd.slot = slot % WMT_MULTI_DRAW_SLOTS;
++    }
++    return true;
++  }
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 53a68c5..244c06c 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1082,6 +1082,7 @@ enum WMTComputeCommandType : uint16_t {
+   WMTComputeCommandMemoryBarrier,
+   WMTComputeCommandExecuteCommandsInBuffer,
+   WMTComputeCommandWriteTimestamp,
++  WMTComputeCommandPrepareMultiDraw,
+ };
+ 
+ struct wmtcmd_compute_nop {
+@@ -1255,6 +1256,15 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandDrawPatches,
+   WMTRenderCommandDrawPatchesIndirect,
+   WMTRenderCommandWriteTimestamp,
++  WMTRenderCommandMultiDraw,
++};
++
++/* the draws WMTComputeCommandPrepareMultiDraw read, once */
++struct wmtcmd_render_multi_draw {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  uint32_t slot;
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1386,6 +1396,32 @@ enum WMTPrimitiveType : uint8_t {
+   WMTPrimitiveTypeTriangleStrip = 4,
+ };
+ 
++/* Has the GPU read the arguments of max_count indirect draws of one kind, at
++   indirect_args_offset + i * stride, for one MultiDraw with this slot in a
++   later render encoder of the command buffer. With a count buffer only the
++   first *count - first draw. Needs RuxnKosmMultiDraw(). */
++#define WMT_MULTI_DRAW_SLOTS 1024
++#define WMT_MULTI_DRAW_MOST (1u << 18)         /* max_count */
++#define WMT_MULTI_DRAW_WAITING_MOST (1u << 20) /* prepared and not drawn yet */
++#define WMT_MULTI_DRAW_STRIDE_MOST 4096
++struct wmtcmd_compute_prepare_multi_draw {
++  enum WMTComputeCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t indirect_args_buffer;
++  uint64_t indirect_args_offset;
++  obj_handle_t count_buffer; /* 0: none */
++  uint64_t count_offset;
++  obj_handle_t index_buffer; /* 0: not indexed */
++  uint64_t index_buffer_offset;
++  uint32_t stride;
++  uint32_t max_count;
++  uint32_t first;
++  uint32_t slot;
++  enum WMTPrimitiveType primitive_type;
++  enum WMTIndexType index_type;
++};
++
+ struct wmtcmd_render_draw {
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];
+@@ -2217,6 +2253,9 @@ WINEMETAL_API void MTLTexture_getBytes(
+ 
+ WINEMETAL_API bool RuxnKosmHasLogicOp(void);
+ WINEMETAL_API bool RuxnKosmHasMesh(void);
++/* The fewest draws of an ExecuteIndirect that PrepareMultiDraw takes, 0
++   without it. */
++WINEMETAL_API uint32_t RuxnKosmMultiDraw(void);
+ WINEMETAL_API bool RuxnKosmHasTimestamps(void);
+ WINEMETAL_API uint64_t RuxnKosmTimestampFrequency(void);
+ WINEMETAL_API bool RuxnKosmClockCalibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);

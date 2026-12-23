@@ -647,8 +647,17 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             .map_pages(&pages)
             .map_err(|error| BackendError::new(format!("mapping guest pages: {error}")))?;
         allocation.view = Some(view);
-        let memory = self.adopt_guest_pages(view.host_address, view.size)?;
-        self.allocations.get_mut(&request.allocation).expect("found above").memory = Some(memory);
+        let adopted = self.adopt_guest_pages(view.host_address, view.size);
+        let allocation = self.allocations.get_mut(&request.allocation).expect("found above");
+        match adopted {
+            Ok(memory) => allocation.memory = Some(memory),
+            Err(error) => {
+                // An allocation with no memory is freed without a look at its view.
+                allocation.view = None;
+                self.memory.unmap_pages(view);
+                return Err(error.into());
+            }
+        }
         Ok(())
     }
 }

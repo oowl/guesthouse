@@ -1,39 +1,52 @@
-# Says what a finished install is missing. The host puts first $expected, how many driver files it
-# sent, and $store_folder, the host driver store folder they went to, and the account's name in.
-$user = '@USER@'
+# Sent by the host through the agent at the end of an install, with the account's name in place of the
+# mark and two lines above this: $expected, how many driver files it sent, and $store_folder, the folder
+# they went to. Says "all there", or what is missing, first what the rest can follow from.
 $missing = @()
-# What setup.ps1 wrote of Guesthouse Tools' setup, which installs the agent and the rest: a setup that
-# failed is said first, as what else is missing follows from it.
-$tools = "$(Get-Content -LiteralPath 'C:\ProgramData\Guesthouse\tools-setup.txt' -TotalCount 1 -ea 0)".Trim()
-if (-not $tools) { $missing += "Guesthouse Tools' setup: setup.ps1 said nothing of it" }
-elseif ($tools.StartsWith('FAILED: ')) { $missing += $tools.Substring(8) }
-$store = Join-Path 'C:\Windows\System32\HostDriverStore\FileRepository' $store_folder
-$count = @(Get-ChildItem $store -Recurse -File -ea 0).Count
-if ($count -ne $expected) { $missing += "driver files: $count of $expected" }
-if (-not (bcdedit /enum '{current}' | Select-String 'highestmode\s+Yes')) { $missing += 'highestmode' }
-$names = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Video' -ea 0 |
-    ForEach-Object { (Get-ItemProperty (Join-Path $_.PSPath '0000') -ea 0).DriverDesc }
-if (-not ($names -match 'RDPUDD Chained DD|Guesthouse Display')) { $missing += 'the display name Vulkan needs' }
-# The agent's service, or the task setup gives the agent when the service couldn't be made, which a
-# start then hands over.
-if ((Get-Service -Name 'GuesthouseAgent' -ea 0).StartType -ne 'Automatic' -and -not (Get-ScheduledTask gpupv-agent -ea 0)) {
-    $missing += "the agent's service"
+$toolsSetup = "$(Get-Content -LiteralPath 'C:\ProgramData\Guesthouse\tools-setup.txt' -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
+if (-not $toolsSetup) {
+    $missing += "Guesthouse Tools' setup: setup.ps1 said nothing of it"
+} elseif ($toolsSetup.StartsWith('FAILED: ')) {
+    $missing += $toolsSetup.Substring('FAILED: '.Length)
 }
-# The helper Windows starts in each session at sign-in, which also sets the basic display's mode at
-# the console.
-$helper = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name GuesthouseSession -ea 0).GuesthouseSession
-if ($helper -notmatch '^"([^"]+)"$' -or -not (Test-Path -LiteralPath $Matches[1])) { $missing += 'the session helper' }
-# The group is found by its number, as its name is in Windows' own language: Administratoren,
-# Administratorzy. A failed lookup says why, so a report has the cause in it.
+
+$store = "C:\Windows\System32\HostDriverStore\FileRepository\$store_folder"
+$files = @(Get-ChildItem -LiteralPath $store -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+if ($files -ne $expected) { $missing += "driver files: $files of $expected" }
+
+# bcdedit's names are the same in every language.
+if (-not (@(& bcdedit.exe /enum '{current}') -match '^highestmode\s+Yes')) { $missing += 'the largest screen mode' }
+
+# The names NVIDIA's Vulkan takes a display by.
+$adapters = Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Video' -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ItemProperty -LiteralPath (Join-Path $_.PSPath '0000') -Name DriverDesc -ErrorAction SilentlyContinue }
+if (-not (@($adapters.DriverDesc) -match 'RDPUDD Chained DD|Guesthouse Display')) { $missing += "the display's name for Vulkan" }
+
+$agentStarts = (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue).StartType -eq 'Automatic' -or
+    (Get-ScheduledTask -TaskName 'gpupv-agent' -ErrorAction SilentlyContinue)
+if (-not $agentStarts) { $missing += "the agent's start with Windows" }
+
+$runs = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name GuesthouseSession -ErrorAction SilentlyContinue).GuesthouseSession
+if ("$runs" -notmatch '\A"([^"]+)"' -or -not (Test-Path -LiteralPath $Matches[1] -PathType Leaf)) {
+    $missing += "the session's helper"
+}
+
+# By number, as the group's name changes with Windows' language.
+$user = '@USER@'
 $administrators = 'S-1-5-32-544'
 try {
-    $account = Get-LocalUser -Name $user -ErrorAction Stop
-    $members = @(Get-LocalGroupMember -SID $administrators -ErrorAction Stop)
-    if (-not ($members | Where-Object { $_.SID -eq $account.SID })) { $missing += "$user as an administrator" }
+    $account = (Get-LocalUser -Name $user -ErrorAction Stop).SID.Value
+    $members = @(Get-LocalGroupMember -SID $administrators -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+    if (-not $account -or $members -notcontains $account) { $missing += "administrator rights for $user" }
 } catch {
-    $missing += "$user as an administrator ($($_.Exception.Message))"
+    $missing += "administrator rights for ${user}: $($_.Exception.Message)"
 }
-foreach ($path in 'C:\ProgramData\Guesthouse\cap', 'C:\Program Files\Guesthouse\setmode.ps1', 'C:\Program Files\Guesthouse\console.ps1') {
-    if (-not (Test-Path $path)) { $missing += $path }
-}
-if ($missing) { $missing -join ', ' } else { 'all there' }
+
+# The folder for results, and what each start of the display needs.
+$needed = @(
+    'C:\ProgramData\Guesthouse\cap'
+    'C:\Program Files\Guesthouse\setmode.ps1'
+    'C:\Program Files\Guesthouse\console.ps1'
+)
+$missing += @($needed | Where-Object { -not (Test-Path -LiteralPath $_) })
+
+if ($missing.Count -eq 0) { 'all there' } else { $missing -join ', ' }

@@ -243,6 +243,12 @@ static uint32_t pb_fourcc(CVPixelBufferRef pb) {
  * or inside VideoToolbox, and none of them returns for a signal: a flag set here was only seen
  * once the guest sent something more. Nothing needs to be put in order before the end. */
 
+/* Samples in a packed row of chroma: pairs, so one more than the luma of an odd width (VP9 has such
+ * pictures; H.264 and HEVC in 4:2:0 do not). */
+static size_t chroma_row(size_t w) {
+	return (w + 1) & ~(size_t)1;
+}
+
 static uint8_t *frame_pack_planar(CVPixelBufferRef pb, size_t *w_out, size_t *h_out, size_t *bytes_out,
 				  size_t *row_bytes_out) {
 	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
@@ -253,7 +259,8 @@ static uint8_t *frame_pack_planar(CVPixelBufferRef pb, size_t *w_out, size_t *h_
 	size_t bpc = pb_fourcc(pb) == VDEC_FOURCC_P010 ? 2 : 1;
 	size_t row_bytes = w * bpc;
 	size_t y_bytes = row_bytes * h;
-	size_t uv_bytes = row_bytes * uv_h;
+	size_t uv_row = chroma_row(w) * bpc;
+	size_t uv_bytes = uv_row * uv_h;
 	size_t total = y_bytes + uv_bytes;
 	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
@@ -261,14 +268,14 @@ static uint8_t *frame_pack_planar(CVPixelBufferRef pb, size_t *w_out, size_t *h_
 	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 	bool fits = w && h && w <= VDEC_MAX_SIDE && h <= VDEC_MAX_SIDE &&
 		    CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= row_bytes &&
-		    uv_stride >= row_bytes && CVPixelBufferGetHeightOfPlane(pb, 0) >= h &&
+		    uv_stride >= uv_row && CVPixelBufferGetHeightOfPlane(pb, 0) >= h &&
 		    CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
 	uint8_t *packed = fits ? malloc(total) : NULL;
 	if (packed) {
 		for (size_t row = 0; row < h; row++)
 			memcpy(packed + row * row_bytes, y_src + row * y_stride, row_bytes);
 		for (size_t row = 0; row < uv_h; row++)
-			memcpy(packed + y_bytes + row * row_bytes, uv_src + row * uv_stride, row_bytes);
+			memcpy(packed + y_bytes + row * uv_row, uv_src + row * uv_stride, uv_row);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 	*w_out = w;

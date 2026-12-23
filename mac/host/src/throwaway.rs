@@ -11,6 +11,7 @@ use crate::launch::Launch;
 use crate::snapshots::refuse_unless_stopped;
 use crate::store;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// Marker file inside a machine's folder indicating it deletes itself once a run stops.
@@ -19,10 +20,18 @@ pub const DELETE_WHEN_STOPPED: &str = "delete-when-stopped";
 /// Subdirectory inside the run folder holding ephemeral APFS clones for a throwaway start.
 pub const RUN_COPY_DIR: &str = "throwaway";
 
-/// Enables or disables throwaway mode in machine `id`'s `machine.json`. Refuses if running.
+/// Enables or disables throwaway mode in machine `id`'s `machine.json`. Refuses if running. A copy
+/// that is no throwaway any more is to be kept, so it does not delete itself either, and one that was
+/// none until now may hold work of that time, whatever an older version left in its folder.
 pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     let machine = store::find(machines, id)?;
     refuse_unless_stopped(machines, &machine)?;
+    if !(on && machine.throwaway)
+        && let Err(error) = fs::remove_file(Path::new(&machine.folder).join(DELETE_WHEN_STOPPED))
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(format!("Cannot keep {} from deleting itself: {error}", machine.name));
+    }
     store::update_settings_json(machines, id, |settings| {
         settings["throwaway"] = on.into();
         Ok(())
@@ -169,6 +178,7 @@ mod tests {
             installer: None,
             disc: None,
             manual_linux: false,
+            disk_first: false,
             answer_disc: None,
             installer_boot: None,
             modes: vec![],
@@ -217,6 +227,31 @@ mod tests {
         cleanup_after_stop(&machines, "demo", &launch.run_dir, true);
         assert!(!launch.run_dir.join(RUN_COPY_DIR).exists());
         assert!(machines.join("demo").is_dir(), "regular throwaway stays after stop");
+    }
+
+    #[test]
+    fn a_copy_whose_throwaway_is_turned_off_stays() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        make_machine(&machines, "temp", true);
+        fs::write(machines.join("temp").join(DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
+        set_enabled(&machines, "temp", true).unwrap();
+        assert!(machines.join("temp").join(DELETE_WHEN_STOPPED).exists());
+        set_enabled(&machines, "temp", false).unwrap();
+        cleanup_after_stop(&machines, "temp", &store::run_folder(&machines, "temp"), true);
+        assert!(machines.join("temp").is_dir());
+    }
+
+    #[test]
+    fn a_mark_from_before_throwaway_was_turned_on_again_goes() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        // As an older version left it: turned off, with the mark still there.
+        make_machine(&machines, "temp", false);
+        fs::write(machines.join("temp").join(DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
+        set_enabled(&machines, "temp", true).unwrap();
+        cleanup_after_stop(&machines, "temp", &store::run_folder(&machines, "temp"), true);
+        assert!(machines.join("temp").is_dir());
     }
 
     #[test]

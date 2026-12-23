@@ -144,21 +144,21 @@ fn a_gpu_machine_starts_through_the_same_host_and_sets_up_its_desktop() {
     assert!(asked[1].2.contains("Win32_VideoController"), "the GPU is checked before anything else");
     assert!(asked[2].2.contains("DEVPKEY"), "then the display driver");
     assert!(asked[3].2.contains("WriteAllBytes"), "a script goes to the guest first");
-    assert!(asked[4].2.contains("Invoke-SessionScript"), "and runs in the user's session");
+    assert!(asked[4].2.contains("apply-display.ps1' -Seconds"), "and is run on the desktop after");
 }
 
 /// A guest made before its folder had rights of its own gets them at its next start, as soon as the
-/// agent answers, and a script for the user's session goes to the session's helper, with no file of
-/// the guest's given to the user.
+/// agent answers, and nothing after that opens it to the account again.
 #[test]
 fn a_start_puts_the_guest_folders_rights_right_first() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
     scratch.write("program/guest/display.ps1", "what the session sees");
-    scratch.write("program/guest/guest-rights.ps1", "keep the folder");
-    scratch.write("program/guest/logon-secret.ps1", "move the password");
+    for (script, does) in [("logon-secret", "move the password"), ("guest-rights", "close the folder")] {
+        scratch.write(&format!("program/guest/{script}.ps1"), does);
+    }
     let agent = Arc::new(ScriptedAgent::answering(&[
-        "C:\\Program Files\\Guesthouse: SYSTEM and administrators only\r\n",
+        "auto-logon: nothing to move\r\nfolder: closed to accounts\r\n",
         "3\n",
         "gpu working 1\n",
         "device missing",
@@ -179,16 +179,14 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     boot(&mut task).unwrap();
     assert_eq!(task.error, "");
     let asked = agent.requests.lock().unwrap();
-    assert_eq!(asked[0].2, "move the password\nkeep the folder", "it names no account");
+    let first: Vec<&str> = asked[0].2.lines().collect();
+    assert_eq!(first, ["move the password", "close the folder"], "both as they are, for whichever account");
     assert!(asked[2].2.contains("Win32_VideoController"), "{}", asked[2].2);
-    let session = &asked[5].2;
-    assert!(
-        session.contains("Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\apply-display.ps1'"),
-        "{session}"
-    );
-    assert!(!session.contains("icacls"), "{session}");
+    assert!(asked[5].2.contains("apply-display.ps1"), "{}", asked[5].2);
+    let gives_rights = |script: &str| script.contains("icacls") || script.contains("Set-Acl");
+    assert!(!asked[1..].iter().any(|(_, _, script)| gives_rights(script)));
     let log = fs::read_to_string(context.paths.log_file()).unwrap_or_default();
-    assert!(log.contains("guest rights: C:\\Program Files\\Guesthouse: SYSTEM and admin"), "{log}");
+    assert!(log.contains("guest rights: auto-logon: nothing to move folder: closed to"), "one line: {log}");
 }
 
 #[test]
@@ -450,7 +448,7 @@ fn a_disk_grows_and_only_grows() {
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "grow", vm.clone());
     grow(&mut task, 3).unwrap();
-    assert_eq!(disk_size_gib(&vm.disk).unwrap(), 3.0);
+    assert_eq!(disk_size_gib(&vm.disk, DiskFormat::Qcow2).unwrap(), 3.0);
     assert!(grow(&mut task, 3).unwrap_err().0.contains("only grow"));
     assert!(grow(&mut task, 1).unwrap_err().0.contains("only grow"));
     with_vm_running(&context);
@@ -548,7 +546,8 @@ fn a_guest_with_all_the_drivers_files_is_left_alone() {
     assert_eq!(asked.len(), 2, "only the list and the count");
     let check = &asked[1].2;
     assert!(check.contains("copies files"), "the script's own comparison counts: {check}");
-    assert!(check.ends_with(r"'C:\ProgramData\Guesthouse\nv-files.txt' -Check"), "{check}");
+    let counting = r"} 'C:\ProgramData\Guesthouse\nv-files.txt' -Check";
+    assert_eq!(check.lines().last(), Some(counting));
 }
 
 /// A guest whose files are all there but older than the driver's, as after a driver it had before.
@@ -662,8 +661,8 @@ fn the_display_is_named_by_the_vendor_number_windows_sees() {
     name_display(&mut task).unwrap();
     assert!(task.error.contains("display's name"), "{}", task.error);
     let asked = agent.requests.lock().unwrap();
-    assert_eq!(asked[0].2, "$name = 'RDPUDD Chained DD'\nname it");
-    assert_eq!(asked[1].2, "$name = 'Guesthouse Display'\nname it");
+    let names = asked.iter().take(2).map(|(_, _, script)| script.split('\'').nth(1).unwrap());
+    assert!(names.eq(["RDPUDD Chained DD", "Guesthouse Display"]), "{asked:?}");
 }
 
 #[test]

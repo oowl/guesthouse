@@ -2,9 +2,13 @@
 //! `/proc`. The memory has no file now, so it's found by its memfd's name, which is the same for
 //! every install: a clone or a test run can hold a slot's while this install's VM is off. A file in
 //! `/dev/shm` of the same name, from a version before the memfds, counts as well.
+//!
+//! A native VMM closes its descriptors and maps to every other process. The daemon beside a GPU machine
+//! still shows the memory; for a machine with no daemon, what the VMM shares is read from its status.
 
 use crate::context::Context;
 use crate::machine::sorted_names;
+use crate::processes::running_vms;
 use crate::slots;
 use guesthouse_daemon::handover::{Part, shown_file_name};
 use guesthouse_daemon::slot::Slot;
@@ -19,6 +23,9 @@ const DELETED: &str = " (deleted)";
 /// The fields of a `maps` line before its path: addresses, permissions, offset, device and inode.
 const MAPS_FIELDS: usize = 5;
 const INODE_FIELD: usize = 4;
+/// The line of `/proc/PID/status` with the shared memory a process has in RAM, in KiB.
+const SHARED_IN_RAM: &str = "RssShmem:";
+const KIB: u64 = 1 << 10;
 
 fn pids(context: &Context) -> Vec<u32> {
     sorted_names(&context.memory_holders).iter().filter_map(|name| name.parse().ok()).collect()
@@ -65,6 +72,14 @@ fn slot_of_memfd(file_name: &str) -> Option<Slot> {
     slots::all().find(is_named)
 }
 
+/// The shared memory a process has in RAM, in bytes. The kernel lets anyone read this, also of a process
+/// whose descriptors and maps it shows nobody.
+fn shared_in_ram(context: &Context, pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(context.processes.join(pid.to_string()).join("status")).ok()?;
+    let line = status.lines().find_map(|line| line.strip_prefix(SHARED_IN_RAM))?;
+    line.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(KIB)
+}
+
 /// How much RAM each slot's memory takes now, in bytes, by slot number: what has been written to it
 /// or claimed, and not its size. A memfd counts once, however many processes have it open.
 pub fn memory_used(context: &Context) -> BTreeMap<u8, u64> {
@@ -91,6 +106,15 @@ pub fn memory_used(context: &Context) -> BTreeMap<u8, u64> {
             {
                 *used.entry(slot.number()).or_default() += found.blocks() * FILE_BLOCK;
             }
+        }
+    }
+    for (slot, vm) in running_vms(context) {
+        // Next to nothing of what a native VMM shares is anything but its guest's RAM.
+        if vm.is_native_vmm()
+            && !used.contains_key(&slot)
+            && let Some(bytes) = shared_in_ram(context, vm.seen.pid)
+        {
+            used.insert(slot, bytes);
         }
     }
     used
@@ -171,6 +195,55 @@ mod tests {
         let context = scratch_context(&scratch);
         fs::write(context.paths.shared_file("ram", slots::number(3)), vec![1; MIB]).unwrap();
         assert!(memory_used(&context)[&3] >= MIB as u64);
+    }
+
+    /// A native VMM in slot 1, whose descriptors and maps can't be read, with this much shared memory in RAM.
+    fn native_vmm(context: &Context, scratch: &Scratch, pid: u32, mib: u64) {
+        let run = context.paths.run_folder(slots::number(1)).display().to_string();
+        fake_process(
+            context,
+            pid,
+            &["/opt/guesthouse-vmm", "--run-dir", &run, "--memory-mb", "4096"],
+            &[],
+            "",
+        );
+        fs::remove_file(context.processes.join(format!("{pid}/maps"))).unwrap();
+        let status = format!(
+            "Name:\tguesthouse-vmm\nRssAnon:\t  9000 kB\nRssShmem:\t{:>8} kB\nThreads:\t9\n",
+            mib << 10
+        );
+        scratch.write(&format!("proc/{pid}/status"), status);
+    }
+
+    #[test]
+    fn a_native_vmm_that_shows_no_descriptor_still_counts_with_what_it_has_in_ram() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        native_vmm(&context, &scratch, 200, 3072);
+        assert_eq!(memory_used(&context), BTreeMap::from([(1, 3 << 30)]));
+        assert_eq!(used_by_others(&context, slots::first()), 3 << 30);
+        assert_eq!(used_by_others(&context, slots::number(1)), 0, "its own memory");
+    }
+
+    #[test]
+    fn a_native_vmms_memory_counts_once_where_the_daemon_shows_it() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        native_vmm(&context, &scratch, 200, 3072);
+        holds_memfd(&context, &scratch, 201, "/memfd:gpupv-ram-1 (deleted)", MIB);
+        let used = memory_used(&context)[&1];
+        assert!((MIB as u64..2 * MIB as u64).contains(&used), "{used}");
+    }
+
+    #[test]
+    fn a_qemu_with_no_named_memory_is_not_counted_by_its_status() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let socket =
+            format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slots::first()).display());
+        fake_process(&context, 40, &[&context.paths.qemu.display().to_string(), "-qmp", &socket], &[], "");
+        scratch.write("proc/40/status", "RssShmem:\t 4096 kB\n");
+        assert!(memory_used(&context).is_empty());
     }
 
     #[test]

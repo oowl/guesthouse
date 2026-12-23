@@ -67,6 +67,7 @@ pub fn apps(machine: &Machine, state: &AppsState) -> AppsVm {
         vm.message = Some(match body {
             Body::MachineOff => page::off_and_none(name),
             Body::Paused => page::paused_and_none(name),
+            Body::NeedsRestart => page::restart_and_none(name),
             _ => page::nothing_found(name),
         });
         return vm;

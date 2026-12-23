@@ -10,8 +10,8 @@
 
 use super::{MappedView, MsixRecorder, TempRunDir, make_host};
 use crate::shm::{
-    ShmRegion, UnixStreamListener, csprng_u64, format_random_pshm_name, set_nosigpipe, shm_read_bytes,
-    shm_write_bytes, shm_zero_bytes, verify_peer_uid,
+    ShmRegion, UnixStreamListener, csprng_u64, set_nosigpipe, shm_read_bytes, shm_write_bytes,
+    shm_zero_bytes, verify_peer_uid,
 };
 use crate::vdec_bridge::VdecBridge;
 use crate::{
@@ -28,6 +28,7 @@ use guesthouse_kosm_bus_proto::{
     KOSM_STREAM_VDEC_SOCK, KOSM_STREAM_VDEC_TX_OFFSET, KOSM_VDEC_SHM_MAGIC, KOSM_VDEC_SHM_NUM_FDS,
     KosmVdecShmHello, doorbell_offset,
 };
+#[cfg(target_os = "macos")]
 use std::ffi::{c_int, c_void};
 use std::io::{self, Read, Write};
 use std::mem::size_of;
@@ -40,10 +41,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 const PROC_PIDLISTFDS: c_int = 1;
+#[cfg(target_os = "macos")]
 const PROX_FDTYPE_VNODE: u32 = 1;
+#[cfg(target_os = "macos")]
 const PROX_FDTYPE_PSHM: u32 = 3;
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ProcFdInfo {
@@ -51,10 +56,12 @@ struct ProcFdInfo {
     proc_fdtype: u32,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
 }
 
+#[cfg(target_os = "macos")]
 fn fd_type_for(target_fd: RawFd) -> Option<u32> {
     let pid = std::process::id() as c_int;
     let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
@@ -79,6 +86,20 @@ fn fd_type_for(target_fd: RawFd) -> Option<u32> {
     infos[..n].iter().find(|info| info.proc_fd == target_fd).map(|info| info.proc_fdtype)
 }
 
+fn check_anonymous(fd: RawFd, size: u64) {
+    crate::os_fd::validate_pshm_fd(fd, size).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(fd_type_for(fd), Some(PROX_FDTYPE_PSHM));
+    #[cfg(target_os = "linux")]
+    {
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        let expected = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        assert_eq!(seals & expected, expected);
+        assert_eq!(unsafe { libc::ftruncate(fd, 0) }, -1);
+        assert_eq!(unsafe { libc::ftruncate(fd, size as i64 + 1) }, -1);
+    }
+}
+
 fn has_cloexec(fd: RawFd) -> bool {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     flags >= 0 && (flags & libc::FD_CLOEXEC) != 0
@@ -97,7 +118,7 @@ fn recv_vdec_hello_fds(sock: &UnixStream) -> (KosmVdecShmHello, [OwnedFd; KOSM_V
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.0.as_mut_ptr().cast();
-    msg.msg_controllen = ctrl.0.len() as libc::socklen_t;
+    msg.msg_controllen = ctrl.0.len() as _;
 
     let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
     assert_eq!(n, size_of::<KosmVdecShmHello>() as isize, "recvmsg failed: {}", io::Error::last_os_error());
@@ -120,23 +141,27 @@ fn recv_vdec_hello_fds(sock: &UnixStream) -> (KosmVdecShmHello, [OwnedFd; KOSM_V
 }
 
 #[test]
-fn shm_anonymous_slices_use_posix_shm_with_cloexec_and_random_names() {
+fn shm_anonymous_slices_are_fixed_size_with_cloexec() {
     // Verify CSPRNG naming satisfies Darwin PSHMNAMLEN (<= 31) and is non-repeating.
     let r1 = csprng_u64().expect("getentropy #1");
     let r2 = csprng_u64().expect("getentropy #2");
     assert_ne!(r1, r2);
-    let n1 = format_random_pshm_name("kosm-net", r1);
-    let n2 = format_random_pshm_name("kosm-vdec", r2);
-    assert!(n1.starts_with("/kb_net_"));
-    assert!(n1.len() <= 31);
-    assert!(n2.len() <= 31);
-    assert_ne!(n1, n2);
+    #[cfg(target_os = "macos")]
+    {
+        use crate::shm::format_random_pshm_name;
+        let n1 = format_random_pshm_name("kosm-net", r1);
+        let n2 = format_random_pshm_name("kosm-vdec", r2);
+        assert!(n1.starts_with("/kb_net_"));
+        assert!(n1.len() <= 31);
+        assert!(n2.len() <= 31);
+        assert_ne!(n1, n2);
+    }
 
     // Direct anonymous slice uses PROX_FDTYPE_PSHM, sets FD_CLOEXEC, and leaves 0 files in dir.
     let dir = TempRunDir::new("pshm");
     let region = ShmRegion::create_anonymous_unlinked(dir.path(), "kosm-net", 64 * 1024)
         .expect("create anonymous SHM");
-    assert_eq!(fd_type_for(region.as_raw_fd()), Some(PROX_FDTYPE_PSHM));
+    check_anonymous(region.as_raw_fd(), 64 * 1024);
     assert!(has_cloexec(region.as_raw_fd()));
     let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(entries.is_empty(), "anonymous SHM must not leave files in run_dir: {entries:?}");
@@ -152,22 +177,18 @@ fn shm_anonymous_slices_use_posix_shm_with_cloexec_and_random_names() {
     );
     for slice in host.slices() {
         assert!(has_cloexec(slice.fd), "slice svc={} lacks FD_CLOEXEC", slice.service_id);
-        let ty = fd_type_for(slice.fd);
         match (slice.service_id, slice.slice_id) {
             (KOSM_BUS_SVC_NET, _)
             | (KOSM_BUS_SVC_AUDIO, _)
             | (KOSM_BUS_SVC_ADMIN, _)
             | (KOSM_BUS_SVC_STREAM, 0) => {
-                assert_eq!(
-                    ty,
-                    Some(PROX_FDTYPE_PSHM),
-                    "anonymous slice svc={} slice={} must be PROX_FDTYPE_PSHM",
-                    slice.service_id,
-                    slice.slice_id
-                );
+                check_anonymous(slice.fd, slice.size);
             }
             (KOSM_BUS_SVC_INPUT, _) | (KOSM_BUS_SVC_STREAM, 1) => {
-                assert_eq!(ty, Some(PROX_FDTYPE_VNODE));
+                #[cfg(target_os = "macos")]
+                assert_eq!(fd_type_for(slice.fd), Some(PROX_FDTYPE_VNODE));
+                #[cfg(target_os = "linux")]
+                assert!(crate::os_fd::validate_pshm_fd(slice.fd, slice.size).is_err());
             }
             _ => {}
         }
@@ -189,7 +210,7 @@ fn vdec_bridge_revokes_displaced_client_pipes_and_enforces_peer_uid() {
     client1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let (h1, [shm1, kick_rx_1, irq_tx_1]) = recv_vdec_hello_fds(&client1);
     assert_eq!(h1.magic, KOSM_VDEC_SHM_MAGIC);
-    assert_eq!(fd_type_for(shm1.as_raw_fd()), Some(PROX_FDTYPE_PSHM));
+    check_anonymous(shm1.as_raw_fd(), KOSM_BUS_BAR4_VDEC_SIZE);
     set_nosigpipe(irq_tx_1.as_raw_fd()).expect("nosigpipe irq_tx_1");
 
     let view = MappedView::map_fd(shm1.as_raw_fd(), KOSM_BUS_BAR4_VDEC_SIZE as usize);
@@ -214,9 +235,22 @@ fn vdec_bridge_revokes_displaced_client_pipes_and_enforces_peer_uid() {
     }
 
     // 3. Displaced client 1's old irq_tx_1 MUST fail with EPIPE and NOT fire MSI-X 13.
-    let irqs_after_connect = msix.count(u32::from(KOSM_BUS_MSIX_STREAM_VDEC));
+    // The bridge says that a client came or went before it raises the interrupt for it: one for the first
+    // client, one for its end and one for the second.
+    let irqs_after_connect =
+        msix.wait_at_least(u32::from(KOSM_BUS_MSIX_STREAM_VDEC), 3, Duration::from_secs(2));
+    assert_eq!(irqs_after_connect, 3);
     let one = [1u8; 1];
-    let rc = unsafe { libc::write(irq_tx_1.as_raw_fd(), one.as_ptr().cast(), 1) };
+    // A program another test is starting has a copy of the pipe's other end until it runs. A byte written
+    // meanwhile reaches nobody.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let rc = loop {
+        let rc = unsafe { libc::write(irq_tx_1.as_raw_fd(), one.as_ptr().cast(), 1) };
+        if rc == -1 || Instant::now() >= deadline {
+            break rc;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
     assert_eq!(rc, -1, "displaced client's old irq_tx must not be writable");
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
     thread::sleep(Duration::from_millis(30));
@@ -434,7 +468,12 @@ fn host_private_clock_seqlock_stream_cursors_and_atomic_shm_helpers() {
     let mut got_tx = vec![0u8; msg_tx.len()];
     client.read_exact(&mut got_tx).expect("read tampered TX");
     assert_eq!(got_tx, msg_tx);
-    assert_eq!(tx_hdr.tail.load(Ordering::Acquire), msg_tx.len() as u64);
+    // The host publishes the tail after `send`, so the client can see the bytes first.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tx_hdr.tail.load(Ordering::Acquire) != msg_tx.len() as u64 {
+        assert!(Instant::now() < deadline, "tx_hdr.tail did not restore from host-private cursor");
+        thread::sleep(Duration::from_millis(1));
+    }
 
     // Guest tampers with host-owned rx_hdr.head before host sends "world" over agent.sock.
     rx_hdr.head.store(0xbadc_0ffe, Ordering::Release);

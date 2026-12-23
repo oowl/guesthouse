@@ -118,7 +118,11 @@ impl RealSteps<'_> {
         if !matches!(heard.parts.serial, Some(Said::SerialIn { .. } | Said::SerialLater { .. })) {
             return Err(repair("The VirtIO serial driver did not install"));
         }
-        if !matches!(heard.parts.helper, Some(Said::HelperIn { .. })) {
+        let in_place = matches!(
+            heard.parts.helper,
+            Some(Said::HelperIn { .. } | Said::PortClosed { .. } | Said::OldPolicy { .. })
+        );
+        if !in_place {
             return Err(repair("The clipboard helper did not install"));
         }
         if !said.lines().any(|line| line.trim() == "guesthouse: network ready") {

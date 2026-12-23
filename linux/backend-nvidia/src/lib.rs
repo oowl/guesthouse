@@ -19,6 +19,7 @@ pub mod escape;
 #[cfg(any(test, feature = "fake-rm"))]
 pub mod fake_guest;
 mod guest_clock;
+mod host_pages;
 pub mod inf;
 mod list_repair;
 mod local_window;
@@ -53,12 +54,13 @@ use guesthouse_backend::{
     RingTiling, Setup, SlotCopy, SpaceId, StagingCopy, StagingStart, StandardSurface, Status, SurfaceShape,
     UnmapRequest, VendorQuery, Work, WorkStart,
 };
-use inf::{INF_NAME, Inf, read_infs};
+use inf::{Inf, read_infs};
 use profile::{
-    Generation, GuestBranch, HostBranch, generation_for, guest_branch, guest_channel_classes, host_branch,
+    Generation, GuestArch, GuestBranch, GuestOptions, HostBranch, generation_for, guest_branch,
+    guest_channel_classes, host_branch,
 };
 use queue::LiveQueue;
-use record::{CardReader, HostFacts, SummaryFacts, build, read_host_facts, summary};
+use record::{CardReader, HostFacts, SummaryFacts, build_with_memory, read_host_facts, summary};
 use ring_position::GuestRing;
 use ring_request::RingMoves;
 use rm::device::{AddressSpace, Device};
@@ -224,12 +226,25 @@ impl<R: Rm> NvidiaBackend<R> {
 
     /// Reads the card and works out everything the guest will be told. Nothing here changes the card.
     pub fn start(
+        device: Device<R>,
+        host_branch: &'static HostBranch,
+        guest: &'static GuestBranch,
+        setup: &Setup,
+        host: &HostFacts,
+        infs: &[Vec<u8>],
+    ) -> Result<Self, Refusal> {
+        Self::start_with_options(device, host_branch, guest, setup, host, infs, GuestOptions::default())
+    }
+
+    /// Starts with the selected guest package and shared memory budget.
+    pub fn start_with_options(
         mut device: Device<R>,
         host_branch: &'static HostBranch,
         guest: &'static GuestBranch,
         setup: &Setup,
         host: &HostFacts,
         infs: &[Vec<u8>],
+        options: GuestOptions,
     ) -> Result<Self, Refusal> {
         let failed = |error: RmError| Refusal(format!("Reading the card failed: {error}"));
         let mut card = CardReader::new(&mut device);
@@ -245,7 +260,14 @@ impl<R: Rm> NvidiaBackend<R> {
         let engines = card.engines().map_err(failed)?;
         let graphics_copy = card.graphics_copy().map_err(failed)?;
         let nodes = node_list(&engines, graphics_copy, &generation.nodes);
-        let record = build(&guest.record, generation, &mut card, host, &nodes)?;
+        let (record, memory) = build_with_memory(
+            &guest.record,
+            generation,
+            &mut card,
+            host,
+            &nodes,
+            options.unified_share_bytes,
+        )?;
         let node_count = nodes.len() as u32;
 
         let name = card.text(record::NAME, 4).map_err(failed)?;
@@ -264,9 +286,9 @@ impl<R: Rm> NvidiaBackend<R> {
         let pci_card = setup.card.unwrap_or(found);
 
         let infs: Vec<Inf> = infs.iter().map(|bytes| Inf::parse(bytes)).collect();
-        let registry = AdapterRegistry::from_infs(&infs, &pci_card, subsystem)?;
+        let registry = AdapterRegistry::for_guest(&infs, &pci_card, subsystem, options.arch)?;
+        device.set_memory_architecture(memory);
         let layout = &guest.record;
-        let dedicated = record[layout.dedicated..layout.dedicated + 8].try_into().expect("eight bytes");
         let guid_seed: String =
             record[layout.uuid..layout.uuid + 16].iter().map(|byte| format!("{byte:02x}")).collect();
         let clock = |at: usize| {
@@ -294,11 +316,11 @@ impl<R: Rm> NvidiaBackend<R> {
             facts: AdapterFacts {
                 card: pci_card,
                 name,
-                video_memory: u64::from_le_bytes(dedicated),
-                // NVIDIA's parts here report their dedicated memory as fully CPU-visible and do not
-                // separate a GART pool, so these two carry no new NVIDIA behaviour.
+                // The core accounts GPU allocations here on either architecture.
+                // A unified guest gets one shared segment in adapter_answer.
+                video_memory: memory.video_budget(),
                 gtt_memory: 0,
-                bar_size: u64::from_le_bytes(dedicated),
+                bar_size: if memory.unified_share().is_some() { 0 } else { memory.video_budget() },
                 node_count,
                 engines: guesthouse_backend::AdapterEngines::all(),
                 guest_driver_version: setup.guest_driver_version.packed(),
@@ -403,9 +425,8 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         let no_profile = || Refusal("The start decision passed a branch with no profile.".to_owned());
         let host_profile = host_branch(&survey.host.branch).ok_or_else(no_profile)?;
         let guest_profile = guest_branch(&setup.guest_branch).ok_or_else(no_profile)?;
-        let inf_path = setup.driver_folder.join(INF_NAME);
         let infs = read_infs(&setup.driver_folder)
-            .map_err(|error| Refusal(format!("{}: {error}", inf_path.display())))?;
+            .map_err(|error| Refusal(format!("{}: {error}", setup.driver_folder.display())))?;
         let place =
             listing::place_for(&listing::read_listing(), setup.card_address.as_ref()).map_err(Refusal)?;
         let host = read_host_facts(place.address.as_ref()).map_err(Refusal)?;
@@ -413,7 +434,22 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         let rm = R::open_rm(&survey.host.version, host_profile, &place).map_err(opened)?;
         let device = Device::open_place(rm, host_profile, &place).map_err(opened)?;
         log::info!("opened the card at {}, device instance {}", place_text(&place), device.instance);
-        let mut backend = Self::start(device, host_profile, guest_profile, setup, &host, &infs)?;
+        // Use the same GiB cap the daemon passes to MemoryLimits. This also
+        // keeps the private NVIDIA record and the WDDM segment in agreement.
+        let unified_share_bytes = std::env::var("GUESTHOUSE_VRAM")
+            .ok()
+            .and_then(|value| {
+                let digits = value.strip_suffix('G')?;
+                if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                digits.parse::<u64>().ok()
+            })
+            .and_then(|gib| gib.checked_mul(1 << 30))
+            .filter(|&bytes| bytes > 0);
+        let options = GuestOptions { arch: Some(GuestArch::for_host()), unified_share_bytes };
+        let mut backend =
+            Self::start_with_options(device, host_profile, guest_profile, setup, &host, &infs, options)?;
         // Readings are a bonus, so a failure here only means going without.
         match sensors::open_readings(setup.card_address.as_ref()) {
             Ok(snapshot) => backend.set_sensors(Box::new(snapshot)),
@@ -449,7 +485,12 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
     }
 
     fn can_promote_spill(&self, memory: MemoryId) -> bool {
-        !self.ring_moves.pending(memory)
+        // Both classes of allocation already use the same physical pool on a SoC.
+        self.device.unified_share().is_none() && !self.ring_moves.pending(memory)
+    }
+
+    fn video_memory_cap(&self) -> Option<u64> {
+        self.device.unified_share()
     }
 
     /// The driver has no call that moves an allocation off the card under its handle.
@@ -458,9 +499,15 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
     }
 
     fn card_memory_free(&self) -> Option<u64> {
-        let live = self.sensors.as_ref()?.latest()?;
-        let free = live.memory_total_bytes?.saturating_sub(live.memory_used_bytes?);
-        Some(self.device.estimated_free(free))
+        let measured = self.sensors.as_ref().and_then(|reader| reader.latest()).and_then(|live| {
+            let total = live.memory_total_bytes.filter(|&total| total != 0 && total != u64::MAX)?;
+            let used = live.memory_used_bytes.filter(|&used| used != u64::MAX)?;
+            Some(self.device.estimated_free(total.saturating_sub(used)))
+        });
+        match self.device.unified_free() {
+            Some(left) => Some(measured.map_or(left, |free| left.min(free))),
+            None => measured,
+        }
     }
 
     fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
@@ -679,6 +726,14 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
 
     fn adapter_answer(&mut self, query: &VendorQuery<'_>, out: &mut Vec<u8>) -> Option<Status> {
         let live = self.sensors.as_ref().and_then(|sensors| sensors.latest());
+        if query.kind == guesthouse_messages::adapter::AdapterQuery::SEGMENT_SIZES
+            && let Some(share) = self.device.unified_share()
+        {
+            // A single shared pool. Reporting the same bytes as dedicated as
+            // well would let the guest count the allocation twice.
+            guesthouse_messages::adapter::segment_sizes(0, share, out);
+            return Some(Status::SUCCESS);
+        }
         live.and_then(|live| perf_data::answer(query, &live, out)).or_else(|| self.answers.answer(query, out))
     }
 
@@ -750,8 +805,8 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         self.start_copy(host, copy)
     }
 
-    fn poll_staging_copy(&mut self, host: &mut dyn HostServices, now: Instant) -> Option<Status> {
-        self.poll_copy(host, now)
+    fn poll_staging_copy(&mut self, _host: &mut dyn HostServices, now: Instant) -> Option<Status> {
+        self.poll_copy(now)
     }
 
     fn start_slot_copy(&mut self, host: &mut dyn HostServices, copy: &SlotCopy) -> StagingStart {

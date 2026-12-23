@@ -1,3 +1,5 @@
+mod native;
+
 use super::*;
 use crate::agent::make_token;
 use crate::agent::stand_in::ScriptedAgent;
@@ -16,7 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a test's pretend programs last if nothing stops them.
-const PRETEND_LIFE_SECONDS: u32 = 60;
+pub(super) const PRETEND_LIFE_SECONDS: u32 = 60;
+
 const NOTICE_WITHIN: Duration = Duration::from_secs(1);
 
 /// Time that moves when something sleeps, so a test doesn't sit out the wait for an agent. A real
@@ -80,10 +83,20 @@ fn is_running(pid: u32) -> bool {
     state.is_some_and(|state| state != "Z")
 }
 
-fn end_pretend_program(file: &Path) {
+pub(super) fn end_pretend_program(file: &Path) {
     if let Some(pid) = read_pid(file) {
         let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
     }
+}
+
+/// A `guesthouse-kosm-helper` that says it's there and waits. A machine with no internet has one too,
+/// for the host's forwards. Its pid goes to `pid`.
+pub(super) fn pretend_net_helper(scratch: &Scratch, pid: &Path) -> PathBuf {
+    let script = format!(
+        "#!/bin/sh\necho $$ > {}\nwhile [ \"$1\" != --socket ]; do shift; done\ntouch \"$2\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        pid.display()
+    );
+    scratch.program("bin/pretend-net-helper", &script)
 }
 
 /// The scratch context offers no jail, so a GPU machine here may start without one.

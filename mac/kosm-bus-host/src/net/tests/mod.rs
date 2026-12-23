@@ -4,6 +4,8 @@
 mod nat;
 mod security;
 
+pub(super) use security::prepare_test_engine;
+
 use super::*;
 use crate::net::dhcp_dns::{
     DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DNS_IPV4, ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, GUEST_IPV4,
@@ -22,10 +24,10 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let p = PathBuf::from(format!(
             "/tmp/knet_{}_{}_{}",

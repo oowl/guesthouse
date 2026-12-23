@@ -31,29 +31,42 @@ fn smi_id(address: Option<&PciAddress>) -> String {
     format!("--id={}", address.map_or_else(|| "0".to_owned(), PciAddress::to_string))
 }
 
-fn rated_clocks(address: Option<&PciAddress>) -> Result<(u64, u64), String> {
+/// nvidia-smi prints [N/A], [Not Supported] or zero for individual
+/// clocks on integrated GPUs. An absent reading must not discard its peer.
+fn parse_clocks(text: &str) -> (u64, u64) {
+    let mut fields = text.lines().next().unwrap_or_default().split(',');
+    let mut next = || {
+        fields
+            .next()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|&mhz| mhz <= u64::from(u32::MAX) / 1000)
+            .unwrap_or(0)
+            * HERTZ_PER_MEGAHERTZ
+    };
+    (next(), next())
+}
+
+fn rated_clocks(address: Option<&PciAddress>) -> (u64, u64) {
     let output = Command::new(SMI)
         .args([
             "--query-gpu=clocks.max.graphics,clocks.max.memory",
             "--format=csv,noheader,nounits",
             &smi_id(address),
         ])
-        .output()
-        .map_err(|error| format!("Reading the card's rated clocks needs {SMI}: {error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut clocks = text.split(',').map(|clock| clock.trim().parse::<u64>());
-    match (clocks.next(), clocks.next()) {
-        (Some(Ok(graphics)), Some(Ok(memory))) => {
-            Ok((graphics * HERTZ_PER_MEGAHERTZ, memory * HERTZ_PER_MEGAHERTZ))
+        .output();
+    match output {
+        Ok(output) if output.status.success() => parse_clocks(&String::from_utf8_lossy(&output.stdout)),
+        _ => {
+            log::info!("no rated clocks available from {SMI}");
+            (0, 0)
         }
-        _ => Err(format!("{SMI} did not give the card's clocks")),
     }
 }
 
 /// Reads the host's facts, with the clocks of the card at this address. This runs the vendor's own
 /// command-line tool for the clocks.
 pub fn read_host_facts(address: Option<&PciAddress>) -> Result<HostFacts, String> {
-    read_host_facts_with_clocks(rated_clocks(address)?)
+    read_host_facts_with_clocks(rated_clocks(address))
 }
 
 /// Reads what the host says about itself, given the card's clocks.
@@ -72,6 +85,17 @@ pub fn read_host_facts_with_clocks(rated_clocks: (u64, u64)) -> Result<HostFacts
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_memory_clocks_leave_the_graphics_clock_available() {
+        for reading in ["[Not Supported]", "N/A", "0", "", "18446744073709551615"] {
+            assert_eq!(parse_clocks(&format!("2400, {reading}")), (2_400_000_000, 0));
+        }
+        assert_eq!(parse_clocks("2400"), (2_400_000_000, 0));
+        assert_eq!(parse_clocks("[N/A], 14500"), (0, 14_500_000_000));
+        assert_eq!(parse_clocks("3000, 14500\n"), (3_000_000_000, 14_500_000_000));
+        assert_eq!(parse_clocks(""), (0, 0));
+    }
 
     #[test]
     fn the_clocks_are_asked_of_the_card_at_the_address() {

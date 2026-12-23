@@ -32,6 +32,10 @@ impl WaylandScreen {
                     if let Some(own) = &mut self.own_surface {
                         own.hide();
                     }
+                    // Vulkan paints the bar into the picture, and the one from the boot would stay above it.
+                    if let Some(overlays) = &mut self.overlays {
+                        overlays.hide_all();
+                    }
                     self.vulkan = Some(vk);
                     self.use_vulkan = true;
                 } else {
@@ -148,7 +152,7 @@ impl WaylandScreen {
                 self.session.frame_size = Some(fsize);
                 self.placement = fit_picture(self.width, self.height, self.scale, self.session.frame_size);
             }
-            self.session.maybe_save_thumbnail_from_slot(&slot);
+            let slot = self.session.preview_from_slot(slot);
 
             let mut committed = false;
             if self.use_vulkan {
@@ -210,7 +214,7 @@ impl WaylandScreen {
                 self.session.bar.has_picture = true;
                 self.overlay_dirty = true;
             }
-            self.session.maybe_save_thumbnail_from_cpu(&cpu);
+            self.session.preview.cpu_frame_came(&cpu);
             if self.use_vulkan {
                 self.present_vulkan(None, Some(&cpu));
             } else if let (Some(own), Some(comp), Some(shm)) =
@@ -312,6 +316,7 @@ impl WaylandScreen {
                 }
             }
         }
-        self.overlay_dirty = false;
+        // Without Vulkan any more, the overlays need surfaces of their own again.
+        self.overlay_dirty = !self.use_vulkan;
     }
 }

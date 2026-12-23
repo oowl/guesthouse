@@ -192,6 +192,27 @@ mod tests {
     }
 
     #[test]
+    fn swtpm_and_firmware_are_found_from_either_folder_of_the_bundle() {
+        let dir = scratch();
+        let contents = dir.0.join("Guesthouse.app/Contents");
+        let helpers = contents.join("Helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        let swtpm = helpers.join("swtpm");
+        fs::write(&swtpm, "").unwrap();
+        for exe in [contents.join("MacOS/guesthouse-agent"), helpers.join("guesthouse-vm")] {
+            for signed in [false, true] {
+                assert_eq!(find_swtpm(Some(&exe), signed), Some(swtpm.clone()), "{exe:?}");
+            }
+            assert_eq!(default_firmware_dirs(Some(&exe), true), [contents.join("Resources/firmware")]);
+        }
+        // Beside the program is not enough for a signed one: it has to be a bundle.
+        let loose = dir.0.join("Helpers");
+        fs::create_dir_all(&loose).unwrap();
+        fs::write(loose.join("swtpm"), "").unwrap();
+        assert_eq!(find_swtpm(Some(&loose.join("guesthouse-vm")), true), None);
+    }
+
+    #[test]
     fn swtpm_args_and_round_trip_and_running_refusal() {
         let args =
             swtpm_args(Path::new("/m/win/tpm"), Path::new("/r/win/tpm.sock"), Path::new("/r/win/swtpm.log"));

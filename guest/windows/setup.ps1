@@ -1,103 +1,162 @@
-# Runs as SYSTEM at the end of Windows setup. It installs the agent through Guesthouse Tools' setup,
-# stops the machine going to sleep, and puts the driver where the guest looks
-# for it. finish.ps1 does the part that needs the account.
-$ErrorActionPreference = 'Continue'
-$program = Join-Path $env:ProgramFiles 'Guesthouse'
-$data = Join-Path $env:ProgramData 'Guesthouse'
-New-Item -ItemType Directory -Force $program, $data, (Join-Path $data 'cap') | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'token.txt') (Join-Path $data 'token.txt') -Force
-Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') (Join-Path $program 'setmode.ps1') -Force
-# Only SYSTEM and administrators may change what is in Guesthouse's folders, as SYSTEM runs it. The
-# host sends the same script at every start, after the sign-in step it uses.
-. (Join-Path $PSScriptRoot 'logon-secret.ps1')
-& (Join-Path $PSScriptRoot 'guest-rights.ps1')
-New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 10.0.2.2 -Action Allow | Out-Null
-# Guesthouse's program, which is the agent, the service that runs it and the helper in each session,
-# with the uninstaller, the window app and the display driver where the build has one: Guesthouse
-# Tools' setup installs them all, signed or not, and its signature is only logged. A machine on an
-# Intel card is set up without the driver, which its host keeps out. A setup that is missing or fails
-# is said in setup.log and in tools-setup.txt, which the host's check after the install reads, and
-# nothing installs the tools in its place. A guest whose service could not be made runs the program as
-# the agent from a task at each boot, from the setup's copy or else the disc's own, so its host can
-# still reach it and say why, and a start hands it over to the service once it can.
-$setupLog = Join-Path $data 'setup.log'
-$toolsSetup = Join-Path $PSScriptRoot 'guesthouse-tools-setup.exe'
-$toolsFailure = $null
-if (-not (Test-Path -LiteralPath $toolsSetup)) {
-    $toolsFailure = 'the install disc has no guesthouse-tools-setup.exe'
-} else {
-    $signature = Get-AuthenticodeSignature -LiteralPath $toolsSetup
-    if ($signature.Status -eq 'Valid') {
-        "Guesthouse Tools' setup is signed by $($signature.SignerCertificate.Subject)" | Out-File -Append $setupLog
-    } else {
-        "Guesthouse Tools' setup is not validly signed ($($signature.Status)), and runs all the same" | Out-File -Append $setupLog
+# SetupComplete.cmd runs this from the install disc, as SYSTEM, when Windows' own setup ends and before
+# anyone signs in. It puts Guesthouse Tools in, and what only an install does. A step that fails is said
+# and the next ones still run: the host looks at the finished guest with check.ps1. What this writes
+# goes to setup-out.log.
+$disc = $PSScriptRoot
+$programs = 'C:\Program Files\Guesthouse'
+$data = 'C:\ProgramData\Guesthouse'
+$store = 'C:\Windows\System32\HostDriverStore\FileRepository'
+# The host's driver files, by the disc's folder, and the store's folder where the daemon says they are.
+$driverFolders = [ordered]@{
+    nvidia = 'nv_dispi.inf_amd64_gpupv'
+    amd = 'amdxc.inf_amd64_gpupv'
+    intel = 'iigd_dch.inf_amd64_gpupv'
+}
+
+function Write-SetupLog([string]$Line) {
+    $Line
+    Add-Content -LiteralPath (Join-Path $data 'setup.log') -Value "$(Get-Date -Format s) $Line" -Encoding UTF8
+}
+
+function Step([string]$Name, [scriptblock]$Work) {
+    "== $Name"
+    try { & $Work } catch { Write-SetupLog "FAILED: ${Name}: $($_.Exception.Message)" }
+}
+
+function Test-OnDisc([string]$Name) { Test-Path -LiteralPath (Join-Path $disc $Name) }
+
+# Files from the disc come with its read-only mark, which would stop the updates that write over them.
+function Copy-FromDisc([string]$Name, [string]$Folder) {
+    Copy-Item -LiteralPath (Join-Path $disc $Name) -Destination $Folder -Force -ErrorAction Stop
+    (Get-Item -LiteralPath (Join-Path $Folder $Name) -Force).IsReadOnly = $false
+}
+
+function Copy-TreeFromDisc([string]$Name, [string]$Folder) {
+    [void][IO.Directory]::CreateDirectory($Folder)
+    Get-ChildItem -LiteralPath (Join-Path $disc $Name) -Force |
+        Copy-Item -Destination $Folder -Recurse -Force -ErrorAction Stop
+    Get-ChildItem -LiteralPath $Folder -Recurse -File -Force | Where-Object IsReadOnly | ForEach-Object { $_.IsReadOnly = $false }
+}
+
+# Runs Guesthouse Tools' setup, and gives why it didn't work, or nothing.
+function Install-Tools {
+    $name = 'guesthouse-tools-setup.exe'
+    if (-not (Test-OnDisc $name)) { return "the disc has no $name" }
+    $setup = Join-Path $disc $name
+    # A build of one's own has no signature.
+    $signature = Get-AuthenticodeSignature -LiteralPath $setup
+    if ($signature.Status -ne 'Valid') {
+        Write-SetupLog "$name is not validly signed ($($signature.Status)), and runs all the same" | Out-Host
     }
-    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'display-driver-off')) { $env:GUESTHOUSE_DISPLAY_DRIVER = 'off' }
+    # The setup reads this one, and leaves the display driver out.
+    if (Test-OnDisc 'display-driver-off') { $env:GUESTHOUSE_DISPLAY_DRIVER = 'off' }
     try {
-        $run = Start-Process -FilePath $toolsSetup -ArgumentList '--silent', '--log', ('"{0}"' -f (Join-Path $data 'tools-setup.log')) -Wait -PassThru -ErrorAction Stop
-        if ($run.ExitCode -notin 0, 3010) { $toolsFailure = "it ended with $($run.ExitCode), and tools-setup.log says why" }
+        # Through .NET, which keeps the process' handle and so its exit code however soon it ends, and
+        # waits for the setup alone and not for what it leaves running.
+        $how = New-Object Diagnostics.ProcessStartInfo
+        $how.FileName = $setup
+        $how.Arguments = '--silent --log "{0}"' -f (Join-Path $data 'tools-setup.log')
+        $how.UseShellExecute = $false
+        $run = [Diagnostics.Process]::Start($how)
+        $run.WaitForExit()
+        if (0, 3010 -notcontains $run.ExitCode) { "it ended with $($run.ExitCode), and tools-setup.log says why" }
     } catch {
-        $toolsFailure = "it did not start: $($_.Exception.Message)"
+        "it did not start: $($_.Exception.Message -replace '\s+', ' ')"
+    } finally {
+        Remove-Item -LiteralPath Env:GUESTHOUSE_DISPLAY_DRIVER -ErrorAction SilentlyContinue
     }
 }
+
+Step 'folders' {
+    foreach ($folder in $programs, $data, (Join-Path $data 'cap')) { [void][IO.Directory]::CreateDirectory($folder) }
+}
+Step 'the token' { Copy-FromDisc 'token.txt' $data }
+Step 'the screen''s script' { Copy-FromDisc 'setmode.ps1' $programs }
+
+# guest-rights.ps1 uses a function of logon-secret.ps1's.
+Step 'who may change them' {
+    . (Join-Path $disc 'logon-secret.ps1')
+    & (Join-Path $disc 'guest-rights.ps1')
+}
+
+# The host's end of QEMU's user network, and nobody on a network the guest is bridged to.
+Step 'the agent''s port' {
+    if (-not (Get-NetFirewallRule -DisplayName 'gpupv-agent' -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 10.0.2.2 -Action Allow -ErrorAction Stop | Out-Null
+    }
+}
+
+# check.ps1 reads tools-setup.txt, and the host shows it.
+$toolsFailure = try { Install-Tools } catch { "$($_.Exception.Message -replace '\s+', ' ')" }
 $toolsResult = if ($toolsFailure) { "FAILED: Guesthouse Tools' setup: $toolsFailure" } else { "Guesthouse Tools' setup: done" }
-$toolsResult | Out-File (Join-Path $data 'tools-setup.txt')
-$toolsResult | Out-File -Append $setupLog
-if (-not (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue)) {
-    $agent = Join-Path $program 'guesthouse-guest.exe'
-    if (-not (Test-Path -LiteralPath $agent)) { Copy-Item (Join-Path $PSScriptRoot 'guesthouse-guest.exe') $agent -Force }
-    $action = New-ScheduledTaskAction -Execute $agent -Argument 'agent'
+Set-Content -LiteralPath (Join-Path $data 'tools-setup.txt') -Value $toolsResult -Encoding UTF8
+Write-SetupLog $toolsResult
+
+# With no tools the host still has to reach the guest. A later start puts the service in the task's place.
+Step 'an agent without the tools' {
+    if (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue) { return }
+    $program = Join-Path $programs 'guesthouse-guest.exe'
+    if (-not (Test-Path -LiteralPath $program)) { Copy-FromDisc 'guesthouse-guest.exe' $programs }
+    $action = New-ScheduledTaskAction -Execute $program -Argument 'agent'
     $trigger = New-ScheduledTaskTrigger -AtStartup
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
-    Register-ScheduledTask -TaskName 'gpupv-agent' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName 'gpupv-agent' -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
 }
-powercfg /change standby-timeout-ac 0
-powercfg /change monitor-timeout-ac 0
-powercfg /hibernate off
-# The largest firmware mode wins with this, and the app picks that with the VGA memory size.
-bcdedit /set '{current}' highestmode on
-# Windows looks here for the driver's user-mode half, under the name the daemon gives it. The disc
-# has one maker's driver, in a folder named for the maker.
-$stores = @{ nvidia = 'nv_dispi.inf_amd64_gpupv'; amd = 'amdxc.inf_amd64_gpupv'; intel = 'iigd_dch.inf_amd64_gpupv' }
-foreach ($maker in $stores.Keys) {
-    $from = Join-Path $PSScriptRoot $maker
-    if (-not (Test-Path $from)) { continue }
-    $store = Join-Path 'C:\Windows\System32\HostDriverStore\FileRepository' $stores[$maker]
-    New-Item -ItemType Directory -Force $store | Out-Null
-    robocopy $from $store /E /NP /NFL /NDL /NJH /NJS
-    # The loaders and runtime the driver's INF would put in the system folders, which the app lists.
-    $list = Join-Path $store 'system-files.txt'
-    $placer = Join-Path $PSScriptRoot 'nv-files.ps1'
-    if ($maker -eq 'intel' -and (Test-Path $list) -and (Test-Path $placer)) {
-        & $placer $list -StoreFolder $stores[$maker] | Out-File (Join-Path $data 'system-files.log')
+
+Step 'no sleep' {
+    & powercfg.exe /change standby-timeout-ac 0
+    & powercfg.exe /change monitor-timeout-ac 0
+    & powercfg.exe /hibernate off
+}
+
+# The firmware's largest mode, which the app picks by the VGA's memory.
+Step 'the largest screen mode' { & bcdedit.exe /set '{current}' highestmode on }
+
+foreach ($vendor in $driverFolders.Keys) {
+    if (Test-OnDisc $vendor) {
+        Step "the host's driver files: $vendor" { Copy-TreeFromDisc $vendor (Join-Path $store $driverFolders[$vendor]) }
     }
 }
-# A machine on an Intel card asks Intel's Direct3D 12 driver to load its classic module, so that what
-# a test run shows doesn't depend on the driver's own choice. 2 is the value said to do that, and
-# nothing here has confirmed it.
-if (Test-Path (Join-Path $PSScriptRoot 'intel')) {
-    $intelKey = 'HKLM:\SOFTWARE\INTEL\IGFX\D3D12'
-    New-Item -Path $intelKey -Force | Out-Null
-    New-ItemProperty -Path $intelKey -Name 'EnableTrinity' -PropertyType DWord -Value 2 -Force | Out-Null
+
+if (Test-OnDisc 'intel') {
+    Step "Intel's files in Windows' folders" {
+        $list = Join-Path (Join-Path $store $driverFolders['intel']) 'system-files.txt'
+        if ((Test-Path -LiteralPath $list) -and (Test-OnDisc 'nv-files.ps1')) {
+            & (Join-Path $disc 'nv-files.ps1') $list -StoreFolder $driverFolders['intel'] *>&1 |
+                Out-File -FilePath (Join-Path $data 'system-files.log') -Encoding utf8
+        }
+    }
+    # As far as known, this has Intel's Direct3D 12 driver use its classic module.
+    Step "Intel's Direct3D 12 setting" {
+        $key = 'HKLM:\SOFTWARE\INTEL\IGFX\D3D12'
+        if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $key -Name EnableTrinity -Value 2 -Type DWord -ErrorAction Stop
+    }
 }
-# Remote Desktop and SSH, as the machine was made. The host puts each script on the disc with the
-# machine's choice above it, and leaves out the script for one nobody chose.
+
+# Only on the disc of a machine made with them.
 foreach ($name in 'remote-desktop.ps1', 'ssh.ps1') {
-    $script = Join-Path $PSScriptRoot $name
-    if (Test-Path $script) { & $script | Out-File -Append (Join-Path $data 'remote-access.log') }
+    if (Test-OnDisc $name) {
+        Step $name {
+            & (Join-Path $disc $name) *>&1 | Out-File -FilePath (Join-Path $data 'remote-access.log') -Encoding utf8 -Append
+        }
+    }
 }
-# virtio-win's serial driver, for the agent's own port, when the disc has it. A start sends it to a
-# guest that has none, as serial-driver.ps1 does there.
-$serialDriver = Join-Path $PSScriptRoot 'windows-serial-driver'
-if (Test-Path (Join-Path $serialDriver 'vioser.inf')) {
-    $serialFolder = Join-Path $data 'serial-driver'
-    New-Item -ItemType Directory -Force $serialFolder | Out-Null
-    Copy-Item (Join-Path $serialDriver '*') $serialFolder -Force
-    pnputil.exe /add-driver (Join-Path $serialFolder 'vioser.inf') /install | Out-File (Join-Path $data 'serial-driver.log')
+
+if (Test-OnDisc 'windows-serial-driver\vioser.inf') {
+    Step "virtio-win's driver for the agent's serial port" {
+        $folder = Join-Path $data 'serial-driver'
+        Copy-TreeFromDisc 'windows-serial-driver' $folder
+        & pnputil.exe /add-driver (Join-Path $folder 'vioser.inf') /install | Out-File -FilePath (Join-Path $data 'serial-driver.log') -Encoding utf8
+    }
 }
-if (Get-ScheduledTask -TaskName 'gpupv-agent' -ErrorAction SilentlyContinue) {
-    Start-ScheduledTask -TaskName 'gpupv-agent'
-} else {
-    Start-Service -Name 'GuesthouseAgent'
+
+# Last, as the host takes an agent that answers for a guest that is set up.
+Step 'the agent' {
+    if (Get-ScheduledTask -TaskName 'gpupv-agent' -ErrorAction SilentlyContinue) {
+        Start-ScheduledTask -TaskName 'gpupv-agent' -ErrorAction Stop
+    } else {
+        Start-Service -Name 'GuesthouseAgent' -ErrorAction Stop
+    }
 }
-'setup done' | Out-File -Append $setupLog
+Write-SetupLog 'setup done'

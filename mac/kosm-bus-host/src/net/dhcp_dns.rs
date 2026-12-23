@@ -624,10 +624,13 @@ pub(crate) fn handle_ipv6_ndisc(frame: &[u8], mtu: u32, guest_mac: &mut Ethernet
 // ---------------------------------------------------------------------------
 
 /// Processes a guest DHCPv4 UDP payload (src port 68, dst port 67) and builds a complete
-/// Ethernet + IPv4 + UDP + DHCPv4 reply frame (`DHCPOFFER` or `DHCPACK`) if applicable.
+/// Ethernet + IPv4 + UDP + DHCPv4 reply frame (`DHCPOFFER` or `DHCPACK`) if applicable. Without
+/// `gateway` the reply names no router and no name server, so the guest sends nothing beyond the
+/// subnet this way and keeps the default route of another card.
 pub(crate) fn handle_dhcpv4(
     dhcp_payload: &[u8],
     mtu: u32,
+    gateway: bool,
     ip_id: &mut u16,
     guest_mac: &mut EthernetAddress,
 ) -> Option<Vec<u8>> {
@@ -728,10 +731,12 @@ pub(crate) fn handle_dhcpv4(
     }
     // Option 1: Subnet Mask (255.255.255.0)
     push_opt(1, &MASK_IPV4.octets());
-    // Option 3: Router (10.0.2.2)
-    push_opt(3, &GW_IPV4.octets());
-    // Option 6: DNS Server (10.0.2.3)
-    push_opt(6, &DNS_IPV4.octets());
+    if gateway {
+        // Option 3: Router (10.0.2.2)
+        push_opt(3, &GW_IPV4.octets());
+        // Option 6: DNS Server (10.0.2.3)
+        push_opt(6, &DNS_IPV4.octets());
+    }
     // Option 26: Interface MTU (e.g. 32768)
     let opt_mtu = mtu.clamp(68, u32::from(u16::MAX)) as u16;
     push_opt(26, &opt_mtu.to_be_bytes());
@@ -749,11 +754,27 @@ pub(crate) fn handle_dhcpv4(
 }
 
 // ---------------------------------------------------------------------------
-// Upstream DNS Server Discovery (/etc/resolv.conf with public fallbacks)
+// Upstream DNS Server Discovery
 // ---------------------------------------------------------------------------
 
-/// Parses `/etc/resolv.conf` for host upstream DNS servers, delegating to `egress`.
-#[inline]
-pub(crate) fn discover_upstream_dns() -> Vec<SocketAddr> {
+/// Use the system's primary resolver before the helper enters Seatbelt. The
+/// generated resolv.conf remains the fallback and the source for periodic refresh.
+pub(super) fn snapshot_helper_dns() -> Vec<SocketAddr> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn gh_net_dns_servers(addresses: *mut [u8; 16], capacity: usize) -> usize;
+        }
+        let mut addresses = [[0u8; 16]; 3]; // Darwin MAXNS
+        // SAFETY: the shim writes at most `capacity` 16-byte network-order IP addresses.
+        let count = unsafe { gh_net_dns_servers(addresses.as_mut_ptr(), addresses.len()) };
+        let mut servers = Vec::new();
+        for address in addresses.into_iter().take(count) {
+            egress::add_dns_server(&mut servers, IpAddr::V6(Ipv6Addr::from(address)).to_canonical());
+        }
+        if !servers.is_empty() {
+            return servers;
+        }
+    }
     egress::discover_upstream_dns()
 }

@@ -27,7 +27,6 @@ const RECORD_TIME: usize = 24;
 /// second. It is not a multiple of 65,536, so that a ring that came round between two reads still
 /// shows in the records' 16-bit sequence numbers.
 const RECORDS: u32 = 100_000;
-const PAGE: usize = 4096;
 /// `NV_EVENT_BUFFER_HEADER` has a page to itself. Its put position is the second word.
 const HEADER_SIZE: usize = 4096;
 const HEADER_PUT: usize = 4;
@@ -89,10 +88,12 @@ impl SwitchLog {
 
     fn bind_keeping<R: Rm>(device: &mut Device<R>, made: &mut Vec<u32>) -> Result<Self, RmError> {
         let subdevice = device.subdevice;
-        let record_bytes = (RECORDS as usize * RECORD_SIZE).next_multiple_of(PAGE);
-        let header_memory = device.alloc_sysmem_read_only(HEADER_SIZE as u64)?;
+        let page = crate::host_pages::page_size().map_err(|error| RmError::System(error.to_string()))?;
+        let record_bytes = (RECORDS as usize * RECORD_SIZE).next_multiple_of(page);
+        let header_bytes = HEADER_SIZE.next_multiple_of(page);
+        let header_memory = device.alloc_sysmem_read_only(header_bytes as u64)?;
         made.push(header_memory);
-        let header = device.rm.map_memory_read_only(subdevice, header_memory, HEADER_SIZE)?;
+        let header = device.rm.map_memory_read_only(subdevice, header_memory, header_bytes)?;
         let record_memory = device.alloc_sysmem_read_only(record_bytes as u64)?;
         made.push(record_memory);
         let records = device.rm.map_memory_read_only(subdevice, record_memory, record_bytes)?;

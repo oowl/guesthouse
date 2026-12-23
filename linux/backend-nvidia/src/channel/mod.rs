@@ -25,6 +25,7 @@ use crate::local_window::{
 };
 use crate::profile::{Generation, HostBranch};
 use crate::pushbuffer::{increasing, ring_entry};
+use crate::rm::abi::{ChannelParams, GroupParams, ShareParams};
 use crate::rm::classes::{
     CHANNEL_GROUP, CONTEXT_SHARE, CONTROL_DEFERRED_API, CONTROL_GET_CLASS_ENGINE,
     CONTROL_GET_WORK_SUBMIT_TOKEN, CONTROL_SCHEDULE_CHANNEL, CONTROL_SCHEDULE_CHANNEL_GROUP,
@@ -33,6 +34,7 @@ use crate::rm::classes::{
 use crate::rm::device::{AddressSpace, Device, Mapping};
 use crate::rm::{Handle, Rm, RmError};
 use guesthouse_backend::MemoryKind;
+use std::mem::offset_of;
 
 /// The host area of a channel on a guest's ring.
 pub const AREA_SIZE: usize = 0x20000;
@@ -42,31 +44,31 @@ const WORD_SIZE: u64 = 4;
 pub(crate) const GP_PUT: usize = 0x8C;
 const GP_GET: usize = 0x88;
 
-const GROUP_PARAM_ERROR_CONTEXT: usize = 0x00;
-const GROUP_PARAM_ADDRESS_SPACE: usize = 0x08;
-const GROUP_PARAM_ENGINE: usize = 0x0C;
-const SHARE_PARAM_ADDRESS_SPACE: usize = 0x00;
-const SHARE_PARAM_FLAGS: usize = 0x04;
+const GROUP_PARAM_ERROR_CONTEXT: usize = offset_of!(GroupParams, error);
+const GROUP_PARAM_ADDRESS_SPACE: usize = offset_of!(GroupParams, address_space);
+const GROUP_PARAM_ENGINE: usize = offset_of!(GroupParams, engine);
+const SHARE_PARAM_ADDRESS_SPACE: usize = offset_of!(ShareParams, address_space);
+const SHARE_PARAM_FLAGS: usize = offset_of!(ShareParams, flags);
 /// Graphics and video channels go on the synchronous subcontext, and copy channels on the other.
 const SHARE_SYNCHRONOUS: u32 = 0;
 const SHARE_ASYNCHRONOUS: u32 = 1;
 /// An asynchronous subcontext from the lower ones, where the guest's driver asks for that.
 const SHARE_ASYNCHRONOUS_PREFER_LOWER: u32 = 3;
-const CHANNEL_PARAM_ERROR_CONTEXT: usize = 0x00;
-pub(crate) const CHANNEL_PARAM_BUFFER: usize = 0x04;
-pub(crate) const CHANNEL_PARAM_RING: usize = 0x08;
-pub(crate) const CHANNEL_PARAM_RING_ENTRIES: usize = 0x10;
-const CHANNEL_PARAM_FLAGS: usize = 0x14;
+const CHANNEL_PARAM_ERROR_CONTEXT: usize = offset_of!(ChannelParams, error);
+pub(crate) const CHANNEL_PARAM_BUFFER: usize = offset_of!(ChannelParams, buffer);
+pub(crate) const CHANNEL_PARAM_RING: usize = offset_of!(ChannelParams, ring);
+pub(crate) const CHANNEL_PARAM_RING_ENTRIES: usize = offset_of!(ChannelParams, entries);
+const CHANNEL_PARAM_FLAGS: usize = offset_of!(ChannelParams, flags);
 /// Puts a channel on its group's second runqueue. The RM takes the compute class on an
 /// asynchronous subcontext of a group that also draws only on a channel made with this.
 const CHANNEL_FLAG_SECOND_RUNQUEUE: u32 = 0x10;
-const CHANNEL_PARAM_SHARE: usize = 0x18;
-pub(crate) const CHANNEL_PARAM_CONTROL_MEMORY: usize = 0x24;
-pub(crate) const CHANNEL_PARAM_CONTROL_OFFSET: usize = 0x48;
-pub(crate) const CHANNEL_PARAM_ENGINE: usize = 0x88;
+const CHANNEL_PARAM_SHARE: usize = offset_of!(ChannelParams, share);
+pub(crate) const CHANNEL_PARAM_CONTROL_MEMORY: usize = offset_of!(ChannelParams, userd_memory);
+pub(crate) const CHANNEL_PARAM_CONTROL_OFFSET: usize = offset_of!(ChannelParams, userd_offset);
+pub(crate) const CHANNEL_PARAM_ENGINE: usize = offset_of!(ChannelParams, engine);
 /// The RM's own number for the channel, which it writes back: `cid` in `NV_CHANNEL_ALLOC_PARAMS`.
 /// The graphics engine's context switch log names a context by it.
-pub(crate) const CHANNEL_PARAM_CONTEXT_ID: usize = 0x8C;
+pub(crate) const CHANNEL_PARAM_CONTEXT_ID: usize = offset_of!(ChannelParams, context_id);
 
 /// What a channel binds a software class with is not its class number but a number the RM gives
 /// the object, which this control tells.
@@ -247,14 +249,14 @@ impl Channel {
     ) -> Result<Self, RmError> {
         let area = Area::new(place.area_size).map_err(|error| RmError::System(error.to_string()))?;
         let size = place.area_size as u64;
-        let memory = device.alloc_host_pages(area.host_address(), size)?;
+        let memory = device.alloc_host_pages(area.host_address(), area.mapped_size())?;
         device.map(
             space,
             &Mapping { memory, length: size, address: place.area_address, ..Mapping::default() },
         )?;
         map_doorbell_once(device, generation)?;
 
-        let control = if generation.userd_in_video_memory {
+        let control = if device.needs_userd_slab(generation) {
             ControlBlock::InVideo(device.take_userd()?)
         } else {
             ControlBlock::InArea

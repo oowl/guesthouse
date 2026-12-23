@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
 
-obj-m := kosm_bus.o kosm_input.o kosm_stream.o kosm_fs.o kosm_net.o kosm_audio.o
+obj-m := kosm_bus.o kosm_stream.o kosm_audio.o
+# The guest's package has the three above alone (linux-pvg/package/dkms/dkms.conf). With kosm_input
+# loaded the Mac sends keys and the pointer over the bus and no longer over USB.
+ifneq ($(KOSM_BUS_PACKAGED),1)
+obj-m += kosm_input.o kosm_fs.o kosm_net.o
+endif
 
 kosm_bus-y := kosm_bus_core.o
 

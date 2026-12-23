@@ -61,10 +61,14 @@ jobs:
         run: bash tests/android/keys.sh
       - name: The Linux graphics driver's sources
         run: sh tests/linux-pvg/check-driver-sources.sh
+      - name: FEX's rule in the Linux graphics driver's package
+        run: sh tests/linux-pvg/fex-config.sh
       - name: The Kosmodrom cursor record in both guest drivers
         run: sh tests/kosm/check-cursor.sh
       - name: The graphics drivers' copies of the Kosmodrom protocol
         run: sh tests/kosm/check-protocol.sh
+      - name: The Linux video driver's streams, with no VM and no decoder
+        run: make -C guest/drivers/linux-pvg/vdec check
       - name: The drive setup's manifest and its undo, on a made-up system
         run: sh tests/windows/drive-manifest.sh && bash tests/windows/drive-manifest.sh
       - name: Release notes, on a made-up repo

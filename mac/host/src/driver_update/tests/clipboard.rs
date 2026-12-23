@@ -287,6 +287,38 @@ fn an_install_records_both_parts_from_its_first_logons_own_report() {
 }
 
 #[test]
+fn an_update_ends_a_false_closed_port_and_nothing_is_offered_after_it() {
+    let world = World::new("clip-false-closed", Guest::Windows);
+    // As an update left it whose installer took a missing port class for a closed port.
+    let closed =
+        "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper failed 0xportclosed-v8\n";
+    request::keep_heard(&world.folder, &report::parse(closed, false));
+    let before = status(&world.machine(), false);
+    assert_eq!(before["clipboard"]["message"], words::PORT_CLOSED);
+    assert_eq!(before["clipboard"]["offer"]["enabled"], true);
+
+    let mut sticks = Sticks::default();
+    let pending = ask_for(&world, Action::Clipboard, &mut SiteWithIso { no_iso: true }, &mut sticks).unwrap();
+    assert_eq!(pending.parts, [Part::ClipboardHelper]);
+    assert!(
+        sticks.names.iter().any(|name| name == "guesthouse-remove.ps1"),
+        "the repaired script goes along"
+    );
+    let said = "guesthouse: clipboard-helper ok ready-v8\n";
+    assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, said, false), Stage::ClipboardEnded);
+    let after = status(&world.machine(), false);
+    assert!(after["clipboard"]["offer"].is_null());
+    assert!(after["clipboard"]["message"].is_null());
+
+    // A test build's higher number is no reason for an offer either.
+    let mut record = clipboard_parts::record(&world.folder);
+    record.helper_version = 10;
+    let kept = serde_json::to_string(&record).unwrap();
+    std::fs::write(world.folder.join("clipboard-parts.json"), kept).unwrap();
+    assert!(clipboard_parts::wanted(&world.folder, Some(Guest::Windows)).is_empty());
+}
+
+#[test]
 fn the_stick_stays_for_port_migration_even_when_graphics_is_done() {
     let world = World::new("clip-migrate", Guest::Windows);
     let mut sticks = Sticks::default();

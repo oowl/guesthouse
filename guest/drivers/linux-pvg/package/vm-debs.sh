@@ -3,7 +3,7 @@
 #
 # Makes the six .deb files in the build VM (Ubuntu 26.04 or Debian 13), or on
 # the Ubuntu build-here.sh runs on, from what lib.sh's pvg_stage_inputs put in ~/pkg-in: the driver's
-# sources (driver/, uapi/), the Mesa install (stage/opt/pvg-mesa), this
+# sources (driver/, uapi/), the video driver's (vdec/), the Mesa install (stage/opt/pvg-mesa), this
 # folder's files (tools/), Mesa's licences (mesa-licences/), Kosmodrom's
 # window (panel/), and the version
 # and sources in version and sources-*. The packages land in ~/pkg-out.
@@ -57,8 +57,9 @@ shlib_depends() {
 
 # pvg-dkms: the sources in /usr/src/pvg-VERSION, as DKMS wants them.
 d=$work/dkms
-mkdir -p "$d/DEBIAN" "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/etc/modprobe.d"
-cp -R "$in/driver" "$in/uapi" "$d/usr/src/pvg-$version/"
+mkdir -p "$d/DEBIAN" "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/usr/lib/udev/rules.d" "$d/etc/modprobe.d"
+cp -R "$in/driver" "$in/uapi" "$in/bus" "$t/dkms/Kbuild" "$d/usr/src/pvg-$version/"
+mv "$d/usr/src/pvg-$version/bus/72-guesthouse-bus.rules" "$d/usr/lib/udev/rules.d/"
 fill "$t/dkms/dkms.conf" "" > "$d/usr/src/pvg-$version/dkms.conf"
 cp "$t/dkms/modules-load.conf" "$d/usr/lib/modules-load.d/pvg.conf"
 cp "$t/dkms/modprobe.conf" "$d/etc/modprobe.d/pvg.conf"
@@ -143,6 +144,19 @@ if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so" ]; then
 		> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
 fi
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
+# The VA-API driver, hardware video for browsers and players. It is in this
+# package and not one of its own: it hands out video frames as dma-bufs, which
+# only the Vulkan driver built with it is sure to take in, and it asks the
+# kernel driver alone whether it may. libva looks for a driver by the card's
+# name, pvg. USE_STUB_VA=0: without libva's headers the build fails.
+va=$q/usr/lib/aarch64-linux-gnu/dri
+make -C "$in/vdec" clean
+make -C "$in/vdec" USE_STUB_VA=0 kosm_drv_video.so
+nm -D --defined-only "$in/vdec/kosm_drv_video.so" | grep -q ' __vaDriverInit_1_' ||
+	{ echo "vm-debs: kosm_drv_video.so has no entry for libva"; exit 1; }
+mkdir -p "$va"
+install -m 755 "$in/vdec/kosm_drv_video.so" "$va/"
+ln -s kosm_drv_video.so "$va/pvg_drv_video.so"
 # Kosmodrom's window in the app menu, guesthouse-kosm-panel, which vm-panel.sh
 # built for this system (or PVG_KOSM_PANEL handed in), with its root helper,
 # polkit action, desktop entry and icon.
@@ -160,7 +174,7 @@ cp "$t/kosm-pkg/com.ruxn.guesthouse.kosm-panel.policy" "$q/usr/share/polkit-1/ac
 chmod 644 "$q/usr/share/applications/com.ruxn.guesthouse.KosmPanel.desktop" \
 	"$q/usr/share/polkit-1/actions/com.ruxn.guesthouse.kosm-panel.policy"
 for s in postinst prerm; do cp "$t/kosm-pkg/$s" "$q/DEBIAN/$s"; chmod 755 "$q/DEBIAN/$s"; done
-depends=$(shlib_depends "$q/opt/kosm-mesa/lib" "$q/usr/bin/guesthouse-kosm-panel")
+depends=$(shlib_depends "$q/opt/kosm-mesa/lib" "$q/usr/bin/guesthouse-kosm-panel" "$va/kosm_drv_video.so")
 [ -n "$depends" ] || { echo "vm-debs: dpkg-shlibdeps found nothing for kosm-mesa"; exit 1; }
 fill "$t/kosm-pkg/control" "$(cat "$in/sources-kosm")" "$depends" > "$q/DEBIAN/control"
 mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"

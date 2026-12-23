@@ -221,7 +221,8 @@ fn display_rows(machine: &Machine, status: &Status, facts: Option<&DisplayFacts>
     if let Some(facts) = facts {
         let mut driver = note("display-driver", "Display Driver", &driver_note(facts), DRIVER_NOTE);
         let missing = facts.driver.driver != Driver::Installed && facts.package;
-        if missing && status.state == State::Running && !status.busy {
+        // On a drive, nothing puts a driver in the PC's own Windows.
+        if missing && !machine.starts_from_drive() && status.state == State::Running && !status.busy {
             driver.buttons.push(ButtonVm {
                 label: "Install Driver".to_owned(),
                 action: DisplayAction::InstallDriver,
@@ -273,7 +274,8 @@ fn viewer(machine: &Machine) -> CardVm<DisplayRow> {
 /// The Advanced tab's Graphics card.
 fn graphics(machine: &Machine) -> CardVm<DisplayRow> {
     let mut rows = Vec::new();
-    if machine.kind == Kind::Windows {
+    // On a drive, Windows' own settings are left as the PC has them.
+    if machine.kind == Kind::Windows && !machine.starts_from_drive() {
         rows.push(switch(
             DisplaySwitch::WindowSpeed,
             "Faster Programs in a Window",
@@ -290,13 +292,15 @@ fn graphics(machine: &Machine) -> CardVm<DisplayRow> {
         machine.direct_frames(),
     ));
     if machine.windows_maker() == Some(GpuMaker::Nvidia) {
-        rows.push(switch(
-            DisplaySwitch::Dlss,
-            "DLSS",
-            "Off for games whose anti-cheat refuses it",
-            DLSS_NOTE,
-            machine.nvapi_wrapper(),
-        ));
+        if !machine.starts_from_drive() {
+            rows.push(switch(
+                DisplaySwitch::Dlss,
+                "DLSS",
+                "Off for games whose anti-cheat refuses it",
+                DLSS_NOTE,
+                machine.nvapi_wrapper(),
+            ));
+        }
         rows.push(switch(
             DisplaySwitch::StreamClocks,
             "Full Memory Clock While Viewed",

@@ -94,6 +94,21 @@ const STAGED_NOW: &str = "staged\r\n";
 const READY_NOW: &str = "ready\r\n";
 
 #[test]
+fn a_windows_made_for_the_native_backend_stays_on_nvme_until_its_user_asks() {
+    let rig = rig(NEEDS, STAGED_NOW, READY_NOW);
+    let mut task = rig.task();
+    crate::made_for_native::keep(&rig.context, &task.machine).unwrap();
+    assert_eq!(pending(&rig.context, &task.machine), None);
+    boot(&mut task).unwrap();
+    assert_eq!(rig.disks_started(), [(false, false)], "one start, on NVMe");
+    assert_eq!(rig.guest.times_asked(""), 0, "Windows is not readied for QEMU's virtio disk");
+    assert_eq!(crate::made_for_native::take(&rig.context, &task.machine), Ok(true));
+    assert_eq!(pending(&rig.context, &task.machine), None, "one that didn't get to go can still be switched");
+    allow_virtio(&rig.context, &task.machine).unwrap();
+    assert_eq!(pending(&rig.context, &task.machine), Some("move"), "and it moves as any other when asked");
+}
+
+#[test]
 fn a_windows_machine_on_nvme_moves_to_virtio_through_a_scratch_disk_in_one_start() {
     let rig = rig(NEEDS, STAGED_NOW, READY_NOW);
     let mut task = rig.task();

@@ -9,7 +9,7 @@
 //! <https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md>.
 
 mod buffer;
-mod protocol;
+pub mod protocol;
 
 use buffer::Aligned;
 use protocol::*;

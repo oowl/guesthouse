@@ -4,6 +4,7 @@
 use super::{Agent, PID_FILE, POLL, StartAsk, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
+use crate::snapshots::Denied;
 use crate::state::{Event, Status};
 use crate::store;
 use std::fs;
@@ -25,10 +26,10 @@ impl Agent {
         qemu: Option<&str>,
         pvg_host: Option<&str>,
         ask: StartAsk,
-    ) -> Result<(), String> {
+    ) -> Result<(), Denied> {
         let id = machine.id.as_str();
         if let Some(problem) = launch.problem() {
-            return Err(problem);
+            return Err(problem.into());
         }
         let qemu_opt = self.start_qemu(qemu);
         let native_bin = self.shared.config.native_vmm.clone().or_else(|| {
@@ -60,7 +61,7 @@ impl Agent {
             launch,
         )?;
         if let Some(problem) = launch.problem() {
-            return Err(problem);
+            return Err(problem.into());
         }
         let sound = launch.sound_on;
         let tso = launch.tso;
@@ -104,7 +105,7 @@ impl Agent {
         {
             return Err(
                 "VirtIO-FS on guesthouse-vmm requires Kosm-Bus with the fs service enabled (unset GUESTHOUSE_KOSM_BUS=0)."
-                    .to_owned(),
+                    .into(),
             );
         }
         let kosm_fs_bin = resolved_fsd.or_else(|| {
@@ -160,13 +161,18 @@ impl Agent {
         self.settle_kosm_for(&mut launch, true, &search_bins, &host)?;
         kosm_helpers::preflight(&vmm_bin, &launch, self.shared.config.signed)?;
 
-        let starting = crate::snapshots::lock_stopped(&self.shared.config.machines, machine)?;
+        let machines = &self.shared.config.machines;
+        let starting =
+            crate::snapshots::lock_stopped(machines, machine, &|waited| self.waits(id, &ask, waited))?;
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
         webdav::stop_leftover(&run_dir);
         // The last run's agent may not have come to it yet.
         kosm_helpers::stop_leftovers(&run_dir);
+        // By their pid files, which go next.
+        self.stop_vdec(&machine.id, &run_dir);
+        self.stop_tpm(&run_dir);
         for stale in [
             &launch.control_socket,
             &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
@@ -206,15 +212,24 @@ impl Agent {
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
         let id = id.to_string();
+        // A copy that deletes itself has run if this was to go on with that run. An older version may
+        // have left the mark in one that is no throwaway any more.
+        let may_go = ask.again && machine.throwaway;
         let machine_folder = PathBuf::from(&machine.folder);
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
             let starting = starting;
-            let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
+            // A force off finds nothing to end before there is a VMM.
+            let wanted = || match agent.is_starting(&id, run) {
+                true => Ok(()),
+                false => Err("The start was called off.".to_owned()),
+            };
+            let started = wanted().and_then(|()| agent.start_host(&id, run, &launch, &host)).and_then(|()| {
                 agent
                     .start_tpm(&launch, Some(&vmm_bin))
                     .and_then(|()| {
+                        wanted().inspect_err(|_| agent.stop_tpm(&launch.run_dir))?;
                         agent
                             .spawn_vmm(&id, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
                             .inspect(|_| agent.start_vdec(&id, &launch))
@@ -235,7 +250,7 @@ impl Agent {
                         &agent.shared.config.machines,
                         &id,
                         &launch.run_dir,
-                        false,
+                        may_go,
                     );
                     agent.apply(&id, Some(run), Event::StartRefused { reason });
                 }

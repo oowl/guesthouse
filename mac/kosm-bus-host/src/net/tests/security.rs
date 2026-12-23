@@ -19,7 +19,7 @@ use crate::net::ring::{
     GsoError, MAX_BATCH_SEGMENTS, MAX_GSO_SEGMENTS, MIN_GSO_MSS, NetRingSet, TX_BATCH_LIMIT, TxFrameMeta,
     init_net_ring, segment_gso_frame,
 };
-use crate::shm::{PipePair, ShmRegion};
+use crate::shm::{Doorbell, PipePair, ShmRegion};
 use crate::{HostCallbacks, NetConfig};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_PAGE_SIZE,
@@ -89,7 +89,10 @@ fn build_tcpv4_superframe(payload_len: usize) -> Vec<u8> {
     v4
 }
 
-fn prepare_test_engine(dir: &TempDir, num_queues: u16) -> (Arc<ShmRegion>, Arc<NetStats>, NetEngine, u32) {
+pub(in crate::net) fn prepare_test_engine(
+    dir: &TempDir,
+    num_queues: u16,
+) -> (Arc<ShmRegion>, Arc<NetStats>, NetEngine, u32) {
     let cfg = NetConfig { num_queues, ..NetConfig::default() };
     let arena_size = net_arena_size_for_queues(num_queues).unwrap();
     let shm = Arc::new(
@@ -100,7 +103,7 @@ fn prepare_test_engine(dir: &TempDir, num_queues: u16) -> (Arc<ShmRegion>, Arc<N
         0,
         (KOSM_BUS_PAGE_SIZE + KOSM_NET_MAX_DOORBELL_QUEUES * KOSM_NET_RING_REGION_SIZE) as usize,
     );
-    let mut db_arr: [Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
+    let mut db_arr: [Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
         [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
     for q in 0..u32::from(num_queues) {
         let tx_ring = net_tx_ring_offset(q).unwrap();
@@ -109,8 +112,8 @@ fn prepare_test_engine(dir: &TempDir, num_queues: u16) -> (Arc<ShmRegion>, Arc<N
         let rx_q = net_rx_queue(q).unwrap();
         init_net_ring(&shm, tx_ring, tx_q, (u32::from(KOSM_BUS_MSIX_NET_TX_BASE) + q) as u16, true);
         init_net_ring(&shm, rx_ring, rx_q, (u32::from(KOSM_BUS_MSIX_NET_RX_BASE) + q) as u16, false);
-        db_arr[tx_q as usize] = Some(PipePair::new().unwrap());
-        db_arr[rx_q as usize] = Some(PipePair::new().unwrap());
+        db_arr[tx_q as usize] = Some(Doorbell::new().unwrap());
+        db_arr[rx_q as usize] = Some(Doorbell::new().unwrap());
     }
     let stats = Arc::new(NetStats::default());
     let rings = NetRingSet::new(Arc::clone(&shm), Arc::new(HostCallbacks::default()), num_queues, arena_size);
@@ -337,6 +340,9 @@ fn t_egress_1_policy_table_and_dns_wire_validation() {
         ("injected host v4", "192.168.77.10", true),
         ("injected host directed broadcast", "192.168.77.255", true),
         ("injected host v6", "2606:4700:4700::9999", true),
+        // Another private network, like 10.0.0.0/8 and its like over IPv4
+        ("private v4 192.168.88.1", "192.168.88.1", false),
+        ("private v6 fd12:3456::1", "fd12:3456::1", false),
         // IPv4-mapped IPv6 (recursive IPv4 checks!)
         ("ipv4-mapped loopback", "::ffff:127.0.0.1", true),
         ("ipv4-mapped unspecified", "::ffff:0.0.0.0", true),

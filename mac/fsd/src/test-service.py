@@ -37,6 +37,13 @@ CREATE = pack("=IIII", RDWR | EXCLUSIVE, 0o100600, 0, 0)
 MKDIR = pack("=II", 0o40700, 0)
 
 
+def service(helper, *args):
+    """What starts the service. On Linux it only runs confined, and guesthouse-kosm-helper sees to that."""
+    if sys.platform == "darwin":
+        return [helper, *args]
+    return [sys.executable, "-IB", Path(__file__).with_name("confine.py"), helper, *args]
+
+
 def io(fh, offset, size, flags=RDONLY):
     # fuse_read_in and fuse_write_in have the same layout.
     return pack("=QQIIQII", fh, offset, size, 0, 0, flags, 0)
@@ -349,10 +356,11 @@ def project_files(fs, root, ino):
     fs.release(obj, fh, WRONLY)
     temp = root / ".git" / ".tmp"
     assert temp.stat().st_mode & 0o7777 == 0o600
-    attribute = subprocess.run(["/usr/bin/xattr", "-p", "com.apple.quarantine", temp], capture_output=True)
-    assert (attribute.returncode == 0) == fs.quarantine
-    if fs.quarantine:
-        assert attribute.stdout.strip().endswith(b";Guesthouse;")
+    if sys.platform == "darwin":
+        attribute = subprocess.run(["/usr/bin/xattr", "-p", "com.apple.quarantine", temp], capture_output=True)
+        assert (attribute.returncode == 0) == fs.quarantine
+        if fs.quarantine:
+            assert attribute.stdout.strip().endswith(b";Guesthouse;")
     assert fs.listing(git) == {b"HEAD", b".tmp"}
     assert node(fs("LOOKUP", git, b".tmp\0")) == obj
     fs("RENAME", git, pack("=Q", git) + b".tmp\0object\0")
@@ -618,7 +626,7 @@ def check(helper, option, minor=35):
         (root / "symbolic").symlink_to(outside)
         (root / "internal").symlink_to(head)
         os.link(outside, root / "hard")
-        with subprocess.Popen([helper, option, root], cwd="/", env={},
+        with subprocess.Popen(service(helper, option, root), cwd="/", env={},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 fs = Fuse(proc, option, minor)
@@ -649,7 +657,7 @@ def cache_lifetime(helper):
         (root / "dir").mkdir()
         for value, expected in [(None, (0, 0)), ("0", (0, 0)), ("1000", (1, 0)),
                                 ("1234", (1, 234000000)), ("5000", (5, 0))]:
-            args = [helper, option, root] + ([] if value is None else [value])
+            args = service(helper, option, root) + ([] if value is None else [value])
             with subprocess.Popen(args, cwd="/", env={}, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE) as proc:
                 fs = Fuse(proc, option)
@@ -667,7 +675,7 @@ def cache_lifetime(helper):
                 proc.stdin.close()
                 assert proc.wait(timeout=3) == 0
         for invalid in ("", "5001", "-1", "1.5", "1ms", " 1", "99999999999999999999"):
-            result = subprocess.run([helper, option, root, invalid], cwd="/", env={},
+            result = subprocess.run(service(helper, option, root) + [invalid], cwd="/", env={},
                                     input=b"", stdout=subprocess.PIPE, timeout=3)
             assert result.returncode == 1 and not result.stdout
     print("Default, explicit zero, 1000 ms, fractional seconds, upper bound and uncached misses passed")
@@ -680,7 +688,7 @@ def disconnect(helper):
         path = root / ".draft"
         path.write_bytes(b"before")
         for option in ("--sandbox-project-rw", "--sandbox-project"):
-            with subprocess.Popen([helper, option, root], cwd="/", env={},
+            with subprocess.Popen(service(helper, option, root), cwd="/", env={},
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     fs = Fuse(proc, option)
@@ -797,7 +805,7 @@ def malformed(helper):
             outside.write_bytes(b"private")
             (root / "symbolic").symlink_to(outside)
             os.link(outside, root / "hard")
-            with subprocess.Popen([helper, option, root], cwd="/", env={},
+            with subprocess.Popen(service(helper, option, root), cwd="/", env={},
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     fs = Fuse(proc, option)
@@ -820,7 +828,7 @@ def malformed(helper):
     for length in (0, 1, REQUEST.size - 1, REQUEST.size + 40 + MAX_WRITE + 1, 2**32 - 1):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            with subprocess.Popen([helper, "--sandbox-rw", root], cwd="/", env={},
+            with subprocess.Popen(service(helper, "--sandbox-rw", root), cwd="/", env={},
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     fs = Fuse(proc, "--sandbox-rw")
@@ -846,8 +854,9 @@ if __name__ == "__main__":
     for option in ("--sandbox", "--sandbox-rw", "--sandbox-project", "--sandbox-project-rw"):
         check(helper, option)
     check(helper, "--sandbox-project-rw", 31)
-    check(helper, "--sandbox-quarantine-rw")
-    check(helper, "--sandbox-project-quarantine-rw")
+    if sys.platform == "darwin":
+        check(helper, "--sandbox-quarantine-rw")
+        check(helper, "--sandbox-project-quarantine-rw")
     cache_lifetime(helper)
     disconnect(helper)
     malformed(helper)

@@ -117,6 +117,15 @@ pub struct ChoiceVm {
     pub subtitle: String,
 }
 
+/// What runs the new machine, on a host with a choice: QEMU, or the native backend, which is an experiment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewBackendVm {
+    pub native: bool,
+    /// Off where the native backend can't run this machine, which the note then explains.
+    pub can_choose: bool,
+    pub note: String,
+}
+
 /// Windows Arm64 on a Mac. The host owns the transfer and the decision about unrecognized media.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowsIsoVm {
@@ -154,6 +163,7 @@ pub struct DetailsVm {
     /// Which card a Windows machine runs on, when there is more than one, with the row's note.
     pub cards: Option<(Vec<String>, usize, String)>,
     pub driver: Option<DriverRowVm>,
+    pub backend: Option<NewBackendVm>,
     pub account: Option<AccountVm>,
     pub access: Option<AccessVm>,
     /// A switch's state and its line.
@@ -239,6 +249,8 @@ pub enum NewMachineAction {
     ChoosePlace,
     KeepPlace,
     ChooseCard(usize),
+    /// Has the native backend run the new machine, or QEMU.
+    ChooseNative(bool),
     ChooseDriver,
     ToggleRemoteDesktop,
     ToggleSsh,

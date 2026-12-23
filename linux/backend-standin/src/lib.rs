@@ -58,6 +58,8 @@ pub struct StandIn {
     spaces: HashMap<SpaceId, Space>,
     /// Set to make the next video memory allocation fail.
     pub fail_next_allocation: bool,
+    /// Refuses the guest's pages once, as a card out of address space or pins would.
+    pub fail_next_adoption: bool,
     /// The bytes the card has left, if it's to refuse what doesn't fit. Freed memory comes back to it.
     pub video_room: Option<u64>,
     video_sizes: HashMap<MemoryId, u64>,
@@ -243,6 +245,7 @@ impl StandIn {
             live_memory: HashSet::new(),
             spaces: HashMap::new(),
             fail_next_allocation: false,
+            fail_next_adoption: false,
             video_room: None,
             video_sizes: HashMap::new(),
             allocated_for: Vec::new(),
@@ -507,6 +510,9 @@ impl Backend for StandIn {
     }
 
     fn adopt_host_pages(&mut self, _host_address: u64, size: u64) -> Result<MemoryId, BackendError> {
+        if std::mem::take(&mut self.fail_next_adoption) {
+            return Err(BackendError::new("the stand-in was told to refuse these pages"));
+        }
         self.adopted.push((size, None));
         Ok(self.new_memory())
     }
@@ -517,6 +523,9 @@ impl Backend for StandIn {
         size: u64,
         pages: &FilePages<'_>,
     ) -> Result<MemoryId, BackendError> {
+        if std::mem::take(&mut self.fail_next_adoption) {
+            return Err(BackendError::new("the stand-in was told to refuse these pages"));
+        }
         self.adopted.push((size, Some(pages.ranges.clone())));
         Ok(self.new_memory())
     }

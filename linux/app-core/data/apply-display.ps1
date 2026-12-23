@@ -71,7 +71,8 @@ Add-Type $source
 # Our display is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as
 # remoteman's display is called "RDPUDD Chained DD" too.
 $ourMonitor = 'MONITOR\GHS0001\*'
-$takeOver = 'C:\Program Files\Guesthouse\idd\take-over-display.ps1'
+# Makes ours the only display. The driver's install put it beside the driver.
+$takeOver = Join-Path $env:ProgramFiles 'Guesthouse\idd\take-over-display.ps1'
 $current = -1
 $attachedToDesktop = 1
 $primaryDevice = 4
@@ -125,7 +126,7 @@ if ($ours) {
     if ($others.Count -gt 0 -or -not ($ours.Flags -band $primaryDevice)) {
         # Told a mode it hasn't got, Windows leaves ours at 800x600, where a later change fails.
         $firstHz = if (Has-Mode $ours.Name) { $hz } else { $safeHz }
-        $said += @(& $takeOver $width $height $firstHz)
+        & $takeOver $width $height $firstHz | ForEach-Object { $said += $_ }
         $ours = Our-Display
     }
     $now = Current-Mode $ours.Name

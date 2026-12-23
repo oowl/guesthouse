@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Rasterizer ordered views, for the shaders of Direct3D 11 (whose buffers lost their order when
+# their pointer was loaded next to another field) and of Direct3D 12 (whose views behind
+# descriptors had none). See
+# transforms/order_rov.cpp and dxmt-win/rov/.
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -20,6 +20,7 @@
+ #include "dxbc_converter.hpp"
+ #include "dxbc_root_signature.hpp"
+ #include "shader_common.hpp"
++#include "transforms/order_rov.hpp"
+ #include "llvm/IR/DerivedTypes.h"
+ #include <cassert>
+ 
+@@ -263,8 +264,9 @@
+                             : Texture::MemoryAccess::access_read;
+     auto [Handle, Metadata] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
+-    return TextureDescirptor{Handle,       Metadata,  UAV.global_coherent, ResourceKind, ResourceKindLogical,
+-                             MemoryAccess, SampleType};
++    MarkOrdered(UAV, Handle);
++    return TextureDescirptor{Handle,       Metadata,   UAV.global_coherent, ResourceKind, ResourceKindLogical,
++                             MemoryAccess, SampleType, UAV.rasterizer_order};
+   }
+ 
+   virtual llvm::Optional<BufferDescriptor>
+@@ -302,6 +304,7 @@
+     auto DescriptorOffset = Iter->second.second;
+     auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, UAV.arg_index);
+     if (DescriptorOffset == ~0u) {
++      MarkOrdered(UAV, HeapPointer);
+       return BufferDescriptor{
+           HeapPointer, Builder.builder.getInt64(0xffffffff), UAV.structure_stride, UAV.global_coherent
+       };
+@@ -309,6 +312,7 @@
+     auto [Pointer, Metadata] = GetBufferDescriptor(
+         Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), UAV.range.lower_bound, DescriptorOffset
+     );
++    MarkOrdered(UAV, Pointer);
+ 
+     return BufferDescriptor{Pointer, Metadata, UAV.structure_stride, UAV.global_coherent};
+   }
+@@ -328,6 +332,7 @@
+     if (DescriptorOffset == ~0u)
+       return {}; // root descriptor can not have counters associated
+     auto Pointer = GetUAVCounterDescriptor(Builder, HeapPointer, Index, UAV.range.lower_bound, DescriptorOffset);
++    MarkOrdered(UAV, Pointer);
+ 
+     return CounterDescriptor{Pointer};
+   }
+@@ -339,7 +344,23 @@
+     return GetArgument(Builder, RootSignatureArgumentIndex, Atomic64LocksIndex);
+   }
+ 
++  llvm::Value *
++  GetRasterOrderAnchor(llvm::air::AIRBuilder &Builder) override {
++    if (~RootSignatureArgumentIndex == 0 || ~RasterOrderAnchorIndex == 0)
++      return nullptr;
++    auto Pointer = GetArgument(Builder, RootSignatureArgumentIndex, RasterOrderAnchorIndex);
++    llvm::air::KeepRasterOrderGroup(Pointer);
++    return Pointer;
++  }
++
++  void
++  MarkOrdered(const UnorderedAccessViewInfo &UAV, llvm::Value *Handle) {
++    if (UAV.rasterizer_order && ~RasterOrderAnchorIndex != 0)
++      llvm::air::MarkOrderedView(llvm::cast<llvm::Instruction>(Handle));
++  }
++
+   uint32_t RootSignatureArgumentIndex = ~0u;
++  uint32_t RasterOrderAnchorIndex = ~0u;
+   uint32_t Atomic64LocksIndex = ~0u;
+   uint32_t StaticSamplerArgumentIndex = ~0u;
+ 
+@@ -606,10 +627,24 @@
+ 
+   // then the lock table of emulated 64-bit atomics: the GPU address of kAtomic64LockCount zeroed
+   // uints, one qword after the heap qwords; declared only by shaders that use it
+-  if (shader_info->use_atomic64_locks)
+-    binding_map->Atomic64LocksIndex = builder.DefineBuffer(
+-        "atomic64_locks", AddressSpace::device, MemoryAccess::read_write, msl_uint, inc_attribute_index++
++  // The same qword is the anchor of a pixel shader's rasterizer ordered views. Metal's raster order
++  // group is an attribute of a declared resource; one behind a descriptor table has no declaration
++  // here, and Metal does not order a buffer tagged there. The anchor has the group instead and is
++  // read around the views' accesses (convert_dxbc_pixel_shader). Other shaders get no group.
++  bool ordered = false;
++  if (shader_type == D3D10_SB_PIXEL_SHADER)
++    for (auto &[_, uav] : shader_info->uavMap)
++      ordered |= uav.rasterizer_order;
++  if (shader_info->use_atomic64_locks || ordered) {
++    auto index = builder.DefineBuffer(
++        "atomic64_locks", AddressSpace::device, MemoryAccess::read_write, msl_uint, inc_attribute_index++,
++        ordered ? std::optional(1) : std::nullopt
+     );
++    if (shader_info->use_atomic64_locks)
++      binding_map->Atomic64LocksIndex = index;
++    if (ordered)
++      binding_map->RasterOrderAnchorIndex = index;
++  }
+ 
+   auto [type, metadata] = builder.Build(module.getContext(), module.getDataLayout());
+ 
+diff --git a/src/airconv/dxbc_binding_sm50.cpp b/src/airconv/dxbc_binding_sm50.cpp
+--- a/src/airconv/dxbc_binding_sm50.cpp
++++ b/src/airconv/dxbc_binding_sm50.cpp
+@@ -2,6 +2,7 @@
+ #include "dxbc_converter.hpp"
+ #include "nt/dxbc_binding_map.hpp"
+ #include "shader_common.hpp"
++#include "transforms/order_rov.hpp"
+ #include "llvm/IR/Function.h"
+ #include <memory>
+ 
+@@ -115,6 +116,8 @@
+       return {};
+     auto Handle = GetArgument(Builder, BindingTableIndex, Iter->second.arg_index);
+     auto Metadata = GetArgument(Builder, BindingTableIndex, Iter->second.arg_metadata_index);
++    if (Iter->second.rasterizer_order)
++      llvm::air::KeepRasterOrderGroup(Handle);
+     return BufferDescriptor{Handle, Metadata, Iter->second.structure_stride, Iter->second.global_coherent};
+   }
+   virtual llvm::Optional<CounterDescriptor>
+@@ -127,6 +130,8 @@
+     if (Iter->second.resource_type != shader::common::ResourceType::NonApplicable)
+       return {};
+     auto Handle = GetArgument(Builder, BindingTableIndex, Iter->second.arg_counter_index);
++    if (Iter->second.rasterizer_order)
++      llvm::air::KeepRasterOrderGroup(Handle);
+     return CounterDescriptor{Handle};
+   }
+ 
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -23,6 +23,7 @@
+ #include "metallib_writer.hpp"
+ #include "nt/air_builder.hpp"
+ #include "shader_common.hpp"
++#include "transforms/order_rov.hpp"
+ 
+ #include "airconv_context.hpp"
+ 
+@@ -309,6 +310,18 @@
+   return RegisterComponentType::Unknown;
+ }
+ 
++// Metal runs a fragment function for each sample when it has the sample's index or an input
++// interpolated there.
++static bool
++runs_at_sample_frequency(const llvm::MDNode *function_metadata) {
++  for (auto &input : llvm::cast<llvm::MDNode>(function_metadata->getOperand(2))->operands())
++    for (auto &op : llvm::cast<llvm::MDNode>(input)->operands())
++      if (auto string = llvm::dyn_cast_or_null<llvm::MDString>(op))
++        if (string->getString() == "air.sample_id" || string->getString() == "air.sample")
++          return true;
++  return false;
++}
++
+ llvm::Error convert_dxbc_pixel_shader(
+   SM50ShaderInternal *pShaderInternal, const char *name,
+   llvm::LLVMContext &context, llvm::Module &module,
+@@ -453,6 +466,36 @@
+   } else {
+     builder.CreateRet(value);
+   }
++
++  // Rasterizer ordered views behind descriptors: the read of the anchor waits for the pixel's
++  // earlier primitives and the last one lets the next in. The fences keep the views' accesses,
++  // which Metal does not know to be ordered, between the two.
++  bool ordered = llvm::air::BracketOrderedViews(
++      *function, air,
++      [&] {
++        builder.CreateLoad(types._int, binding_map->GetRasterOrderAnchor(air), true);
++        air.CreateAtomicFence(
++            llvm::air::MemFlags::Device | llvm::air::MemFlags::Texture, llvm::air::ThreadScope::Device
++        );
++      },
++      [&] {
++        air.CreateAtomicFence(
++            llvm::air::MemFlags::Device | llvm::air::MemFlags::Texture, llvm::air::ThreadScope::Device
++        );
++        builder.CreateLoad(types._int, binding_map->GetRasterOrderAnchor(air), true);
++      }
++  );
++  if (ordered && metal_version < SM50_SHADER_METAL_320)
++    return llvm::make_error<UnsupportedFeature>("rasterizer ordered views of a root signature need Metal 3.2");
++
++  // winemetal refuses a pipeline with several samples for such a shader (ordered_views_refused)
++  bool uses_ordered_view = ordered;
++  if (!rootsig)
++    for (auto &[_, uav] : shader_info->uavMap)
++      uses_ordered_view |= uav.rasterizer_order && (uav.read || uav.written || uav.with_counter);
++  if (uses_ordered_view && !runs_at_sample_frequency(function_metadata))
++    module.getOrInsertNamedMetadata("dxmt.notes")
++      ->addOperand(llvm::MDNode::get(context, {llvm::MDString::get(context, "dxmt.rov.per_pixel")}));
+ 
+   module.getOrInsertNamedMetadata("air.fragment")
+     ->addOperand(function_metadata);
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -34,6 +34,7 @@
+  'nt/dxil_wave_ext.cpp',
+  'nt/dxil_packed_ops.cpp',
+  'transforms/lower_16bit_texread.cpp',
++ 'transforms/order_rov.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
+ ])
+ 
+diff --git a/src/airconv/nt/dxbc_binding_map.hpp b/src/airconv/nt/dxbc_binding_map.hpp
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -24,6 +24,7 @@
+   llvm::air::Texture::ResourceKind ResourceKindLogical;
+   llvm::air::Texture::MemoryAccess MemoryAccess;
+   llvm::air::Texture::SampleType SampleType;
++  bool RasterOrdered = false;
+ 
+ };
+ 
+@@ -61,6 +62,12 @@
+   // binding model has one
+   virtual llvm::Value *
+   GetAtomic64Locks(llvm::air::AIRBuilder &Builder) {
++    return nullptr;
++  }
++  // a pointer with a raster order group, read around the accesses to rasterizer ordered views, if
++  // the binding model cannot give the views themselves the group
++  virtual llvm::Value *
++  GetRasterOrderAnchor(llvm::air::AIRBuilder &Builder) {
+     return nullptr;
+   }
+ };
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1360,6 +1360,9 @@
+     auto *OOB = ir.CreateICmpUGE(Address, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+     Address = ir.CreateAdd(Address, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     bool Coherent = Texture->GlobalCoherent && SupportsMemoryCoherency();
++    // an ordered view's read sees the invocation's own writes, as the DXBC front end's reads do
++    if (Texture->RasterOrdered && Texture->MemoryAccess == llvm::air::Texture::acesss_readwrite)
++      air.CreateTextureFence(MakeTexture(*Texture), Texture->ResourceHandle);
+     auto [Value, Residency] = air.CreateRead(
+         MakeTexture(*Texture), Texture->ResourceHandle,
+         ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address), nullptr, nullptr,
+@@ -1478,6 +1481,8 @@
+   auto Texture = MakeTexture(*Descriptor);
+   Value *Level = SampleIndex ? air.getInt(0) : *MipOrSampleIndex;
+   bool Coherent = Descriptor->GlobalCoherent && SupportsMemoryCoherency();
++  if (Descriptor->RasterOrdered && Descriptor->MemoryAccess == llvm::air::Texture::acesss_readwrite)
++    air.CreateTextureFence(Texture, Descriptor->ResourceHandle);
+   auto [Value, Residency] =
+       air.CreateRead(Texture, Descriptor->ResourceHandle, Position, Slice, SampleIndex, Level, Coherent);
+   return BuildResRet(Call, Value, Residency);
+diff --git a/src/airconv/transforms/order_rov.cpp b/src/airconv/transforms/order_rov.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/airconv/transforms/order_rov.cpp
+@@ -0,0 +1,113 @@
++#include "order_rov.hpp"
++#include "llvm/ADT/SCCIterator.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/Analysis/PostDominators.h"
++#include "llvm/IR/CFG.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++
++namespace llvm::air {
++
++static constexpr char kOrderedView[] = "dxmt.rov";
++
++void
++KeepRasterOrderGroup(Value *BufferLoad) {
++  cast<LoadInst>(BufferLoad)->setVolatile(true);
++}
++
++void
++MarkOrderedView(Instruction *HandleLoad) {
++  auto &Context = HandleLoad->getContext();
++  HandleLoad->setMetadata(kOrderedView, MDNode::get(Context, {}));
++}
++
++// Every instruction that reaches memory through Handle.
++static void
++CollectAccesses(Instruction *Handle, SmallPtrSetImpl<Instruction *> &Accesses) {
++  SmallVector<Instruction *, 8> Work{Handle};
++  SmallPtrSet<Instruction *, 16> Seen{Handle};
++  while (!Work.empty()) {
++    for (auto *U : Work.pop_back_val()->users()) {
++      auto *I = cast<Instruction>(U);
++      if (!Seen.insert(I).second)
++        continue;
++      if (I->mayReadOrWriteMemory())
++        Accesses.insert(I);
++      else if (I->getType()->isPointerTy())
++        Work.push_back(I); // an address or a choice between handles
++    }
++  }
++}
++
++bool
++BracketOrderedViews(Function &F, AIRBuilder &AIR, function_ref<void()> EmitBegin, function_ref<void()> EmitEnd) {
++  SmallPtrSet<Instruction *, 16> Accesses;
++  bool Found = false;
++  for (auto &I : instructions(F))
++    if (I.getMetadata(kOrderedView)) {
++      I.setMetadata(kOrderedView, nullptr);
++      Found = true;
++      CollectAccesses(&I, Accesses);
++    }
++  if (Accesses.empty())
++    return Found;
++
++  // A bracket inside a loop would let another primitive's invocation in between two turns.
++  SmallPtrSet<BasicBlock *, 16> InCycle;
++  for (auto SCC = scc_begin(&F); !SCC.isAtEnd(); ++SCC)
++    if (SCC.hasCycle())
++      InCycle.insert(SCC->begin(), SCC->end());
++
++  DominatorTree DT(F);
++  PostDominatorTree PDT(F);
++
++  BasicBlock *Begin = nullptr;
++  for (auto *I : Accesses)
++    if (DT.isReachableFromEntry(I->getParent()))
++      Begin = Begin ? DT.findNearestCommonDominator(Begin, I->getParent()) : I->getParent();
++  if (!Begin)
++    return Found;
++  while (InCycle.count(Begin))
++    Begin = DT.getNode(Begin)->getIDom()->getBlock(); // the entry block is in no cycle
++
++  // No block after all of them (null, the virtual exit): the end goes before each return.
++  BasicBlock *End = Begin;
++  for (auto *I : Accesses)
++    if (End && DT.isReachableFromEntry(I->getParent()))
++      End = PDT.findNearestCommonDominator(End, I->getParent());
++  while (End && InCycle.count(End)) {
++    auto *Node = PDT.getNode(End)->getIDom();
++    End = Node ? Node->getBlock() : nullptr;
++  }
++
++  Instruction *First = nullptr, *Last = nullptr;
++  for (auto &I : *Begin)
++    if (Accesses.count(&I)) {
++      First = &I;
++      break;
++    }
++  SmallVector<Instruction *, 2> Ends;
++  if (End) {
++    for (auto &I : *End)
++      if (Accesses.count(&I))
++        Last = &I;
++    Ends.push_back(Last ? Last->getNextNode() : &*End->getFirstInsertionPt());
++  } else {
++    for (auto &BB : F)
++      if (isa<ReturnInst>(BB.getTerminator()))
++        Ends.push_back(BB.getTerminator());
++  }
++
++  auto &B = AIR.builder;
++  IRBuilderBase::InsertPointGuard Guard(B);
++  for (auto *I : Ends) {
++    B.SetInsertPoint(I);
++    EmitEnd();
++  }
++  B.SetInsertPoint(First ? First : Begin->getTerminator());
++  EmitBegin();
++  return Found;
++}
++
++} // namespace llvm::air
+diff --git a/src/airconv/transforms/order_rov.hpp b/src/airconv/transforms/order_rov.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/airconv/transforms/order_rov.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "../nt/air_builder.hpp"
++#include "llvm/IR/Function.h"
++#include "llvm/IR/Instruction.h"
++
++namespace llvm::air {
++
++// Makes the load of a buffer that has a raster order group volatile. Loaded plainly next to its
++// neighbours in the argument buffer, the whole shader had no order. Presumably Metal's compiler
++// joins such loads and no longer sees which buffer the pointer is; that is inferred, not seen.
++void KeepRasterOrderGroup(Value *BufferLoad);
++
++// Marks the load of a rasterizer ordered view's handle from a descriptor.
++void MarkOrderedView(Instruction *HandleLoad);
++
++// Brackets a fragment function's accesses through marked handles, from before the first to after
++// the last on every path. EmitBegin and EmitEnd write their code at the builder's insertion point.
++// Returns false when the function has no marked handle.
++bool BracketOrderedViews(
++    Function &F, AIRBuilder &AIR, function_ref<void()> EmitBegin, function_ref<void()> EmitEnd
++);
++
++} // namespace llvm::air

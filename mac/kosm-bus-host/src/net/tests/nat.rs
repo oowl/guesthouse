@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! End-to-end NAT, loopback isolation, PMTUD, `guestfwd`, and `hostfwd` tests for `NetService`.
 
+mod v6;
+
 use super::{GuestShm, TempDir, make_callbacks};
 use crate::net::NetService;
 use crate::net::dhcp_dns::{

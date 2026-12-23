@@ -17,6 +17,10 @@
 // Inc.); the code is ours.
 
 #include "ruxnwddm.h"
+#include "pvg_kosm.h"
+
+C_ASSERT(RUXNWDDM_UMD_KOSM_MESH == KOSM_FEATURE_MESH);
+C_ASSERT(RUXNWDDM_UMD_KOSM_MESH_VERSION >> 16 == KOSM_VERSION_MAJOR);
 
 // The GPU MMU's geometry: four levels of 4 KiB tables of 512 eight-byte
 // entries, 48-bit addresses. The common shape, and nothing reads it.
@@ -217,8 +221,9 @@ static NTSTATUS query_physical(RUXNWDDM_ADAPTER *a, const DXGKARG_QUERYADAPTERIN
 }
 
 // The block the user-mode driver reads with its adapter's query: enough to
-// know it is talking to this kernel driver and which version.
-static NTSTATUS query_umd_private(const DXGKARG_QUERYADAPTERINFO *args)
+// know it is talking to this kernel driver and which version, and what the
+// Mac can do, which a program may ask before it has a device.
+static NTSTATUS query_umd_private(const RUXNWDDM_ADAPTER *a, const DXGKARG_QUERYADAPTERINFO *args)
 {
 	struct ruxnwddm_umd_adapter_info *info = args->pOutputData;
 
@@ -227,6 +232,7 @@ static NTSTATUS query_umd_private(const DXGKARG_QUERYADAPTERINFO *args)
 	RtlZeroMemory(info, sizeof(*info));
 	info->magic = RUXNWDDM_ESCAPE_MAGIC;
 	info->version = RUXNWDDM_DRIVER_VERSION;
+	kosm_helper_caps(a, &info->kosm_version, &info->kosm_features);
 	return STATUS_SUCCESS;
 }
 
@@ -249,7 +255,7 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 	case DXGKQAITYPE_PHYSICALADAPTERCAPS:
 		return query_physical(a, args);
 	case DXGKQAITYPE_UMDRIVERPRIVATE:
-		return query_umd_private(args);
+		return query_umd_private(a, args);
 	case DXGKQAITYPE_HISTORYBUFFERPRECISION: {
 		DXGKARG_HISTORYBUFFERPRECISION *p = args->pOutputData;
 

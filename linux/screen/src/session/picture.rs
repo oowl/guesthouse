@@ -6,6 +6,7 @@
 
 use super::ScreenSession;
 use crate::frames::dbus_frames::DbusFrames;
+use crate::frames::vmm_frames::{self, VmmFrames};
 use crate::frames::{CpuFrame, CursorUpdate, FrameRoute, FrameSource, SlotFrame};
 use guesthouse_app_core::vm_args::DISPLAY_SOCKET;
 
@@ -25,6 +26,12 @@ impl ScreenSession {
     /// Picks up QEMU's display while its picture is the one to show, and a restarted one.
     pub(super) fn follow_qemu(&mut self, wake: Option<calloop::ping::Ping>) {
         if !self.shows_qemu() {
+            return;
+        }
+        if let Some(path) = vmm_frames::socket_in(&self.run_folder, self.route) {
+            if self.vmm_display.as_ref().is_none_or(|vmm| !vmm.alive()) {
+                self.vmm_display = VmmFrames::connect(&path, wake).ok();
+            }
             return;
         }
         let want_dmabuf = self.qemu_dmabuf_allowed && !self.memory_frames;
@@ -92,6 +99,7 @@ impl ScreenSession {
         self.last_cpu_frame = None;
         if std::mem::take(&mut self.booting) && self.route != FrameRoute::QemuDisplay {
             self.qemu_display = None;
+            self.vmm_display = None;
             self.log("frames: the guest's own frames came, so they take over from QEMU's picture");
         }
         Some(slot)
@@ -112,7 +120,10 @@ impl ScreenSession {
         if !self.shows_qemu() {
             return None;
         }
-        self.qemu_display.as_mut().and_then(FrameSource::newest_cpu)
+        self.vmm_display
+            .as_mut()
+            .and_then(FrameSource::newest_cpu)
+            .or_else(|| self.qemu_display.as_mut().and_then(FrameSource::newest_cpu))
     }
 
     /// The guest's pointer, from the source that has one. On a machine with a GPU that is never

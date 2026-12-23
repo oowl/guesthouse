@@ -67,7 +67,7 @@ jobs:
       - name: Build the tests
         run: |
           chown -R tester:tester "$GITHUB_WORKSPACE" /home/tester
-          runuser -u tester -- env HOME=/home/tester cargo test --locked --workspace --no-run
+          runuser -u tester -- env HOME=/home/tester cargo test --locked --workspace --exclude guesthouse-host-mac --no-run
       # A busy loop for each CPU, and twice as many test threads as CPUs, so tests that race show it.
       # Only the loops started here are stopped. The last line says cargo finished: a log without it was
       # cut off by the step's time limit, and its last test binary hung.
@@ -86,7 +86,7 @@ jobs:
           echo "Busy loops ${hogs[*]} on $(nproc) CPUs, $(( $(nproc) * 2 )) test threads."
           set +e
           runuser -u tester -- env HOME=/home/tester RUST_TEST_THREADS="$(( $(nproc) * 2 ))" \
-            cargo test --locked --workspace --no-fail-fast -- --color never 2>&1 | tee /flake/test.log
+            cargo test --locked --workspace --exclude guesthouse-host-mac --no-fail-fast -- --color never 2>&1 | tee /flake/test.log
           code=${PIPESTATUS[0]}
           echo "flake-hunt: cargo test exited with $code" | tee -a /flake/test.log
           echo "::group::What failed in this run"

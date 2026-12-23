@@ -114,12 +114,7 @@ impl Copier {
 }
 
 impl<R: Rm> NvidiaBackend<R> {
-    fn make_copy_channel(
-        &mut self,
-        area: u64,
-        space: SpaceId,
-        _host: &mut dyn HostServices,
-    ) -> Result<CopyChannel, RmError> {
+    fn make_copy_channel(&mut self, area: u64, space: SpaceId) -> Result<CopyChannel, RmError> {
         let place = ChannelPlace {
             ring_address: area,
             ring_entries: RING_ENTRIES,
@@ -145,7 +140,7 @@ impl<R: Rm> NvidiaBackend<R> {
         if self.copier.is_none() {
             let size = AREA_SIZE as u64 + COPY_AREA_EXTRA;
             let area = host.take_gpu_addresses(size, CHANNEL_ADDRESS_ALIGN)?;
-            let channel = self.make_copy_channel(area, space, host).map_err(memory_error)?;
+            let channel = self.make_copy_channel(area, space).map_err(memory_error)?;
             self.copier =
                 Some(Copier { channel, space, area, running: false, retried: false, kinds_said: Vec::new() });
         }
@@ -294,10 +289,7 @@ impl<R: Rm> NvidiaBackend<R> {
     /// the same place. Gives back the kept batches the old one never finished, for the caller to
     /// run again or give up on. The old channel is closed even when the new one can't be made, and
     /// then there is no copier until the next copy makes one.
-    pub(crate) fn replace_copy_channel(
-        &mut self,
-        host: &mut dyn HostServices,
-    ) -> Result<Vec<Vec<u32>>, RmError> {
+    pub(crate) fn replace_copy_channel(&mut self) -> Result<Vec<Vec<u32>>, RmError> {
         let mut copier = self.copier.take().expect("a copy channel to replace");
         let unfinished = copier.channel.take_unfinished();
         if let Some(space) = self.spaces.get(&copier.space)
@@ -305,7 +297,7 @@ impl<R: Rm> NvidiaBackend<R> {
         {
             log::warn!("closing the old copy channel: {error}");
         }
-        let channel = self.make_copy_channel(copier.area, copier.space, host)?;
+        let channel = self.make_copy_channel(copier.area, copier.space)?;
         self.copier = Some(Copier { channel, ..copier });
         Ok(unfinished)
     }
@@ -322,7 +314,7 @@ impl<R: Rm> NvidiaBackend<R> {
         any
     }
 
-    pub(crate) fn poll_copy(&mut self, host: &mut dyn HostServices, now: Instant) -> Option<Status> {
+    pub(crate) fn poll_copy(&mut self, now: Instant) -> Option<Status> {
         if std::mem::take(&mut self.copy_lost) {
             if let Some(copier) = self.copier.as_mut() {
                 copier.running = false;
@@ -347,7 +339,7 @@ impl<R: Rm> NvidiaBackend<R> {
         // the guest's fault limit like work of its own: once for the copy, however it ends.
         self.faults.push_back(copier.space);
         log::warn!("the copy channel stopped answering, so it is being replaced");
-        let unfinished = match self.replace_copy_channel(host) {
+        let unfinished = match self.replace_copy_channel() {
             Ok(unfinished) => unfinished,
             Err(error) => {
                 log::warn!("no new copy channel: {error}");
@@ -653,14 +645,14 @@ pub(crate) mod tests {
 
     pub(crate) const AREA: u64 = 0x800_0000;
 
-    /// Minimal bump allocator serving copy-channel GPU address ranges in tests.
+    /// Stands in for the host: hands out GPU addresses for the copy channel, and nothing else.
     pub(crate) struct AreaOnly(pub(crate) u64);
 
     impl HostServices for AreaOnly {
-        fn take_gpu_addresses(&mut self, size: u64, _: u64) -> Result<u64, BackendError> {
-            let at = self.0;
-            self.0 += size.max(0x100_0000);
-            Ok(at)
+        fn take_gpu_addresses(&mut self, size: u64, _align: u64) -> Result<u64, BackendError> {
+            let start = self.0;
+            self.0 += size.max(16 << 20);
+            Ok(start)
         }
         fn read_at_gpu_address(&self, _: SpaceId, _: u64, _: &mut [u8]) -> Option<usize> {
             None
@@ -697,16 +689,13 @@ pub(crate) mod tests {
         let mut backend = crate::fake_guest::fake_backend(FakeRm::new());
         let range = guesthouse_backend::GpuRange { start: 0x400_0000, end: 0x1_0000_0000 };
         let space = backend.create_address_space(&[range]).unwrap();
-        let copy = SlotCopy { own_space: space, ..slot_copy(None) };
         let mut host = AreaOnly(AREA);
-        assert!(matches!(backend.start_frame_copy(&mut host, &copy), StagingStart::Running));
+        let copy = SlotCopy { own_space: space, ..slot_copy(None) };
+        assert_eq!(backend.start_frame_copy(&mut host, &copy), StagingStart::Running);
         let late = Instant::now() + std::time::Duration::from_secs(10);
-        assert_eq!(backend.poll_copy(&mut host, late), None, "it runs again on a new channel");
+        assert_eq!(backend.poll_copy(late), None, "it runs again on a new channel");
         assert_eq!(backend.take_fault(), Some(space));
-        assert_eq!(
-            backend.poll_copy(&mut host, late + std::time::Duration::from_secs(10)),
-            Some(Status::UNSUCCESSFUL)
-        );
+        assert_eq!(backend.poll_copy(late + std::time::Duration::from_secs(10)), Some(Status::UNSUCCESSFUL));
         assert_eq!(backend.take_fault(), None);
     }
 }

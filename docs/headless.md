@@ -30,6 +30,7 @@ guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--
                        [--remote-desktop on|off] [--ssh on|off]
                        [--set-up-for RECIPE [--yes]] [--lean on|off]
                        [--skip-scanning on|off] [--windows-server-index INDEX]
+                       [--backend native|qemu]
 guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
 guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
 guesthouse-vm install NAME [--no-wait]
@@ -214,6 +215,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `remote-view` | on or off: whether other devices on the network can view the machine through remoteman, a preview. A running machine is shared, or stops being shared, at once. Pairing a device is the app's. [Remote view](remote-view.md) | Windows |
 | `ssh` | on or off | Windows |
 | `vendor-id` | `retry`: a machine kept on Microsoft's vendor ID after starts without its GPU has its card maker's tried again at the next start. Some games will not start on Microsoft's. It counts from the next start. | Windows |
+| `system-drive` | a whole drive of this PC to start from in place of the disk image, by its name under `/dev/disk/by-id` or any path to it, or `none` for the image. Only while it's off. See [Starting from a drive of this PC](#starting-from-a-drive-of-this-pc) | Windows on an NVIDIA card |
 | `backing-files` | the files a disk built by hand on another file is built on, nearest first, with a colon between them, or `none`. See [A disk built on another file](#a-disk-built-on-another-file) | all |
 
 These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
@@ -225,6 +227,47 @@ These are the settings pages' own checks, and a running machine refuses what the
 ## A disk built on another file
 
 The disks Guesthouse makes stand alone. A disk you built on another file yourself, with `qemu-img create -b` or `qemu-img rebase`, starts only once the machine's settings name that file: `set NAME backing-files FILE`, with each file it's built on, nearest first, if there are more. `set` takes them only if they are the files the disk's header names, and records each with its format. A start compares the header with the settings and refuses a disk whose header names anything else, as QEMU writes the disk, header and all. A machine from before this setting names none, so its first start after an update says which file its disk names, and `set` records it. A copy of the machine names the same files.
+
+## Starting from a drive of this PC
+
+A Windows machine on an NVIDIA card can start the Windows that is already on a drive of this PC, the one the PC also starts from by itself. **This has run with a pretend drive only, which had a copy of a virtual machine's Windows on it. It has not run with a PC's own drive yet.** Have a copy of what is on the drive before you try it.
+
+```
+guesthouse-vm set NAME system-drive DRIVE
+guesthouse-vm set NAME system-drive none
+```
+
+DRIVE is the drive's name under `/dev/disk/by-id`, or any path to it. It has to be a whole drive with a GPT partition table, an EFI partition and a Windows on it. A drive this PC runs from, mounts or uses in any other way is refused, and so is one another machine has. `none` goes back to the disk image, which is as it was left. The app has the same as Starts From on the machine's Storage page. `show NAME` names the drive and says what stands against a start from it now.
+
+### Before the first start
+
+`set` prints these steps, with the token for the last one and where this PC keeps it. Start this PC from the drive, and in that Windows:
+
+1. Run `powercfg /hibernate off` as administrator. It turns Fast Startup off too. With either on, Windows can save its session on the drive, and taken up on other hardware that damages what is on the drive. A start looks for a saved session on the drive before the VM has it, but can't see one on a drive that BitLocker locks, so don't leave this step out there.
+2. If BitLocker is on, have its recovery key at hand. The key is in the PC's TPM, which the VM doesn't have, so Windows asks for the recovery key at each start in the VM, and again when a start restarts Windows. Or suspend BitLocker.
+3. Install NVIDIA's driver of the version the machine uses, which `set` names.
+4. Install Guesthouse Tools with this version's setup, and put the token in `C:\ProgramData\Guesthouse\token.txt`. The setup puts in Guesthouse's display driver too, so Windows may have one more screen when it starts the PC itself.
+5. Turn it off with Shut down, and start this PC from its own drive again.
+
+### What a start does to that Windows
+
+It first asks Windows whether hibernation and Fast Startup are off. If either is on, or there is no clear answer, it shuts Windows down again and says what to run. Nothing is put in before that.
+
+Then it looks after what is Guesthouse's own: its folders under `C:\Program Files` and `C:\ProgramData`, its service and tools, and a copy of NVIDIA's driver in `C:\Windows\System32\HostDriverStore`, which only a VM reads. The copy goes in at the first start and again when this PC's driver changes, and Windows restarts once for it. It leaves no scheduled task and nothing for the next boot, as that may be the PC's own.
+
+It puts nothing in System32, SysWOW64, Windows' driver store or NVIDIA's profiles. It compares NVIDIA's files there with the machine's driver, and says which version to install if they differ, as programs may not find the GPU then. Guesthouse's display driver is used if Guesthouse Tools' setup put it in, and a start never adds, updates or removes it. The sign-in, Remote Desktop, SSH, Defender, the firewall and the 50 MB limit on a shared folder's files stay as they are.
+
+Two things to know. The agent adds a word to the name Windows keeps for its basic display, as it does in every guest. And a Windows that takes the PC's clock for local time shows the time in UTC in the VM until it sets its clock from the internet.
+
+A shutdown has ten minutes, as Windows may be in the middle of an update. If Windows took it and is still on after two, the VM's power button asks once more.
+
+### What such a machine doesn't have
+
+Until it's set back to its image, these are refused: snapshots, also the automatic ones, throwaway, `duplicate`, `export`, growing the disk, installing again, recipes, `lean`, `scan-all`, `backing-files`, and `command`, as nothing would hold the drive then. So are the settings that a start would put in Windows: `window-speed`, `dlss`, `remote-desktop`, `ssh`, `vendor-id`, `remote-view` and `app-windows`. Dropping files on its screen and this PC's printers are left out too, as they need a change to its firewall or its printers. Plugins put nothing in Windows. The image, its snapshots and its settings stay as they are.
+
+An import never takes over the drive of another PC, and a [report](reporting.md) leaves the names of your drives out.
+
+A machine set to a drive by 0.20 to 0.22 keeps its setting. Those versions didn't note which partition table the drive has, so choose the drive once more before the next start. `show` prints the command.
 
 ## A snapshot before a risky start
 

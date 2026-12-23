@@ -10,23 +10,28 @@
 //! The tests that need Windows itself, as a file in use or the registry, run only on Windows.
 #![cfg(test)]
 
+mod basic_screen;
 mod ctl_channel;
 mod display_settings;
 mod driver_certificate;
+mod guest_rights;
 mod guest_tools;
 mod helpers;
 mod host_rules;
 mod install_disc;
+mod links;
 mod nv_files;
 mod nv_profiles;
 mod nv_store;
 mod pair_answer;
+mod pc_windows;
 mod plugin_firewall;
 mod plugin_payload;
 mod printers;
 mod release_catalog;
 mod screen;
 mod session;
+mod starts;
 mod take_over;
 
 use std::fs;
@@ -125,6 +130,24 @@ fn guest_script(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../windows").join(name)
 }
 
+/// A script's text with a test's folder in place of each of Windows' own, and the paths in it as this
+/// system writes them.
+fn moved(text: &str, folders: &[(&str, &Path)]) -> String {
+    let mut text = text.to_owned();
+    for (windows, ours) in folders {
+        let mut parts = text.split(windows);
+        let mut done = parts.next().unwrap_or("").to_owned();
+        for part in parts {
+            // The rest of the path, up to its string's end.
+            let end = part.find(['\'', '"']).unwrap_or(0);
+            let rest = if cfg!(windows) { part[..end].to_owned() } else { part[..end].replace('\\', "/") };
+            done += &format!("{}{rest}{}", ours.display(), &part[end..]);
+        }
+        text = done;
+    }
+    text
+}
+
 /// PowerShell that loads these functions, and nothing else, from the script at `script`, as a script
 /// that runs Windows' own commands at its end can't be run whole in a test.
 fn functions_from(script: &Path, functions: &[&str]) -> String {
@@ -155,8 +178,10 @@ impl Scratch {
         Self(folder)
     }
 
+    /// What is in it by this name, which has `/` between its parts. The path has this system's own, as the
+    /// scripts say it.
     fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        name.split('/').fold(self.0.clone(), |path, part| path.join(part))
     }
 }
 

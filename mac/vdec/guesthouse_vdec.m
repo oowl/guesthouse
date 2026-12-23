@@ -35,9 +35,11 @@ struct vdec_timing {
 };
 #endif
 
+#include "vdec_av1.h"
 #include "vdec_mach_proto.h"
 #include "vdec_parameters.h"
 #include "vdec_proto.h"
+#include "vdec_vp9.h"
 #if __has_include("kosm_bus_proto.h")
 #include "kosm_bus_proto.h"
 #else
@@ -62,7 +64,15 @@ struct vdec_transport {
 	size_t rx_size;
 	int kick_rx_fd;
 	int irq_tx_fd;
+	bool guest_tells;  /* the guest's driver says whether a program has the port open */
+	/* The last bytes read, for a program's OPEN among them (next_open). */
+	uint8_t last[sizeof(struct vdec_msg_hdr) + VDEC_MAX_HEADER];
+	size_t nlast;
 };
+
+/* How long the rest of a message may stay away before next_open() looks at what came. Nothing is
+ * given up for the time alone. */
+#define QUIET_MS 200
 
 #define MAX_SESSIONS 16
 #define MAX_PAYLOAD VDEC_MAX_AU
@@ -117,16 +127,23 @@ struct vdec_session {
 	bool backpressure; /* pvg-host surface table is full; guest must FREE_SURFACE */
 	struct vdec_transport *io;
 	int send_err;
+	int dec_err; /* VideoToolbox had no picture for the unit */
+	bool unseen; /* the frame being decoded is not its unit's last: its picture is dropped */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
 	 * won't precede the next queued picture. Use the SPS reorder depth. */
 	bool display_order;
 	bool lz4, prefer_raw;
 	bool iosurface;  /* zero-copy IOSurface Mach handoff to pvg-host */
-	bool ten_bit;    /* request P010 ('x420') output for HEVC Main10 */
+	bool ten_bit;    /* request P010 ('x420') output for a stream of 10 bits (not H.264) */
 	uint64_t frame_count, nv12_bytes, payload_bytes;
 	uint32_t reorder;
 	struct h264_order order;
+	struct vp9_format vp9; /* what `dec` was made for */
+	uint8_t vp9_have;      /* the reference slots that hold a picture */
+	uint8_t av1_sequence[AV1_MAX_SEQUENCE]; /* the header `dec` was made for */
+	size_t av1_sequence_len;
+	uint8_t av1_have;      /* as vp9_have */
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
 	struct vdec_exported exported[VDEC_MACH_MAX_SLOTS];
@@ -194,61 +211,87 @@ static bool shm_send_irq(int fd) {
 	}
 }
 
-static bool shm_poll_wait(struct vdec_transport *io) {
+enum shm_wake { SHM_LOST, SHM_KICK, SHM_QUIET };
+
+/* Until the guest rings, or for timeout_ms (-1: for as long as it takes). */
+static enum shm_wake shm_poll_wait(struct vdec_transport *io, int timeout_ms) {
 	struct pollfd pfds[2] = {
 		{ .fd = io->kick_rx_fd, .events = POLLIN, .revents = 0 },
 		{ .fd = io->sock_fd, .events = POLLIN, .revents = 0 },
 	};
 	for (;;) {
-		int rc = poll(pfds, 2, -1);
+		int rc = poll(pfds, 2, timeout_ms);
 		if (rc < 0) {
 			if (errno == EINTR) continue;
-			return false;
+			return SHM_LOST;
 		}
+		if (rc == 0) return SHM_QUIET;
 		if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL))
-			return false;
+			return SHM_LOST;
 		if (pfds[1].revents & POLLIN) {
 			uint8_t tmp;
 			ssize_t n = recv(io->sock_fd, &tmp, 1, MSG_DONTWAIT);
 			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-				return false;
+				return SHM_LOST;
 		}
 		if (pfds[0].revents & POLLIN) {
 			shm_drain_kick(io->kick_rx_fd);
-			return true;
+			return SHM_KICK;
 		}
 		if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
-			return false;
+			return SHM_LOST;
 	}
 }
 
-static bool shm_read_all(struct vdec_transport *io, void *buf, size_t len) {
+/* How a read ended. */
+enum vdec_read {
+	READ_OK,
+	READ_LOST,   /* the connection is over */
+	READ_QUIET,  /* nothing came for QUIET_MS */
+	READ_LEFT,   /* the program that began the message closed the port */
+	READ_NEXT,   /* it is gone, and what came last is another one's OPEN */
+};
+
+/* The guest's driver sets this word when a program opens the port and clears it when the program is
+ * gone, after its last byte, and rings both times. One that never sets it does not tell. */
+static bool shm_guest_left(struct vdec_transport *io) {
+	const uint32_t *open = (const uint32_t *)(io->tx->svc_state + KOSM_STREAM_STATE_GUEST_CONN_OFF);
+	if (__atomic_load_n(open, __ATOMIC_ACQUIRE) != 0) {
+		io->guest_tells = true;
+		return false;
+	}
+	return io->guest_tells;
+}
+
+/* Some bytes, at most len, once there are any. `inside`: a message has begun. */
+static enum vdec_read shm_read_some(struct vdec_transport *io, void *buf, size_t len, bool inside, int timeout_ms,
+				    size_t *got) {
 	uint8_t *dst = buf;
-	size_t rem = len;
 	struct kosm_ring_hdr *tx = io->tx;
 	const uint8_t *ring = io->tx_data;
 	const size_t cap = io->tx_size;
 	const size_t mask = cap - 1;
 
-	while (rem > 0) {
+	for (;;) {
 		uint64_t tail = __atomic_load_n(&tx->tail, __ATOMIC_RELAXED);
 		uint64_t head = __atomic_load_n(&tx->head, __ATOMIC_ACQUIRE);
 		uint64_t avail = head - tail;
-		if (avail > cap) return false;
+		if (avail > cap) return READ_LOST;
 		if (avail == 0) {
+			enum shm_wake wake = SHM_KICK;
 			__atomic_store_n(&tx->cons_sleeping, 1u, __ATOMIC_RELAXED);
 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			/* First whether the program is there, then whether it wrote something more. */
+			const bool left = shm_guest_left(io);
 			head = __atomic_load_n(&tx->head, __ATOMIC_ACQUIRE);
-			if (head == tail) {
-				if (!shm_poll_wait(io)) {
-					__atomic_store_n(&tx->cons_sleeping, 0u, __ATOMIC_RELEASE);
-					return false;
-				}
-			}
+			if (head == tail && !(left && inside)) wake = shm_poll_wait(io, timeout_ms);
 			__atomic_store_n(&tx->cons_sleeping, 0u, __ATOMIC_RELEASE);
+			if (head == tail && left && inside) return READ_LEFT;
+			if (wake == SHM_LOST) return READ_LOST;
+			if (wake == SHM_QUIET) return READ_QUIET;
 			continue;
 		}
-		size_t take = rem < avail ? rem : (size_t)avail;
+		size_t take = len < avail ? len : (size_t)avail;
 		size_t pos = (size_t)tail & mask;
 		size_t first = cap - pos;
 		if (first > take) first = take;
@@ -259,12 +302,11 @@ static bool shm_read_all(struct vdec_transport *io, void *buf, size_t len) {
 		__atomic_store_n(&tx->tail, tail, __ATOMIC_RELEASE);
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&tx->prod_sleeping, __ATOMIC_ACQUIRE) != 0) {
-			if (!shm_send_irq(io->irq_tx_fd)) return false;
+			if (!shm_send_irq(io->irq_tx_fd)) return READ_LOST;
 		}
-		dst += take;
-		rem -= take;
+		*got = take;
+		return READ_OK;
 	}
-	return true;
 }
 
 static bool shm_write_all(struct vdec_transport *io, const void *buf, size_t len) {
@@ -297,7 +339,7 @@ static bool shm_write_all(struct vdec_transport *io, const void *buf, size_t len
 						return false;
 					}
 				}
-				if (!shm_poll_wait(io)) {
+				if (shm_poll_wait(io, -1) == SHM_LOST) {
 					__atomic_store_n(&rx->prod_sleeping, 0u, __ATOMIC_RELEASE);
 					return false;
 				}
@@ -474,28 +516,125 @@ static bool write_all(struct vdec_transport *io, const void *buf, size_t len) {
 	return true;
 }
 
-static bool read_all(struct vdec_transport *io, void *buf, size_t len) {
-	if (io->use_shm) return shm_read_all(io, buf, len);
-	uint8_t *p = buf;
+static enum vdec_read sock_read_some(struct vdec_transport *io, void *buf, size_t len, int timeout_ms,
+				     size_t *got) {
 	if (io->preread_pos < io->preread_len) {
 		size_t avail = io->preread_len - io->preread_pos;
-		size_t take = len < avail ? len : avail;
-		memcpy(p, io->preread + io->preread_pos, take);
-		io->preread_pos += take;
-		p += take;
-		len -= take;
+		*got = len < avail ? len : avail;
+		memcpy(buf, io->preread + io->preread_pos, *got);
+		io->preread_pos += *got;
+		return READ_OK;
 	}
-	while (len > 0) {
-		ssize_t n = read(io->sock_fd, p, len);
-		if (n == 0) return false;
-		if (n < 0) {
-			if (errno == EINTR) continue;
-			return false;
+	for (;;) {
+		struct pollfd p = { .fd = io->sock_fd, .events = POLLIN };
+		int rc = poll(&p, 1, timeout_ms);
+		if (rc == 0) return READ_QUIET;
+		ssize_t n = rc < 0 ? rc : read(io->sock_fd, buf, len);
+		if (n > 0) {
+			*got = (size_t)n;
+			return READ_OK;
 		}
-		p += n;
-		len -= (size_t)n;
+		if (n == 0 || errno != EINTR) return READ_LOST;
 	}
-	return true;
+}
+
+static void last_put(struct vdec_transport *io, const uint8_t *p, size_t n) {
+	const size_t room = sizeof(io->last);
+	if (n > room) {
+		p += n - room;
+		n = room;
+	}
+	const size_t keep = io->nlast < room - n ? io->nlast : room - n;
+	memmove(io->last, io->last + io->nlast - keep, keep);
+	memcpy(io->last + keep, p, n);
+	io->nlast = keep + n;
+}
+
+/* Where in io->last an OPEN begins that is the last thing that came; nlast if none does. The guest's
+ * port has one owner at a time. One that ends in the middle of a message leaves it short, and the
+ * next owner's OPEN, which says RESET and waits for its answer, is taken for the rest of it. */
+static size_t next_open(const struct vdec_transport *io) {
+	struct vdec_msg_hdr hdr;
+	for (size_t at = 0; at + sizeof(hdr) <= io->nlast; at++) {
+		memcpy(&hdr, io->last + at, sizeof(hdr));
+		if (hdr.magic == VDEC_MAGIC && hdr.cmd == VDEC_CMD_OPEN && (hdr.session_id & VDEC_OPEN_RESET) &&
+		    hdr.payload_len == io->nlast - at - sizeof(hdr))
+			return at;
+	}
+	return io->nlast;
+}
+
+/* All of a message, or of the part of it that buf is. A guest may be slow, and it or the Mac may have
+ * slept: that a message stays short means nothing by itself. */
+static enum vdec_read read_all(struct vdec_transport *io, void *buf, size_t len, bool inside) {
+	uint8_t *p = buf;
+	int timeout_ms = QUIET_MS;
+	while (len > 0) {
+		size_t n = 0;
+		const int wait_ms = inside ? timeout_ms : -1;
+		enum vdec_read end = io->use_shm ? shm_read_some(io, p, len, inside, wait_ms, &n)
+						 : sock_read_some(io, p, len, wait_ms, &n);
+		if (end == READ_QUIET) {
+			if (next_open(io) < io->nlast) return READ_NEXT;
+			timeout_ms = -1; /* once is enough, until more comes */
+			continue;
+		}
+		if (end != READ_OK) return end;
+		last_put(io, p, n);
+		p += n;
+		len -= n;
+		inside = true;
+		timeout_ms = QUIET_MS;
+	}
+	return READ_OK;
+}
+
+/* What came is no message. It may be an OPEN, or the end of one, whose beginning completed a header or
+ * a message that a program left short: that OPEN is still in io->last once all of it is there. */
+static enum vdec_read find_step(struct vdec_transport *io) {
+	uint8_t more[64];
+	for (size_t left = sizeof(io->last); left > 0;) {
+		size_t n = 0;
+		enum vdec_read end = io->use_shm ? shm_read_some(io, more, sizeof(more), true, QUIET_MS, &n)
+						 : sock_read_some(io, more, sizeof(more), QUIET_MS, &n);
+		if (end == READ_QUIET) return next_open(io) < io->nlast ? READ_NEXT : READ_LOST;
+		if (end != READ_OK) return end;
+		last_put(io, more, n);
+		left -= n < left ? n : left;
+	}
+	return READ_LOST;
+}
+
+/* The next message, its payload in memory of its own. */
+static enum vdec_read read_message(struct vdec_transport *io, struct vdec_msg_hdr *hdr, uint8_t **payload) {
+	*payload = NULL;
+	enum vdec_read end = read_all(io, hdr, sizeof(*hdr), false);
+	if (end == READ_OK &&
+	    (hdr->magic != VDEC_MAGIC || hdr->cmd == VDEC_MAGIC || hdr->payload_len > MAX_PAYLOAD))
+		end = find_step(io);
+	if (end == READ_OK) {
+		if (hdr->payload_len == 0) return READ_OK;
+		*payload = malloc(hdr->payload_len);
+		if (!*payload) return READ_LOST;
+		end = read_all(io, *payload, hdr->payload_len, true);
+		if (end == READ_OK) return READ_OK;
+		free(*payload);
+		*payload = NULL;
+	}
+	if (end == READ_NEXT) {
+		const size_t at = next_open(io);
+		memcpy(hdr, io->last + at, sizeof(*hdr));
+		if (hdr->payload_len > 0) {
+			*payload = malloc(hdr->payload_len);
+			if (!*payload) return READ_LOST;
+			memcpy(*payload, io->last + at + sizeof(*hdr), hdr->payload_len);
+		}
+	}
+	if (end == READ_NEXT || end == READ_LEFT) {
+		io->nlast = 0;
+		if (log_line()) fprintf(stderr, "guesthouse-vdec: a program ended in the middle of a message\n");
+	}
+	return end;
 }
 
 static bool send_hdr(struct vdec_transport *io, uint32_t cmd, uint32_t sid, uint32_t payload_len,
@@ -530,16 +669,14 @@ static void handle_client(int fd) {
 
 	for (;;) {
 		struct vdec_msg_hdr hdr;
-		if (!read_all(&io, &hdr, sizeof(hdr))) break;
-		if (hdr.magic != VDEC_MAGIC || hdr.payload_len > MAX_PAYLOAD) break;
-
-		uint8_t *payload = NULL;
-		if (hdr.payload_len > 0) {
-			payload = malloc(hdr.payload_len);
-			if (!payload || !read_all(&io, payload, hdr.payload_len)) {
-				free(payload);
-				break;
-			}
+		uint8_t *payload;
+		const enum vdec_read end = read_message(&io, &hdr, &payload);
+		if (end == READ_LOST) break;
+		if (end == READ_LEFT) {
+			/* Nobody is left to use them, and an older guest does not say RESET. */
+			for (int i = 0; i < MAX_SESSIONS; i++)
+				if (sessions[i].active) session_destroy(&sessions[i]);
+			continue;
 		}
 		uint64_t pts = ((uint64_t)hdr.pts_hi << 32) | hdr.pts_lo;
 
@@ -558,7 +695,7 @@ static void handle_client(int fd) {
 			for (int i = 0; i < MAX_SESSIONS; i++) {
 				if (!sessions[i].active) { slot = &sessions[i]; break; }
 			}
-			if (!slot || (hdr.extra != VDEC_CODEC_H264 && hdr.extra != VDEC_CODEC_HEVC)) {
+			if (!slot || !codec_known(hdr.extra)) {
 				send_hdr(&io, VDEC_RSP_ERR, 0, 0, 0, 0, 0, 1);
 				free(payload);
 				continue;
@@ -576,11 +713,11 @@ static void handle_client(int fd) {
 			if ((hdr.session_id & VDEC_OPEN_IOSURFACE) != 0 && mach_connect(false)) {
 				slot->iosurface = true;
 				slot->lz4 = false; /* zero-copy IOSurface mode never sends raw/LZ4 frames */
-				if ((hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec == VDEC_CODEC_HEVC)
+				if ((hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec != VDEC_CODEC_H264)
 					slot->ten_bit = true;
 			}
 			slot->logged_reorder = UINT32_MAX;
-			if (payload && hdr.payload_len > 0) {
+			if (payload && hdr.payload_len > 0 && codec_has_parameter_sets(slot->codec)) {
 				parse_and_decode(slot, payload, hdr.payload_len, 0, false);
 				ensure_decoder(slot);
 			}
@@ -602,7 +739,7 @@ static void handle_client(int fd) {
 				s->backpressure = false;
 				s->prefer_raw = (hdr.w & VDEC_DECODE_RAW) != 0;
 				bool ok = payload && hdr.payload_len > 0
-					  ? parse_and_decode(s, payload, hdr.payload_len, pts, true)
+					  ? decode_unit(s, payload, hdr.payload_len, pts)
 					  : true;
 				if (!ok || s->send_err) {
 					uint32_t code = s->backpressure ? VDEC_ERR_BACKPRESSURE
@@ -653,7 +790,8 @@ static void handle_client(int fd) {
 						send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
 					} else {
 						uint32_t extra = ((uint32_t)rbytes & 0xffffu) |
-								 (((uint32_t)rbytes & 0xffffu) << 16);
+								 (((uint32_t)(rbytes + (pw & 1) * (rbytes / pw)) & 0xffffu)
+								  << 16);
 						bool ok = send_hdr(&io, VDEC_RSP_FRAME, s->id, (uint32_t)pbytes,
 								   (uint64_t)found->pts, (uint32_t)pw, (uint32_t)ph,
 								   extra) &&

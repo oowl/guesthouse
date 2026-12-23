@@ -8,9 +8,11 @@
 //! Supports clean disconnect detection and crash-restart reconnection.
 
 use crate::HostCallbacks;
+use crate::os_poll::Poller;
 use crate::shm::{
-    Kqueue, PipePair, ShmRegion, UnixStreamListener, bump_private_epoch, drain_pipe_fd, write_wake_byte,
+    Doorbell, PipePair, ShmRegion, UnixStreamListener, bump_private_epoch, drain_pipe_fd, write_wake_byte,
 };
+use crate::worker::ServiceWorker;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_VDEC_SIZE, KOSM_BUS_MSIX_STREAM_VDEC, KOSM_BUS_RING_F_GUEST_TO_HOST,
     KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
@@ -27,7 +29,6 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread::{self, JoinHandle};
 
 const TAG_STOP: usize = 1;
 const TAG_LISTENER: usize = 2;
@@ -46,23 +47,33 @@ struct ActiveVdecClient {
 }
 
 pub struct VdecBridge {
+    worker: ServiceWorker,
     shm: Arc<ShmRegion>,
-    /// Immutable host-internal doorbell pipe exposed via `kick_write_fd()`.
+    /// Immutable host-internal doorbell exposed via `kick_write_fd()`.
     /// `vdec_ctl_loop` relays wakes exclusively to the currently active client's fresh `kick_tx`.
-    doorbell_pipe: Arc<PipePair>,
+    doorbell_pipe: Arc<Doorbell>,
     epoch: Arc<AtomicU32>,
-    stop_pipe: Arc<PipePair>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl VdecBridge {
-    pub fn start(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
+    pub(crate) fn prepare(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
         // SAFETY: `geteuid` is always safe to call.
         let my_uid = unsafe { libc::geteuid() };
-        Self::start_with_expected_uid(run_dir, callbacks, my_uid)
+        Self::prepare_with_expected_uid(run_dir, callbacks, my_uid)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with_expected_uid(
+        run_dir: &Path,
+        callbacks: Arc<HostCallbacks>,
+        expected_peer_uid: libc::uid_t,
+    ) -> io::Result<Self> {
+        let bridge = Self::prepare_with_expected_uid(run_dir, callbacks, expected_peer_uid)?;
+        bridge.start_workers()?;
+        Ok(bridge)
+    }
+
+    fn prepare_with_expected_uid(
         run_dir: &Path,
         callbacks: Arc<HostCallbacks>,
         expected_peer_uid: libc::uid_t,
@@ -72,7 +83,7 @@ impl VdecBridge {
             "kosm-vdec",
             KOSM_BUS_BAR4_VDEC_SIZE as usize,
         )?);
-        let doorbell_pipe = Arc::new(PipePair::new()?);
+        let doorbell_pipe = Arc::new(Doorbell::new()?);
         let epoch = Arc::new(AtomicU32::new(1));
         let stop_pipe = Arc::new(PipePair::new()?);
 
@@ -86,7 +97,7 @@ impl VdecBridge {
             expected_peer_uid,
         )?;
 
-        let kq = Kqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
         kq.add_read(doorbell_pipe.read_fd(), TAG_DOORBELL)?;
@@ -95,11 +106,15 @@ impl VdecBridge {
         let worker_db = Arc::clone(&doorbell_pipe);
         let worker_epoch = Arc::clone(&epoch);
         let worker_stop = Arc::clone(&stop_pipe);
-        let worker = thread::Builder::new().name("kosm-vdec-ctl".to_owned()).spawn(move || {
+        let worker = ServiceWorker::new("kosm-vdec-ctl", stop_pipe, move || {
             vdec_ctl_loop(kq, listener, worker_db, worker_epoch, worker_stop, worker_shm, callbacks);
-        })?;
+        });
 
-        Ok(Self { shm, doorbell_pipe, epoch, stop_pipe, worker: Some(worker) })
+        Ok(Self { shm, doorbell_pipe, epoch, worker })
+    }
+
+    pub(crate) fn start_workers(&self) -> io::Result<()> {
+        self.worker.start()
     }
 
     #[inline]
@@ -112,7 +127,7 @@ impl VdecBridge {
         self.shm.as_raw_fd()
     }
 
-    /// Write end of the VDEC doorbell pipe (kicked by Doorbell Page 4 queues 6 & 7).
+    /// VDEC doorbell descriptor (kicked by Doorbell Page 4 queues 6 & 7).
     #[inline]
     pub fn kick_write_fd(&self) -> RawFd {
         self.doorbell_pipe.write_fd()
@@ -143,11 +158,6 @@ impl Drop for VdecBridge {
         rx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, 0, Ordering::Release);
         tx.magic.store(0, Ordering::Release);
         rx.magic.store(0, Ordering::Release);
-
-        self.stop_pipe.kick();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -229,7 +239,7 @@ fn set_vdec_host_conn(shm: &ShmRegion, epoch: &AtomicU32, connected: bool, callb
     callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_STREAM_VDEC));
 }
 
-fn teardown_active_client(kq: &Kqueue, active_client: &mut Option<ActiveVdecClient>) -> bool {
+fn teardown_active_client(kq: &Poller, active_client: &mut Option<ActiveVdecClient>) -> bool {
     if let Some(old) = active_client.take() {
         kq.delete_read(old.sock.as_raw_fd());
         if let Some(ref irq_rx) = old.irq_rx {
@@ -259,7 +269,7 @@ fn send_vdec_hello(sock_fd: RawFd, fds: [RawFd; KOSM_VDEC_SHM_NUM_FDS]) -> io::R
     };
 
     let fd_bytes = (fds.len() * size_of::<libc::c_int>()) as libc::c_uint;
-    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure arithmetic helpers on macOS.
+    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure arithmetic helpers.
     let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
     // SAFETY: pure length computation for `fd_bytes`.
     let cmsg_len = unsafe { libc::CMSG_LEN(fd_bytes) } as libc::socklen_t;
@@ -274,7 +284,7 @@ fn send_vdec_hello(sock_fd: RawFd, fds: [RawFd; KOSM_VDEC_SHM_NUM_FDS]) -> io::R
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.0.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as libc::socklen_t;
+    msg.msg_controllen = cmsg_space as _;
 
     // SAFETY: `msg_control` is 8-byte aligned and at least `CMSG_SPACE(fd_bytes)` bytes long.
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -285,14 +295,14 @@ fn send_vdec_hello(sock_fd: RawFd, fds: [RawFd; KOSM_VDEC_SHM_NUM_FDS]) -> io::R
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = cmsg_len;
+        (*cmsg).cmsg_len = cmsg_len as _;
         let data = libc::CMSG_DATA(cmsg);
         std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), data, fd_bytes as usize);
     }
 
     loop {
         // SAFETY: `msg` references live `hello` and `ctrl` buffers on the stack.
-        let n = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+        let n = unsafe { libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS) };
         if n == size_of::<KosmVdecShmHello>() as isize {
             return Ok(());
         }
@@ -332,26 +342,26 @@ fn check_client_disconnected(fd: RawFd) -> bool {
 }
 
 fn vdec_ctl_loop(
-    kq: Kqueue,
+    kq: Poller,
     listener: UnixStreamListener,
-    doorbell_pipe: Arc<PipePair>,
+    doorbell_pipe: Arc<Doorbell>,
     epoch: Arc<AtomicU32>,
     stop_pipe: Arc<PipePair>,
     shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
 ) {
-    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 8];
+    let mut events = [crate::os_poll::Event::default(); 8];
     let mut active_client: Option<ActiveVdecClient> = None;
     let rx_hdr = shm.ring_hdr_at(KOSM_STREAM_VDEC_RX_OFFSET as usize);
     let mut cons_irqs = 0u64;
 
-    while let Ok(n) = kq.wait(&mut events) {
+    while let Ok(n) = kq.wait(&mut events, None) {
         let mut should_stop = false;
         let mut irq_ready = false;
         let mut doorbell_ready = false;
 
         for ev in &events[..n] {
-            match ev.udata as usize {
+            match ev.tag {
                 TAG_STOP => {
                     stop_pipe.drain();
                     should_stop = true;
@@ -371,7 +381,7 @@ fn vdec_ctl_loop(
                         if any {
                             irq_ready = true;
                         }
-                        if eof || (ev.flags & libc::EV_EOF) != 0 {
+                        if eof || ev.eof {
                             kq.delete_read(fd);
                             client.irq_rx = None;
                         }
@@ -415,7 +425,7 @@ fn vdec_ctl_loop(
                         .is_some_and(|c| c.sock.as_raw_fd() as libc::uintptr_t == ev.ident);
                     if is_current {
                         let fd = active_client.as_ref().expect("checked").sock.as_raw_fd();
-                        if check_client_disconnected(fd) || (ev.flags & libc::EV_EOF) != 0 {
+                        if check_client_disconnected(fd) || ev.eof {
                             teardown_active_client(&kq, &mut active_client);
                             set_vdec_host_conn(&shm, &epoch, false, &callbacks);
                         }

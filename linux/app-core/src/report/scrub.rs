@@ -23,6 +23,7 @@ const MAC_MARK: &str = "<mac>";
 const EMAIL_MARK: &str = "<email>";
 const ADDRESS_MARK: &str = "<ip>";
 const GUEST_USER_MARK: &str = "<guest-user>";
+const DRIVE_MARK: &str = "<drive>";
 /// Addresses that are the app's own constants or mean no address: the loopback, "any", and the guest's
 /// own network's.
 const KEPT_ADDRESSES: [&str; 5] = ["127.", "0.0.0.0", "10.0.2.", "::1", "::"];
@@ -131,6 +132,18 @@ impl Scrubber {
         let plain = COMMON_ACCOUNTS.iter().any(|common| common.eq_ignore_ascii_case(account));
         if account.len() >= SHORTEST_BARE_NAME && !plain {
             push_rule(&mut self.rules, &format!(r"(?i)\b{}\b", regex::escape(account)), GUEST_USER_MARK);
+        }
+        self
+    }
+
+    /// Takes out the names of this PC's drives under `/dev/disk/by-id`, which end in a serial number. A
+    /// partition's name keeps the part with its number.
+    pub fn with_drives(mut self, names: &[String]) -> Self {
+        let mut names: Vec<&String> = names.iter().filter(|name| name.len() >= SHORTEST_BARE_NAME).collect();
+        // The longest first, as the name of one can be the start of another's.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        for name in names {
+            push_rule(&mut self.rules, &regex::escape(name), DRIVE_MARK);
         }
         self
     }
@@ -401,6 +414,17 @@ mod tests {
         let scrubber = with_machines();
         assert_eq!(scrubber.scrub("w11"), scrubber.scrub("w11"));
         assert_eq!(scrubber.scrub_machines("my quillon-games won't start"), "my <machine> won't start");
+    }
+
+    #[test]
+    fn a_drives_name_goes_wherever_it_stands_and_leaves_its_partitions_number() {
+        let names = ["nvme-Lab_SSD_S1".to_owned(), "nvme-Lab_SSD_S1_2".to_owned()];
+        assert_eq!(
+            scrubber()
+                .with_drives(&names)
+                .scrub("/dev/disk/by-id/nvme-Lab_SSD_S1-part3 is mounted, and \"nvme-Lab_SSD_S1_2\" is not"),
+            "/dev/disk/by-id/<drive>-part3 is mounted, and \"<drive>\" is not"
+        );
     }
 
     #[test]

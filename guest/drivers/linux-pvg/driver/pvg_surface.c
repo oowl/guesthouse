@@ -141,6 +141,8 @@ void pvg_surface_release(struct pvg_surface *surface)
 {
 	if (surface->vaddr)
 		vunmap(surface->vaddr);
+	if (surface->table_pages)
+		pvg_free_pages(surface->table_pages, surface->table_bytes);
 	pvg_surface_free_pages(surface);
 	kfree(surface);
 }

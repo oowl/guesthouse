@@ -28,7 +28,11 @@ public static extern bool SetupDiSetClassRegistryPropertyW(ref Guid guid, uint p
         $buffer, $buffer.Length, [ref]$size, $null, [IntPtr]::Zero)
     if (!$read) {
         $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        if ($errorCode -in 2,13) { return }
+        # Nothing to undo: Windows has no such class, or the class has no policy of its own.
+        # The last is SetupAPI's own code, from setupapi.h, for a class without a registry key.
+        $ERROR_FILE_NOT_FOUND = 2; $ERROR_INVALID_DATA = 13
+        $ERROR_KEY_DOES_NOT_EXIST = 0xE0000204
+        if ($errorCode -in $ERROR_FILE_NOT_FOUND,$ERROR_INVALID_DATA,$ERROR_KEY_DOES_NOT_EXIST) { return }
         throw "Cannot read VirtIO class security ($errorCode)"
     }
     $descriptor = New-Object Security.AccessControl.RawSecurityDescriptor $buffer, 0

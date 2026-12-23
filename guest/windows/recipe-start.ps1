@@ -1,41 +1,58 @@
-# Sent by the host through the agent, which runs as SYSTEM. The host puts $data and $runner, both in
-# Base64, first: the recipe's steps as JSON, and recipe-run.ps1. winget belongs to a user, so the steps
-# run in a task of their own as the account signed in at the console, or with nobody there by Remote
-# Desktop, which Windows names, with that account's full rights, as installs need them. This returns
-# at once, which leaves the agent free for everything else the host asks while they do.
-. 'C:\Program Files\Guesthouse\session.ps1'
-$user = Get-SessionUser
-if (-not $user) { 'nobody is logged in'; return }
-$folder = 'C:\ProgramData\Guesthouse\recipe'
-$runnerFile = 'C:\Program Files\Guesthouse\recipe-run.ps1'
-# The steps write their status, their process number and each script step in a folder of the
-# account's own, in its profile, as the account may not write in Guesthouse's folders. SYSTEM makes
-# nothing there and takes nothing away: it only reads. Each run has a folder of its own, named in
-# work.txt, so the status of an earlier run is never read as this one's.
-$sid = (New-Object System.Security.Principal.NTAccount $user).Translate([System.Security.Principal.SecurityIdentifier]).Value
-$profileFolder = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ea 0).ProfileImagePath
-if (-not $profileFolder) { "$user has no profile"; return }
-$work = Join-Path $profileFolder ('AppData\Local\Guesthouse\recipe\' + [guid]::NewGuid().ToString('N'))
-Stop-ScheduledTask -TaskName gpupv-recipe -ea 0
-# The task runs conhost, and stopping it leaves the runner's PowerShell going. An earlier run is
-# ended by the process it wrote down, with all it started, and only if that process is the runner:
-# the number may since belong to another program.
-$earlierWork = Get-Content -LiteralPath "$folder\work.txt" -ea 0 | Select-Object -First 1
-$earlier = if ($earlierWork) { Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid') -ea 0 | Select-Object -First 1 }
-if ("$earlier" -match '\A\d+\z') {
-    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $earlier" -ea 0
-    if ($process -and $process.CommandLine -like "*-File `"$runnerFile`"*") {
-        & taskkill.exe /PID $earlier /T /F | Out-Null
+# Sent by the host through the agent, with $data, a recipe's steps as JSON, and $runner, recipe-run.ps1,
+# set above it, both in Base64. Starts the steps in a task as the account that is signed in and says
+# "started": they take longer than the agent waits, and winget is a program of the user's.
+#
+# The account writes only in its own profile, where this makes, deletes and allows nothing. What SYSTEM
+# leaves for the steps is in folders that only SYSTEM and administrators can change.
+& {
+    . 'C:\Program Files\Guesthouse\session.ps1'
+    $task = 'gpupv-recipe'
+    $runnerFile = 'C:\Program Files\Guesthouse\recipe-run.ps1'
+    $folder = 'C:\ProgramData\Guesthouse\recipe'
+    $workFile = Join-Path $folder 'work.txt'
+
+    $account = Get-SessionUser
+    if (-not $account) { 'nobody is logged in'; return }
+    # By the account's number, as its profile's folder can have another name.
+    $sid = try { ([Security.Principal.NTAccount]$account).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $null }
+    $profiles = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $profileFolder = if ($sid) {
+        (Get-ItemProperty -LiteralPath "$profiles\$sid" -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
+    }
+    if (-not $profileFolder) { "no profile folder for $account"; return }
+    $work = Join-Path $profileFolder ('AppData\Local\Guesthouse\recipe\' + [guid]::NewGuid().ToString('N'))
+
+    # An earlier run goes with all it started. The number it left can be another program's by now, so
+    # only a process that runs the runner is ended.
+    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    $earlierWork = Get-Content -LiteralPath $workFile -TotalCount 1 -ErrorAction SilentlyContinue
+    $earlier = if ($earlierWork) { Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid') -TotalCount 1 -ErrorAction SilentlyContinue }
+    if ("$earlier" -match '\A[0-9]{1,10}\z') {
+        $running = Get-CimInstance Win32_Process -Filter "ProcessId = $earlier" -ErrorAction SilentlyContinue
+        if ($running.CommandLine -like "*-File `"$runnerFile`"*") {
+            # What a program writes to its error stream must not stop this.
+            $ErrorActionPreference = 'Continue'
+            & taskkill.exe /PID $earlier /T /F 2>$null | Out-Null
+        }
+    }
+
+    $ErrorActionPreference = 'Stop'
+    try {
+        [void][IO.Directory]::CreateDirectory($folder)
+        Remove-Item "$folder\*" -Recurse -Force
+        [IO.File]::WriteAllBytes((Join-Path $folder 'data.json'), [Convert]::FromBase64String($data))
+        [IO.File]::WriteAllBytes($runnerFile, [Convert]::FromBase64String($runner))
+        # With UTF-8's mark, or the host's Get-Content would read an account's name in the local code page.
+        [IO.File]::WriteAllText($workFile, "$work`r`n", (New-Object Text.UTF8Encoding($true)))
+
+        # Under conhost with no window, as Windows Terminal shows one whatever PowerShell is told.
+        $action = New-ScheduledTaskAction -Execute conhost.exe -Argument ('--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $runnerFile + '" -Work "' + $work + '"')
+        $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $task
+        'started'
+    } catch {
+        "the steps' task could not be made: $($_.Exception.Message)"
     }
 }
-New-Item -ItemType Directory -Force $folder | Out-Null
-Remove-Item "$folder\*" -Force -Recurse -ea 0
-[IO.File]::WriteAllBytes("$folder\data.json", [Convert]::FromBase64String($data))
-[IO.File]::WriteAllBytes($runnerFile, [Convert]::FromBase64String($runner))
-Set-Content -LiteralPath "$folder\work.txt" -Value $work -Encoding UTF8
-$action = New-ScheduledTaskAction -Execute conhost.exe -Argument ('--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $runnerFile + '" -Work "' + $work + '"')
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
-Register-ScheduledTask -TaskName gpupv-recipe -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName gpupv-recipe
-'started'

@@ -46,8 +46,9 @@ impl App {
         self.watch.reading = false;
         self.vm_running = report.vm_running;
         self.ram = report.ram;
-        for id in &report.deleted {
-            self.removed(id);
+        for gone in &report.deleted {
+            self.removed(&gone.id);
+            self.left_behind(gone.left.clone());
         }
         self.take_saved(&report);
         if report.checked && !self.look_only {
@@ -102,6 +103,17 @@ impl App {
         if self.selected.as_deref() == Some(id) {
             self.selected = self.machines.first().map(|entry| entry.machine.id.clone());
         }
+    }
+
+    /// Says which files of a machine that has gone are still there. It is a banner, which stays until the user has
+    /// read it, as nothing else in the app names them any more.
+    pub fn left_behind(&mut self, left: Option<String>) {
+        let Some(left) = left else { return };
+        let offers_an_update = super::updates::offer_button(self).is_some();
+        self.news = Some(match self.news.take().filter(|_| !offers_an_update) {
+            Some(before) => format!("{before} {left}"),
+            None => left,
+        });
     }
 
     /// What a task or `guesthouse-vm` saved. A look that began before one of the app's own saves read

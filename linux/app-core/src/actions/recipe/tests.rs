@@ -57,43 +57,40 @@ fn guest_script(name: &str) -> String {
     fs::read_to_string(path).unwrap()
 }
 
+/// What recipe-start.ps1 does with an earlier run is guest/scripts' to test (starts.rs). It and the host
+/// have to know the task and the files by the same names.
 #[test]
-fn running_the_steps_again_ends_the_earlier_runs_own_process_tree_first() {
+fn the_start_the_runner_and_the_host_name_the_same_task_and_files() {
     let run = guest_script("recipe-run.ps1");
     let wrote = run.find("Set-Content -LiteralPath (Join-Path $folder 'run.pid') -Value $PID").unwrap();
     assert!(wrote < run.find("Say 'begin'").unwrap(), "written before any step starts");
     let start = guest_script("recipe-start.ps1");
-    let read = start.find("Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid')").unwrap();
-    let only_the_runner =
-        start.find("CommandLine -like \"*-File `\"$runnerFile`\"*\"").expect("runner filter");
-    let ended = start.find("taskkill.exe /PID $earlier /T /F").unwrap();
-    let cleared = start.find("Remove-Item \"$folder\\*\"").unwrap();
-    assert!(read < only_the_runner && only_the_runner < ended && ended < cleared, "{start}");
+    for name in ["gpupv-recipe", r"'C:\Program Files\Guesthouse\recipe-run.ps1'", "'run.pid'"] {
+        assert!(start.contains(name) && STOP_ASK.contains(name), "{name}");
+    }
+    assert!(start.contains(r"C:\ProgramData\Guesthouse\recipe'") && start.contains("'work.txt'"));
+    assert!(STATUS_ASK.contains(r"C:\ProgramData\Guesthouse\recipe\work.txt"));
+    assert!(STATUS_ASK.contains("'status.txt'"));
     assert!(!start.contains("Stop-Process -Name") && !start.contains("/IM "), "never by name");
 }
 
 /// Standard accounts cannot write under Guesthouse directories, so step outputs go under the user profile,
-/// a new one each run. SYSTEM gives the account no rights anywhere and takes nothing away there.
+/// a new one each run. SYSTEM gives the account no rights anywhere.
 #[test]
-fn the_steps_write_in_the_accounts_own_folder_and_nothing_of_systems() {
+fn the_steps_write_in_the_accounts_own_folder_and_get_no_rights() {
     let start = guest_script("recipe-start.ps1");
-    assert!(start.contains("$work = Join-Path $profileFolder ('AppData\\Local\\Guesthouse\\recipe\\' + [guid]::NewGuid().ToString('N'))"));
-    assert!(start.contains("$runnerFile = 'C:\\Program Files\\Guesthouse\\recipe-run.ps1'"));
-    assert!(start.contains("-File \"' + $runnerFile + '\" -Work \"' + $work + '\"'"));
+    let runner = r"C:\Program Files\Guesthouse\recipe-run.ps1";
+    assert!(start.contains(runner), "what runs is where the account can't change it");
+    assert!(start.contains(" -Work "), "and is told the folder");
     for giving in ["icacls", "Set-Acl", "AddAccessRule"] {
         assert!(!start.contains(giving), "{giving}");
     }
-    assert_eq!(start.matches("Remove-Item").count(), 1);
-    assert!(start.contains("Remove-Item \"$folder\\*\""), "only in SYSTEM's own folder");
     let run = guest_script("recipe-run.ps1");
-    assert!(
-        run.contains(
-            "param([string]$Work, [string]$Data = 'C:\\ProgramData\\Guesthouse\\recipe\\data.json')"
-        )
-    );
+    let (_, told) = run.split_once("\nparam(").unwrap();
+    let (told, _) = told.split_once("\n)").unwrap();
+    assert!(told.contains("$Work,"), "the folder has no place of its own to fall back on: {told}");
+    assert!(told.contains(r"C:\ProgramData\Guesthouse\recipe\data.json"), "{told}");
     assert!(run.contains("$folder = $Work\n"));
-    assert!(STATUS_ASK.contains(r"C:\ProgramData\Guesthouse\recipe\work.txt"));
-    assert!(STATUS_ASK.contains("'status.txt'"));
 }
 
 #[test]

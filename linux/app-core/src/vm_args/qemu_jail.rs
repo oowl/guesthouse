@@ -257,8 +257,9 @@ impl VmPlan {
             plan.grant(Grant::Device, device);
         }
         // A throwaway run's disk is the overlay QEMU is handed open, and its own disk is a backing file.
-        if self.throwaway.is_none() {
-            plan.grant(Grant::Write, &self.disk);
+        // A drive the machine starts from is handed open too.
+        if let (None, Some(image)) = (&self.throwaway, self.image_in_line()) {
+            plan.grant(Grant::Write, image);
         }
         for disk in &self.extra_disks {
             plan.grant(Grant::Write, &disk.path);
@@ -276,7 +277,9 @@ impl VmPlan {
         self.grant_macos(&mut plan);
         self.grant_android(&mut plan);
         if let Some(folder) = self.shared_folder() {
-            plan.grant(Grant::Run, &self.share_program).grant(Grant::Own, folder);
+            // QEMU itself opens nothing in there, only the server it starts, which is in this jail too.
+            let access = if self.share_read_only { Grant::Read } else { Grant::Own };
+            plan.grant(Grant::Run, &self.share_program).grant(access, folder);
         }
         if let Some(socket) = &jail.sound_socket {
             plan.grant(Grant::Socket, socket);
@@ -297,10 +300,9 @@ impl VmPlan {
         if let Some(disk) = &self.throwaway {
             backing_files.push(PathBuf::from(disk));
         }
-        // Include backing chain files referenced by the primary disk.
-        if true {
-            let disk = Path::new(self.throwaway.as_ref().unwrap_or(&self.disk));
-            backing_files.extend(checked_chain(disk, &self.backing_files)?);
+        if let Some(image) = self.image_in_line() {
+            let first = self.throwaway.as_deref().unwrap_or(image);
+            backing_files.extend(checked_chain(Path::new(first), &self.backing_files)?);
         }
         for extra in &self.extra_disks {
             checked_chain(Path::new(&extra.path), &[])?;
@@ -473,10 +475,10 @@ impl VmPlan {
         self.sound.is_none()
     }
 
-    /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor. All are
-    /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, for
-    /// the forwarded GPU the guest's input and the socket its frames are offered on, the Windows
-    /// agent's port, and the plugins' serial ports.
+    /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor and all in
+    /// the run folder. Every guest has the monitors' and the plugins' serial ports'. A Windows guest has
+    /// the daemon's and its agent's port as well, one with a virtual TPM that one's, and one with the
+    /// forwarded GPU two more, for its input and for the offer of its frames.
     fn unix_sockets(&self) -> Vec<UnixSocket> {
         if !self.passes_unix_sockets() {
             return Vec::new();

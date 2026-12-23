@@ -1,31 +1,69 @@
-//! A running VM asked through QEMU's monitor, by the trait every host asks its own through
-//! ([`VmmControl`]).
+//! A running VM asked by the trait every host asks its own through ([`VmmControl`]): over
+//! `guesthouse-vmm`'s control socket ([`native`]), or through QEMU's monitor. [`vm_in_slot`] is where
+//! it is decided which, for each slot and each time, as the next machine there may run on the other.
 //!
-//! It has no `quit`: a QEMU that has to go is sent a signal ([`crate::vm_host`]), which works when its
-//! monitor doesn't.
+//! QEMU's has no `quit`: a QEMU that has to go is sent a signal ([`crate::vm_host`]), which works when
+//! its monitor doesn't.
+
+mod native;
 
 use crate::context::Context;
-use crate::monitor::{Command as Qmp, WATCH_SOCKET};
+use crate::monitor::{Command as Qmp, MAIN_SOCKET, WATCH_SOCKET};
+use crate::own_socket::{is_there, listens};
 use crate::tasks::is_paused;
+use crate::vmm_control::VMM_CONTROL_SOCKET;
 use guesthouse_daemon::slot::Slot;
 use guesthouse_vm_control_core::unsupported;
 pub use guesthouse_vm_control_core::{Stop, VmmControl};
+use native::NativeControl;
 use serde_json::{Value, json};
 use std::io;
 
-/// The VM in one slot, or in this process's own.
-pub struct QmpControl<'a> {
+/// The VM in one slot, or in this process's own, whatever runs it. With no VM there, nothing answers.
+pub fn vm_in_slot<'a>(context: &'a Context, slot: Option<Slot>) -> Box<dyn VmmControl + 'a> {
+    match native_vm(context, slot) {
+        Some(vm) => Box::new(vm),
+        None => Box::new(QmpControl { context, slot }),
+    }
+}
+
+/// The VM in this slot, if `guesthouse-vmm` runs it. Each start takes the other's socket away, and so
+/// one socket's file alone says who runs there, without a word to QEMU's monitor, which takes one caller
+/// at a time. A file that stayed behind has nobody listening on it, so with both there that decides.
+/// QEMU's comes first then, as it does in [`crate::monitor::QmpMonitor`].
+fn native_vm(context: &Context, slot: Option<Slot>) -> Option<NativeControl> {
+    let run_folder = context.run_folder(slot);
+    let (own, monitor) = (run_folder.join(VMM_CONTROL_SOCKET), run_folder.join(MAIN_SOCKET));
+    if !is_there(&own) || (is_there(&monitor) && (listens(&monitor) || !listens(&own))) {
+        return None;
+    }
+    Some(NativeControl::new(own))
+}
+
+impl Context {
+    /// QEMU's word for whether the guest runs, whatever runs it, or `None` if nothing answers.
+    pub fn run_state(&self, slot: Option<Slot>) -> Option<String> {
+        match native_vm(self, slot) {
+            Some(vm) => vm.state(),
+            None => QmpControl { context: self, slot }.state(),
+        }
+    }
+}
+
+/// A VM that QEMU runs.
+struct QmpControl<'a> {
     context: &'a Context,
     slot: Option<Slot>,
 }
 
-impl<'a> QmpControl<'a> {
-    pub fn new(context: &'a Context, slot: Option<Slot>) -> Self {
-        Self { context, slot }
-    }
-
+impl QmpControl<'_> {
     fn ask(&self, command: &Qmp) -> io::Result<Value> {
         accepted(self.context.ask_monitor(self.slot, command))
+    }
+
+    fn state(&self) -> Option<String> {
+        let answer = self.context.ask_monitor(self.slot, &Qmp::bare("query-status"))?;
+        Some(answer["return"]["status"].as_str()?.to_owned())
     }
 }
 
@@ -54,7 +92,7 @@ impl VmmControl for QmpControl<'_> {
     /// held guest with nothing offering Continue.
     fn stop(&self) -> io::Result<Stop> {
         let asked = self.ask(&Qmp::bare("stop"));
-        match self.context.run_state(self.slot) {
+        match self.state() {
             Some(state) if is_paused(&state) => Ok(Stop::Held),
             None => asked.map(|_| Stop::Unconfirmed(silent())),
             Some(state) => {
@@ -91,3 +129,6 @@ impl VmmControl for QmpControl<'_> {
         self.ask(&eject).map(drop).map_err(|error| error.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests;

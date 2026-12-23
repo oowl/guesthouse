@@ -59,6 +59,12 @@ On a Windows ARM64 test guest with Kosmodrom, put `d3d12more-x64.exe` from the D
 
 The two controls and three partial-mask cases should each report `wrong=0/256` for both colour patterns. The vertex and pixel shaders read all four components even when the input usage mask reports only X. This test runs only when named in direct DXMT mode because the modified shaders are unsigned.
 
+Rasterizer ordered views are tested on the Mac with DXC and vkd3d-compiler, against the airconv built in step 1:
+
+    DXC=/path/to/dxc VKD3D=/path/to/vkd3d-compiler sh dxmt-win/rov/check.sh ROOT OUT
+
+For the driver in Windows, build `dxmt-win/rov/rovwin.cpp` with llvm-mingw (`aarch64-w64-mingw32-clang++ -std=c++20 -O2 -static -s rovwin.cpp -o rovwin.exe -ld3d11 -ld3d12 -ld3dcompiler_47`) and put it beside `rov.hlsl` and the files of `OUT/shaders`. It has to end with `all ordered shaders are right`.
+
 ## Checking private placed buffers
 
 Winemetal can keep a Metal buffer view after the guest releases its
@@ -156,6 +162,24 @@ The peers negotiate display order and LZ4 independently. The Windows reader init
 
 Mac apps from before the setup program fetch the driver as loose files. With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays that package out: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.
 
+## Checking conservative rasterization
+
+On a Windows guest with the driver installed, run in a command prompt
+
+```bat
+d3d12conservative.exe
+d3d12conservative-x64.exe
+d3d12conservative.exe warp
+```
+
+It draws 64 triangles in every way the driver supports and compares them,
+pixel by pixel, with what a calculation on the CPU says they touch. Then it
+draws indexed strips with cuts and compares them with the same triangles in a
+list. The last line should be `conservative rasterization PASS`. `warp` puts Microsoft's own
+rasterizer through the same check. On Windows 11 build 26100 that one doesn't
+pass: it leaves out triangles smaller than a pixel behind a geometry shader and
+doesn't keep the order of ordered views everywhere.
+
 ## Checking D3D12 logic operations
 
 Build DXMT and winemetal together when changing the pipeline interface.
@@ -177,3 +201,20 @@ ordinary writes, a second XOR and an untouched control against CPU
 results. It also checks RGBA8_UNORM and BGRA8_UNORM. For each of those
 formats the test expects either correct pixels when advertised or
 E_INVALIDARG on the first logic pipeline when unsupported.
+
+## Checking ExecuteIndirect of many draws
+
+`d3d12multi.exe` (`d3d12multi-x64.exe` under Prism) draws 17 lists of
+commands through ExecuteIndirect and again one by one, and compares the
+images. Each line should end with `ok` and the last with `PASS`. Add
+`warp` for Microsoft's software adapter.
+
+    d3d12multi.exe
+    d3d12multi.exe time 240000 100000 7
+    set RUXN_MULTI_DRAW=0
+    d3d12multi.exe time 240000 100000 7
+
+`time` prints how long seven passes with MaxCommandCount 240,000 take when
+the count buffer says 100,000. `RUXN_MULTI_DRAW=0` goes back to one
+indirect draw a command, as on a Mac without the feature. Another number is
+the least MaxCommandCount handed over in one record (32 without it).

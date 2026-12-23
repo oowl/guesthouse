@@ -49,6 +49,10 @@ struct wm_kosm_cb {
 	unsigned signal_count;
 	unsigned signal_cap;
 
+	// Draws prepared and not drawn yet, by slot (S_MULTI_PREPARE)
+	uint32_t *multi_waiting;
+	uint32_t multi_total;
+
 	obj_handle_t open_encoder;
 	uint64_t commit_no;
 	uint32_t pending_for_render;
@@ -76,6 +80,7 @@ struct wm_kosm_enc {
 	uint32_t height;
 	uint32_t op_count;
 	uint32_t sub_ops;
+	uint32_t multi_ops;	// prepares among them, which need no order
 
 	uint32_t rt_formats[KOSM_MAX_COLOR];
 	uint64_t vs_base[KOSM_ARG_MAX_BUFFERS];
@@ -89,6 +94,7 @@ struct wm_kosm_enc {
 	bool os_dirty;
 	bool ms_dirty;
 	bool has_pipeline;
+	bool multi_draw;	// the render pipeline takes S_MULTI_DRAW
 	bool blending;
 	bool persistent_compute;
 	uint16_t local_threads[3];

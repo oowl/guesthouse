@@ -3,6 +3,7 @@
 //! strict Seatbelt `(deny default)` regression tests.
 
 use super::limiter::MAX_RESTARTS_PER_WINDOW;
+#[cfg(target_os = "macos")]
 use super::security_tests::{
     compile_real_fsd, contains_subslice, fuse_create_payload, fuse_init_payload, fuse_io_payload,
     fuse_mkdir_payload, fuse_release_payload, fuse_rpc, read_u64_le,
@@ -20,26 +21,21 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_FS_NOTIFY, KOSM_BUS_MSIX_FS_REP,
     KOSM_FS_QUEUE_NOTIFY, KOSM_FS_QUEUE_REQ, fs_notify_buf_offset,
 };
+#[cfg(target_os = "macos")]
 use std::ffi::{c_char, c_int, c_void};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(target_os = "macos")]
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const FUSE_MKDIR: u32 = 9;
-const FUSE_UNLINK: u32 = 10;
-const FUSE_RMDIR: u32 = 11;
-const FUSE_READ: u32 = 15;
-const FUSE_WRITE: u32 = 16;
-const FUSE_RELEASE: u32 = 18;
-const FUSE_INIT: u32 = 26;
-const FUSE_CREATE: u32 = 35;
-const FUSE_ROOT_ID: u64 = 1;
-
+#[cfg(target_os = "macos")]
 const SUBPROC_SOCK_ENV: &str = "GH_KFS_SUP_SUBPROC_SOCK";
 
 fn recv_exact_rep(
@@ -238,8 +234,19 @@ fn supervised_e2e_req_rep_notify_fsevents_crash_reset_and_drop() {
     assert!(!sock_path.exists(), "FsdSupervisor::drop must unlink fsd-sup.sock");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn supervised_real_fsd_hides_paths_and_rate_limits_100_resets() {
+    const FUSE_MKDIR: u32 = 9;
+    const FUSE_UNLINK: u32 = 10;
+    const FUSE_RMDIR: u32 = 11;
+    const FUSE_READ: u32 = 15;
+    const FUSE_WRITE: u32 = 16;
+    const FUSE_RELEASE: u32 = 18;
+    const FUSE_INIT: u32 = 26;
+    const FUSE_CREATE: u32 = 35;
+    const FUSE_ROOT_ID: u64 = 1;
+
     let work = TempDir::new("sup_real");
     let share = work.path().join("share");
     std::fs::create_dir_all(share.join(".hidden")).unwrap();
@@ -516,7 +523,7 @@ fn send_oversized_scm_fds(sock_fd: RawFd, payload: &[u8; SUP_MSG_BYTES], fd_to_r
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.0.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as libc::socklen_t;
+    msg.msg_controllen = cmsg_space as _;
 
     // SAFETY: writing `SOL_SOCKET`/`SCM_RIGHTS` cmsg header + `count` FDs into `ctrl`.
     unsafe {
@@ -524,9 +531,9 @@ fn send_oversized_scm_fds(sock_fd: RawFd, payload: &[u8; SUP_MSG_BYTES], fd_to_r
         assert!(!cmsg.is_null());
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = cmsg_len;
+        (*cmsg).cmsg_len = cmsg_len as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes as usize);
-        let sent = libc::sendmsg(sock_fd, &msg, 0);
+        let sent = libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS);
         assert_eq!(sent, payload.len() as isize, "oversized sendmsg failed: {}", io::Error::last_os_error());
     }
 }
@@ -731,6 +738,7 @@ fn supervisor_hello_rate_limit_single_session_exit_and_ctrunc() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn supervised_fs_service_operates_and_respawns_inside_deny_default_seatbelt() {
     let work = TempDir::new("sup_seatbelt");
@@ -787,6 +795,7 @@ fn supervised_fs_service_operates_and_respawns_inside_deny_default_seatbelt() {
     assert!(sup.spawn_count() >= 2, "expected >= 2 spawns, got {}", sup.spawn_count());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn supervised_seatbelt_child_helper() {
     let Ok(sock_env) = std::env::var(SUBPROC_SOCK_ENV) else {

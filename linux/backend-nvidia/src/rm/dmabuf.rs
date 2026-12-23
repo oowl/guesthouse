@@ -5,10 +5,12 @@
 //! them. The layouts are in public headers: the RM's Unix control header, the modeset interface,
 //! the DRM driver's ioctl header, and the kernel's `drm.h`.
 
+use super::abi::{Export, GemClose, GemImport, GemImportParams, Prime};
 use crate::profile::HostBranch;
 use crate::rm::Handle;
 use guesthouse_backend::PciAddress;
 use std::fs;
+use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 
 const DRM_CLASS_FOLDER: &str = "/sys/class/drm";
@@ -27,29 +29,29 @@ const DRM_PRIME_HANDLE_TO_FD: u64 = 0x2D;
 /// Where a DRM driver's own ioctls begin.
 const DRM_COMMAND_BASE: u64 = 0x40;
 const DRM_NVIDIA_GEM_IMPORT_MEMORY: u64 = DRM_COMMAND_BASE + 1;
-const GEM_CLOSE_SIZE: usize = 8;
-const PRIME_SIZE: usize = 12;
+const GEM_CLOSE_SIZE: usize = size_of::<GemClose>();
+const PRIME_SIZE: usize = size_of::<Prime>();
 
 /// Says the object being exported is one of the RM's own.
 const EXPORT_TYPE_RM_OBJECT: u32 = 1;
-const EXPORT_PARAM_TYPE: usize = 0;
-const EXPORT_PARAM_DEVICE: usize = 4;
-const EXPORT_PARAM_PARENT: usize = 8;
-const EXPORT_PARAM_OBJECT: usize = 12;
-const EXPORT_PARAM_FD: usize = 16;
+const EXPORT_PARAM_TYPE: usize = offset_of!(Export, kind);
+const EXPORT_PARAM_DEVICE: usize = offset_of!(Export, device);
+const EXPORT_PARAM_PARENT: usize = offset_of!(Export, parent);
+const EXPORT_PARAM_OBJECT: usize = offset_of!(Export, object);
+const EXPORT_PARAM_FD: usize = offset_of!(Export, fd);
 
 /// Rows in order, which is the only layout this backend's ring uses.
 const LAYOUT_PITCH: u32 = 1;
-const IMPORT_PARAM_FD: usize = 0;
-const IMPORT_PARAM_LAYOUT: usize = 4;
+const IMPORT_PARAM_FD: usize = offset_of!(GemImportParams, fd);
+const IMPORT_PARAM_LAYOUT: usize = offset_of!(GemImportParams, layout);
 
-const IMPORT_REQUEST_SIZE: usize = 0;
-const IMPORT_REQUEST_PARAMS: usize = 8;
-const IMPORT_REQUEST_PARAMS_SIZE: usize = 16;
+const IMPORT_REQUEST_SIZE: usize = offset_of!(GemImport, size);
+const IMPORT_REQUEST_PARAMS: usize = offset_of!(GemImport, params);
+const IMPORT_REQUEST_PARAMS_SIZE: usize = offset_of!(GemImport, length);
 
-const PRIME_HANDLE: usize = 0;
-const PRIME_FLAGS: usize = 4;
-const PRIME_FD: usize = 8;
+const PRIME_HANDLE: usize = offset_of!(Prime, handle);
+const PRIME_FLAGS: usize = offset_of!(Prime, flags);
+const PRIME_FD: usize = offset_of!(Prime, fd);
 const NO_DESCRIPTOR: i32 = -1;
 
 fn put32(bytes: &mut [u8], at: usize, value: u32) {
@@ -100,10 +102,14 @@ pub fn import_params(sizes: &HostBranch, fd: i32) -> Vec<u8> {
 }
 
 pub fn import_request(sizes: &HostBranch, size: u64, params: &[u8]) -> Vec<u8> {
+    import_request_at(sizes, size, params.as_ptr() as u64, params.len())
+}
+
+pub(super) fn import_request_at(sizes: &HostBranch, size: u64, address: u64, length: usize) -> Vec<u8> {
     let mut request = vec![0; sizes.gem_import_request];
     put64(&mut request, IMPORT_REQUEST_SIZE, size);
-    put64(&mut request, IMPORT_REQUEST_PARAMS, params.as_ptr() as u64);
-    put64(&mut request, IMPORT_REQUEST_PARAMS_SIZE, params.len() as u64);
+    put64(&mut request, IMPORT_REQUEST_PARAMS, address);
+    put64(&mut request, IMPORT_REQUEST_PARAMS_SIZE, length as u64);
     request
 }
 
@@ -125,7 +131,7 @@ pub fn prime_descriptor(request: &[u8]) -> i32 {
 
 pub fn gem_close_request(handle: u32) -> [u8; GEM_CLOSE_SIZE] {
     let mut request = [0; GEM_CLOSE_SIZE];
-    put32(&mut request, 0, handle);
+    put32(&mut request, offset_of!(GemClose, handle), handle);
     request
 }
 
@@ -170,6 +176,14 @@ mod tests {
         assert_eq!(import_number(&HOST_615), 0xC020_6441);
         assert_eq!(prime_number(), 0xC00C_642D);
         assert_eq!(gem_close_number(), 0x4008_6409);
+    }
+
+    #[test]
+    fn drm_ioctl_numbers_match_the_linux_abi() {
+        let magic = u32::from(b'd');
+        assert_eq!(import_number(&HOST_615) as libc::Ioctl, libc::_IOWR::<GemImport>(magic, 0x41));
+        assert_eq!(prime_number() as libc::Ioctl, libc::_IOWR::<Prime>(magic, 0x2d));
+        assert_eq!(gem_close_number() as libc::Ioctl, libc::_IOW::<GemClose>(magic, 9));
     }
 
     #[test]

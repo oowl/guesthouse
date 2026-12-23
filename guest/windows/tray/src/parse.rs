@@ -111,7 +111,7 @@ pub fn is_powershell(exe: &str) -> bool {
 
 /// Which helper a PowerShell command line runs: a script in Guesthouse's folder (or the older
 /// gpupv's), named last in its path and followed by a space, a quote or the end. The same test as
-/// `Stop-LegacyHelpers` in guest-tools.ps1.
+/// `Get-ScriptHelpers` in guest-tools.ps1.
 pub fn helper_script(command_line: &str) -> Option<HelperScript> {
     let line = command_line.to_ascii_lowercase();
     HelperScript::ALL.into_iter().find(|script| {

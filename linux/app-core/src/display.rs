@@ -120,7 +120,7 @@ impl DisplayState {
 
 /// Where what is known of this machine's display driver is kept.
 pub fn state_file(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join(STATE_FILE)
+    machine.windows_folder(context).join(STATE_FILE)
 }
 
 /// A file that's missing or bad says nothing is known, and a task will look again.

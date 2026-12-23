@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Zero-entitlement out-of-process helper binary (`guesthouse-kosm-helper`) isolating
-//! Kosm-FS supervision, CoreAudio, and Kosm-Net NAT outside `guesthouse-vmm` so the
-//! hypervisor itself can run under strict `(deny default)` Seatbelt confinement.
+//! Kosm-FS supervision, audio, and Kosm-Net NAT/bridged networking outside the hypervisor,
+//! so that it can run under strict OS confinement.
 //!
 //! Modes:
-//! - `fs-supervisor`: unconfined supervisor spawning sandboxed `guesthouse-fsd` + `FSEvents`.
-//! - `audio-helper`: pre-binds `audio-sup.sock` (+ optional `mic.sock`), enters `plans::audio_helper`,
-//!   and runs CoreAudio + host-gated microphone ingest over `SCM_RIGHTS`.
-//! - `net-helper`: pre-binds `net-sup.sock`, enters `plans::net_helper`, and runs `smoltcp` +
-//!   `EgressPolicy` NAT over `SCM_RIGHTS`.
-//! - `swtpm-jail`: enters `plans::swtpm` and `execv`s `swtpm` in place with zero wrapper process.
+//! - `fs-supervisor`: supervisor spawning `guesthouse-fsd` + host file notifications (confined via
+//!   Landlock + `PR_SET_NO_NEW_PRIVS` on Linux).
+//! - `audio-helper`: pre-binds `audio-sup.sock` (+ optional `mic.sock`), enters strict OS
+//!   confinement (`plans::audio_helper` on macOS; zero-grant Landlock + `kosm_audio_helper`
+//!   seccomp on Linux), and serves audio + host-gated microphone ingest over `SCM_RIGHTS`.
+//! - `sound-helper` (Linux): connects to the user's PipeWire, enters the same seccomp filter, and plays and
+//!   records for the VMM's sound card.
+//! - `net-helper`: pre-binds `net-sup.sock` (+ hostfwds or TAP/bridge FD), enters strict OS
+//!   confinement (`plans::net_helper` on macOS; Landlock + `kosm_net_helper` seccomp on Linux),
+//!   and runs `smoltcp` NAT or raw L2 bridged packet relay over `SCM_RIGHTS`.
+//! - `swtpm-jail`: enters TPM confinement (`plans::swtpm` on macOS; Landlock + `filters::kosm_swtpm`
+//!   seccomp on Linux) and `execv`s `swtpm` in place with zero wrapper process.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {
-    eprintln!("guesthouse-kosm-helper is only supported on macOS");
+    eprintln!("guesthouse-kosm-helper is only supported on macOS and Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {
     // Enforce owner-only file/socket creation by default before any bind/open.
     // SAFETY: `umask` has no preconditions and never fails.
@@ -28,14 +34,25 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = macos::run(&args) {
+    #[cfg(target_os = "macos")]
+    let res = macos::run(&args);
+    #[cfg(target_os = "linux")]
+    let res = linux::run(&args);
+    if let Err(err) = res {
         eprintln!("guesthouse-kosm-helper: {err}");
         std::process::exit(1);
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod swtpm;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod pipewire;
+#[cfg(target_os = "linux")]
+mod sound;
 
 #[cfg(target_os = "macos")]
 mod macos {

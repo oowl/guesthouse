@@ -6,6 +6,8 @@
 use super::{PARTITION_FILE, host_drives, node, udev_value};
 use crate::context::Context;
 use crate::machine::{Drive, sorted_names};
+use crate::native_vmm::has_host_drive;
+use crate::processes::process_words;
 use crate::usb::sysfs_text;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,7 +57,7 @@ pub(super) fn busy(context: &Context, drive: &Drive) -> String {
     let Some(parts) = Parts::of(context, drive) else {
         return format!("{start}. Unmount it, or stop what else has it, and start again.");
     };
-    let programs = programs_with(context, &parts.nodes());
+    let programs = programs_with(context, drive, &parts.nodes());
     if !programs.is_empty() {
         let verb = if programs.len() == 1 { "has" } else { "have" };
         return format!("{start}: {} {verb} it open. Close it there, and start again.", programs.join(", "));
@@ -71,15 +73,21 @@ pub(super) fn busy(context: &Context, drive: &Drive) -> String {
     )
 }
 
-/// The programs this user can see with one of `nodes` open, as their name and pid.
-fn programs_with(context: &Context, nodes: &[PathBuf]) -> Vec<String> {
+/// The programs this user can see with one of `nodes` open, as their name and pid. A native VMM lets nobody
+/// look at what it has open, but its words say which drives it was started with.
+fn programs_with(context: &Context, drive: &Drive, nodes: &[PathBuf]) -> Vec<String> {
     let mut found = Vec::new();
     for pid in sorted_names(&context.processes).into_iter().filter(|name| name.parse::<u32>().is_ok()) {
         let process = context.processes.join(&pid);
         let has_it = sorted_names(&process.join("fd"))
             .into_iter()
             .filter_map(|fd| fs::read_link(process.join("fd").join(fd)).ok())
-            .any(|target| nodes.contains(&target));
+            .any(|target| nodes.contains(&target))
+            || pid
+                .parse()
+                .ok()
+                .and_then(|pid| process_words(context, pid))
+                .is_some_and(|words| has_host_drive(&words, drive));
         if has_it {
             let name = sysfs_text(&process.join("comm"));
             found.push(if name.is_empty() { format!("pid {pid}") } else { format!("{name} (pid {pid})") });
@@ -142,6 +150,24 @@ mod tests {
         open_in(&scratch, 11, "dd", "/dev/sda1");
         let text = said(&context);
         assert!(text.contains("qemu-system-x86 (pid 10), dd (pid 11) have it open"), "{text}");
+    }
+
+    #[test]
+    fn a_native_vmm_is_named_by_the_drive_it_was_started_with() {
+        let scratch = Scratch::new();
+        let context = pc_with_a_disk(&scratch);
+        // The serial its order names the drive by is made from the drive's name.
+        let spec = |serial: &str| format!(r#"{{"fd":40,"kind":"block","serial":"{serial}"}}"#);
+        let vmm = |pid: u32, serial: &str| {
+            scratch.write(&format!("proc/{pid}/comm"), "guesthouse-vmm\n");
+            let words = ["/opt/guesthouse-vmm", "--disk-spec", &spec(serial), ""].join("\0");
+            scratch.write(&format!("proc/{pid}/cmdline"), words);
+        };
+        vmm(20, "gh-0000000000000001");
+        assert!(said(&context).contains("by something this user can't see"), "another drive's");
+        vmm(21, "gh-138c9fee58facfe9");
+        let text = said(&context);
+        assert!(text.contains("in use on this PC: guesthouse-vmm (pid 21) has it open."), "{text}");
     }
 
     #[test]

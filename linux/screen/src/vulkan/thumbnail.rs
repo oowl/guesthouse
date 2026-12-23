@@ -1,10 +1,9 @@
-//! Headless `ash` Vulkan dmabuf-to-PNG thumbnail grabber.
+//! Headless `ash` Vulkan dmabuf thumbnail grabber.
 //!
-//! Runs lazily (at most once every 30s and on clean close — never in the hot frame loop) to
-//! downscale and detile GPU dmabuf frames (`XR24`, `AR24`, `XB30` HDR PQ) into a tiny 256px PNG
-//! for the management app's machine preview card.
+//! Runs at most once every 30s, on the preview picture's own thread, to downscale and detile GPU dmabuf
+//! frames (`XR24`, `AR24`, `XB30` HDR PQ) for the management app's preview of a machine.
 
-use crate::frames::encode_thumbnail_bgra;
+use crate::frames::CpuFrame;
 use crate::frames::slot_hold::PQ_TRANSFER;
 use crate::vulkan::import::{drm_fourcc_to_vk, find_memory_type};
 use crate::vulkan::offload::drm_nodes_for_pci;
@@ -79,14 +78,14 @@ impl ThumbnailGrabber {
         Ok(Self { _entry: entry, instance, mem_props, device, queue, cmd_pool, cmd_buf, fence })
     }
 
-    /// Blits a GPU dmabuf frame down to `target_w` pixels on the GPU and encodes it as PNG.
-    pub fn grab_png(
+    /// Blits a GPU dmabuf frame down to `target_w` pixels on the GPU and reads it back.
+    pub fn grab(
         &mut self,
         file: &OwnedFd,
         d: Descriptor,
         target_w: usize,
         sdr_white_nits: Option<u32>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<CpuFrame> {
         if d.width == 0 || d.height == 0 {
             return None;
         }
@@ -113,15 +112,16 @@ impl ThumbnailGrabber {
         out_h: u32,
         dst_bytes: usize,
         sdr_white_nits: Option<u32>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<CpuFrame> {
+        let halvings = halvings(d.width, out_w);
         let dev = &self.device;
         let dst_img = unsafe {
             dev.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(vk::Format::B8G8R8A8_UNORM)
-                    .extent(vk::Extent3D { width: out_w, height: out_h, depth: 1 })
-                    .mip_levels(1)
+                    .extent(vk::Extent3D { width: out_w << halvings, height: out_h << halvings, depth: 1 })
+                    .mip_levels(halvings + 1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -187,11 +187,11 @@ impl ThumbnailGrabber {
             }
         };
         let breqs = unsafe { dev.get_buffer_memory_requirements(buf) };
-        let buf_mem_type = find_memory_type(
-            &self.mem_props,
-            breqs.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        );
+        let readable = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // Memory that isn't cached is many times slower to read.
+        let buf_mem_type = [readable | vk::MemoryPropertyFlags::HOST_CACHED, readable]
+            .into_iter()
+            .find_map(|wanted| find_memory_type(&self.mem_props, breqs.memory_type_bits, wanted));
         let Some(buf_mem_type) = buf_mem_type else {
             unsafe {
                 dev.destroy_buffer(buf, None);
@@ -222,7 +222,7 @@ impl ThumbnailGrabber {
             && self.record_and_submit(src_img, dst_img, buf, d.width, d.height, out_w, out_h);
         let dev = &self.device;
 
-        let png = if ok {
+        let frame = if ok {
             let mapped = unsafe { dev.map_memory(buf_mem, 0, dst_bytes as u64, vk::MemoryMapFlags::empty()) };
             if let Ok(ptr) = mapped {
                 let mut bgra = vec![0u8; dst_bytes];
@@ -234,13 +234,7 @@ impl ThumbnailGrabber {
                 if d.colour.transfer == PQ_TRANSFER {
                     tone_map_pq_bgra(&mut bgra, sdr_white_nits.unwrap_or(240));
                 }
-                encode_thumbnail_bgra(
-                    out_w as usize,
-                    out_h as usize,
-                    (out_w as usize) * 4,
-                    &bgra,
-                    out_w as usize,
-                )
+                Some(CpuFrame { width: out_w, height: out_h, stride: out_w * 4, bgra })
             } else {
                 None
             }
@@ -255,7 +249,7 @@ impl ThumbnailGrabber {
             dev.destroy_image(dst_img, None);
             dev.free_memory(dst_mem, None);
         }
-        png
+        frame
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -270,18 +264,22 @@ impl ThumbnailGrabber {
         out_h: u32,
     ) -> bool {
         let dev = &self.device;
-        let range = vk::ImageSubresourceRange {
+        let halvings = halvings(src_w, out_w);
+        let range = |base_mip_level, level_count| vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
+            base_mip_level,
+            level_count,
             base_array_layer: 0,
             layer_count: 1,
         };
-        let layers = vk::ImageSubresourceLayers {
+        let layers = |mip_level| vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
+            mip_level,
             base_array_layer: 0,
             layer_count: 1,
+        };
+        let whole = |width: u32, height: u32| {
+            [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }]
         };
         unsafe {
             if dev.reset_fences(&[self.fence]).is_err()
@@ -303,7 +301,7 @@ impl ThumbnailGrabber {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(src_img)
-                    .subresource_range(range)
+                    .subresource_range(range(0, 1))
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                 vk::ImageMemoryBarrier::default()
@@ -312,7 +310,7 @@ impl ThumbnailGrabber {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(dst_img)
-                    .subresource_range(range)
+                    .subresource_range(range(0, halvings + 1))
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
             ];
@@ -325,50 +323,56 @@ impl ThumbnailGrabber {
                 &[],
                 &pre,
             );
-            let region = vk::ImageBlit {
-                src_subresource: layers,
-                src_offsets: [
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D { x: src_w as i32, y: src_h as i32, z: 1 },
-                ],
-                dst_subresource: layers,
-                dst_offsets: [
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D { x: out_w as i32, y: out_h as i32, z: 1 },
-                ],
-            };
-            dev.cmd_blit_image(
-                self.cmd_buf,
-                src_img,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                dst_img,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-                vk::Filter::LINEAR,
-            );
-            let mid = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(dst_img)
-                .subresource_range(range)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-            dev.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[mid],
-            );
+            // A blit takes the mean of four pixels at most, so more than a half at once would leave most of
+            // them out: first to the largest level, which is more than half as wide, then level by level.
+            for level in 0..=halvings {
+                let (from, from_level, from_size) = match level.checked_sub(1) {
+                    None => (src_img, 0, whole(src_w, src_h)),
+                    Some(above) => {
+                        let left = halvings - above;
+                        (dst_img, above, whole(out_w << left, out_h << left))
+                    }
+                };
+                let left = halvings - level;
+                let region = vk::ImageBlit {
+                    src_subresource: layers(from_level),
+                    src_offsets: from_size,
+                    dst_subresource: layers(level),
+                    dst_offsets: whole(out_w << left, out_h << left),
+                };
+                dev.cmd_blit_image(
+                    self.cmd_buf,
+                    from,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                    vk::Filter::LINEAR,
+                );
+                let written = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(dst_img)
+                    .subresource_range(range(level, 1))
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                dev.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[written],
+                );
+            }
             let copy = vk::BufferImageCopy {
                 buffer_offset: 0,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-                image_subresource: layers,
+                image_subresource: layers(halvings),
                 image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                 image_extent: vk::Extent3D { width: out_w, height: out_h, depth: 1 },
             };
@@ -402,6 +406,12 @@ impl Drop for ThumbnailGrabber {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// How often the picture is halved to come to `out_w`. The first step before that makes it a little larger
+/// where the width is no power of two times that, as one that shrinks it would weigh its pixels unevenly.
+fn halvings(src_w: u32, out_w: u32) -> u32 {
+    src_w.div_ceil(out_w).max(1).next_power_of_two().ilog2()
 }
 
 fn pick_headless_device(
@@ -557,5 +567,21 @@ fn tone_map_pq_bgra(bgra: &mut [u8], sdr_white_nits: u32) {
         px[0] = lut[px[0] as usize];
         px[1] = lut[px[1] as usize];
         px[2] = lut[px[2] as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::halvings;
+
+    #[test]
+    fn only_exact_halves_shrink_the_picture() {
+        for (src_w, expected) in [(800, 0), (1024, 0), (1920, 1), (2048, 1), (3840, 2), (4096, 2), (7680, 3)]
+        {
+            let out_w = 1024.min(src_w);
+            let steps = halvings(src_w, out_w);
+            assert_eq!(steps, expected, "{src_w}");
+            assert!(src_w <= out_w << steps && out_w << steps < src_w * 2, "{src_w}");
+        }
     }
 }

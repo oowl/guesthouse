@@ -4,14 +4,18 @@
 //! layouts are in the public headers of the open kernel module. Sizes that change with a driver
 //! branch come from [`HostBranch`].
 
+use super::abi::{Alloc, AllocMemory, ClientParams, Control, Free, MapDma, MapMemory, UnmapDma, Version};
 use super::classes::{CONTROL_EXPORT_OBJECT_TO_FD, ROOT_CLIENT};
 use super::listing::CardPlace;
 use super::{DmaMap, Handle, Rm, RmError, dmabuf};
+use crate::host_pages::{HostView, page_size};
 use crate::profile::HostBranch;
 use guesthouse_backend::PciAddress;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::offset_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
@@ -29,17 +33,17 @@ const ESCAPE_ALLOC: u64 = 0x2B;
 const ESCAPE_ALLOC_MEMORY: u64 = 0x27;
 const ESCAPE_MAP_MEMORY: u64 = 0x4E;
 /// The flags word of the map request. Bit 0 asks for a mapping that is only read.
-const MAP_MEMORY_FLAGS: usize = 44;
+const MAP_MEMORY_FLAGS: usize = offset_of!(MapMemory, flags);
 const ESCAPE_MAP_MEMORY_DMA: u64 = 0x57;
 const ESCAPE_UNMAP_MEMORY_DMA: u64 = 0x58;
 const ESCAPE_REGISTER_FD: u64 = 200 + 1;
 const ESCAPE_CHECK_VERSION: u64 = 200 + 10;
 
-const VERSION_REQUEST_SIZE: usize = 72;
-const VERSION_STRING_AT: usize = 8;
+const VERSION_REQUEST_SIZE: usize = size_of::<Version>();
+const VERSION_STRING_AT: usize = offset_of!(Version, text);
 const VERSION_COMMAND_STRICT: u32 = 0;
 
-const CLIENT_PARAMS_NAME_AT: usize = 8;
+const CLIENT_PARAMS_NAME_AT: usize = offset_of!(ClientParams, name);
 const CLIENT_NAME: &[u8] = b"guesthouse";
 
 const MEMORY_OS_DESCRIPTOR: u32 = 0x71;
@@ -73,19 +77,21 @@ fn system(what: &str, error: io::Error) -> RmError {
 }
 
 fn ioctl(file: &File, escape: u64, request: &mut [u8]) -> Result<(), RmError> {
-    let number = request_number(escape, request.len());
+    // The same _IOWR bits travel in c_ulong on glibc and c_int on musl.
+    let number = request_number(escape, request.len()) as libc::Ioctl;
     // SAFETY: the request is a live buffer of the size the number says, and the kernel writes
     // only inside it.
-    let result = unsafe { libc::ioctl(file.as_raw_fd(), number as _, request.as_mut_ptr()) };
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), number, request.as_mut_ptr()) };
     if result < 0 { Err(system("ioctl", io::Error::last_os_error())) } else { Ok(()) }
 }
 
 /// A DRM ioctl, tried again if a signal cuts it short, as DRM's own library does.
 fn drm_ioctl(file: &File, number: u64, request: &mut [u8]) -> Result<(), RmError> {
+    let number = number as libc::Ioctl;
     loop {
         // SAFETY: the request is a live buffer of the size the number says, and the kernel writes
         // only inside it.
-        let result = unsafe { libc::ioctl(file.as_raw_fd(), number as _, request.as_mut_ptr()) };
+        let result = unsafe { libc::ioctl(file.as_raw_fd(), number, request.as_mut_ptr()) };
         if result >= 0 {
             return Ok(());
         }
@@ -118,13 +124,13 @@ fn map_dma_request(sizes: &HostBranch, client: Handle, map: &DmaMap) -> Vec<u8> 
         flags |= MAP_FLAG_PAGE_KIND_OVERRIDE;
         put32(&mut request, sizes.map_dma_request_kind, kind);
     }
-    put32(&mut request, 0, client);
-    put32(&mut request, 4, map.device);
-    put32(&mut request, 8, map.range);
-    put32(&mut request, 12, map.memory);
-    put64(&mut request, 16, map.offset);
-    put64(&mut request, 24, map.length);
-    put32(&mut request, 32, flags);
+    put32(&mut request, offset_of!(MapDma, client), client);
+    put32(&mut request, offset_of!(MapDma, device), map.device);
+    put32(&mut request, offset_of!(MapDma, range), map.range);
+    put32(&mut request, offset_of!(MapDma, memory), map.memory);
+    put64(&mut request, offset_of!(MapDma, offset), map.offset);
+    put64(&mut request, offset_of!(MapDma, length), map.length);
+    put32(&mut request, offset_of!(MapDma, flags), flags);
     put64(&mut request, sizes.map_dma_request_address, map.address);
     request
 }
@@ -172,6 +178,8 @@ pub struct LinuxRm {
     sizes: &'static HostBranch,
     doorbell: *mut u8,
     cpu_maps: Vec<(*mut u8, usize)>,
+    /// Only descriptors spanning more than the guest allocation on large-page hosts.
+    host_views: HashMap<Handle, HostView>,
     /// Opened when the first frame buffer is exported, as a guest with no viewer never needs it.
     render_node: Option<File>,
 }
@@ -197,8 +205,11 @@ impl LinuxRm {
         let gpu_path = format!("{GPU_DEVICE_PREFIX}{card}");
         let gpu_file = open(&gpu_path)?;
         let mut request = [0; VERSION_REQUEST_SIZE];
-        put32(&mut request, 0, VERSION_COMMAND_STRICT);
+        put32(&mut request, offset_of!(Version, command), VERSION_COMMAND_STRICT);
         let text = version.as_bytes();
+        if text.len() >= VERSION_REQUEST_SIZE - VERSION_STRING_AT || text.contains(&0) {
+            return Err(RmError::System("invalid RM version string".into()));
+        }
         request[VERSION_STRING_AT..VERSION_STRING_AT + text.len()].copy_from_slice(text);
         ioctl(&control_file, ESCAPE_CHECK_VERSION, &mut request)?;
         let rm = Self {
@@ -210,6 +221,7 @@ impl LinuxRm {
             sizes,
             doorbell: ptr::null_mut(),
             cpu_maps: Vec::new(),
+            host_views: HashMap::new(),
             render_node: None,
         };
         rm.register(&rm.gpu_file)?;
@@ -241,10 +253,10 @@ impl LinuxRm {
             self.register(&file)?;
         }
         let mut request = vec![0; sizes.map_memory_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, subdevice);
-        put32(&mut request, 8, memory);
-        put64(&mut request, 24, size as u64);
+        put32(&mut request, offset_of!(MapMemory, client), self.client);
+        put32(&mut request, offset_of!(MapMemory, subdevice), subdevice);
+        put32(&mut request, offset_of!(MapMemory, memory), memory);
+        put64(&mut request, offset_of!(MapMemory, length), size as u64);
         put32(&mut request, MAP_MEMORY_FLAGS, u32::from(read_only));
         put32(&mut request, sizes.map_memory_request_fd, file.as_raw_fd() as u32);
         ioctl(&self.control_file, ESCAPE_MAP_MEMORY, &mut request)?;
@@ -269,14 +281,15 @@ impl LinuxRm {
         flags: u32,
     ) -> Result<(), RmError> {
         let sizes = self.sizes;
+        let limit = size.checked_sub(1).ok_or_else(|| RmError::System("empty host allocation".into()))?;
         let mut request = vec![0; sizes.alloc_memory_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, device);
-        put32(&mut request, 8, handle);
-        put32(&mut request, 12, MEMORY_OS_DESCRIPTOR);
-        put32(&mut request, 16, flags);
-        put64(&mut request, 24, address);
-        put64(&mut request, 32, size - 1);
+        put32(&mut request, offset_of!(AllocMemory, client), self.client);
+        put32(&mut request, offset_of!(AllocMemory, device), device);
+        put32(&mut request, offset_of!(AllocMemory, handle), handle);
+        put32(&mut request, offset_of!(AllocMemory, class), MEMORY_OS_DESCRIPTOR);
+        put32(&mut request, offset_of!(AllocMemory, flags), flags);
+        put64(&mut request, offset_of!(AllocMemory, address), address);
+        put64(&mut request, offset_of!(AllocMemory, limit), limit);
         put32(&mut request, sizes.alloc_memory_request_fd, u32::MAX);
         ioctl(&self.gpu_file, ESCAPE_ALLOC_MEMORY, &mut request)?;
         let status = get32(&request, sizes.alloc_memory_request_status);
@@ -301,24 +314,26 @@ impl LinuxRm {
         params: &mut [u8],
     ) -> Result<(u32, Handle), RmError> {
         let sizes = self.sizes;
+        let length =
+            u32::try_from(params.len()).map_err(|_| RmError::System("RM parameters exceed 4 GiB".into()))?;
         let mut aligned = AlignedParams::new(params);
         let mut request = vec![0; sizes.alloc_request];
-        put32(&mut request, 0, root);
-        put32(&mut request, 4, parent);
-        put32(&mut request, 8, handle);
-        put32(&mut request, 12, class);
-        put64(&mut request, 16, aligned.address());
-        put32(&mut request, 24, params.len() as u32);
+        put32(&mut request, offset_of!(Alloc, root), root);
+        put32(&mut request, offset_of!(Alloc, parent), parent);
+        put32(&mut request, offset_of!(Alloc, handle), handle);
+        put32(&mut request, offset_of!(Alloc, class), class);
+        put64(&mut request, offset_of!(Alloc, params), aligned.address());
+        put32(&mut request, offset_of!(Alloc, length), length);
         ioctl(&self.control_file, ESCAPE_ALLOC, &mut request)?;
         aligned.copy_back(params);
-        Ok((get32(&request, sizes.alloc_request_status), get32(&request, 8)))
+        Ok((get32(&request, sizes.alloc_request_status), get32(&request, offset_of!(Alloc, handle))))
     }
 }
 
 impl Rm for LinuxRm {
     fn new_client(&mut self) -> Result<Handle, RmError> {
         let mut params = vec![0; self.sizes.client_params];
-        put32(&mut params, 4, std::process::id());
+        put32(&mut params, offset_of!(ClientParams, pid), std::process::id());
         params[CLIENT_PARAMS_NAME_AT..CLIENT_PARAMS_NAME_AT + CLIENT_NAME.len()].copy_from_slice(CLIENT_NAME);
         let (status, client) = self.raw_alloc(0, 0, 0, ROOT_CLIENT, &mut params)?;
         RmError::check(|| "client".to_owned(), status)?;
@@ -338,14 +353,20 @@ impl Rm for LinuxRm {
 
     fn control(&mut self, object: Handle, command: u32, params: &mut [u8]) -> Result<u32, RmError> {
         let sizes = self.sizes;
+        let length =
+            u32::try_from(params.len()).map_err(|_| RmError::System("RM parameters exceed 4 GiB".into()))?;
         let mut aligned = AlignedParams::new(params);
         let mut request = vec![0; sizes.control_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, object);
-        put32(&mut request, 8, command);
+        put32(&mut request, offset_of!(Control, client), self.client);
+        put32(&mut request, offset_of!(Control, object), object);
+        put32(&mut request, offset_of!(Control, command), command);
         // The RM refuses a control whose parameters have an address and no length.
-        put64(&mut request, 16, if params.is_empty() { 0 } else { aligned.address() });
-        put32(&mut request, 24, params.len() as u32);
+        put64(
+            &mut request,
+            offset_of!(Control, params),
+            if params.is_empty() { 0 } else { aligned.address() },
+        );
+        put32(&mut request, offset_of!(Control, length), length);
         ioctl(&self.control_file, ESCAPE_CONTROL, &mut request)?;
         aligned.copy_back(params);
         Ok(get32(&request, sizes.control_request_status))
@@ -353,12 +374,14 @@ impl Rm for LinuxRm {
 
     fn free(&mut self, parent: Handle, handle: Handle) -> Result<(), RmError> {
         let mut request = vec![0; self.sizes.free_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, parent);
-        put32(&mut request, 8, handle);
+        put32(&mut request, offset_of!(Free, client), self.client);
+        put32(&mut request, offset_of!(Free, parent), parent);
+        put32(&mut request, offset_of!(Free, handle), handle);
         ioctl(&self.control_file, ESCAPE_FREE, &mut request)?;
         let status = get32(&request, self.sizes.free_request_status);
-        RmError::check(|| format!("free {handle:#x}"), status)
+        RmError::check(|| format!("free {handle:#x}"), status)?;
+        self.host_views.remove(&handle);
+        Ok(())
     }
 
     fn alloc_host_pages(
@@ -368,12 +391,19 @@ impl Rm for LinuxRm {
         address: u64,
         size: u64,
     ) -> Result<(), RmError> {
-        self.alloc_host_pages_flags(device, handle, address, size, OS_DESCRIPTOR_FLAGS)
+        let page = page_size().map_err(|error| system("host page size", error))? as u64;
+        let view = HostView::covering(address, size, page)?;
+        self.alloc_host_pages_flags(device, handle, address - view.offset, view.length, OS_DESCRIPTOR_FLAGS)?;
+        if view.length != size {
+            self.host_views.insert(handle, view);
+        }
+        Ok(())
     }
 
     fn map_dma(&mut self, map: &DmaMap) -> Result<(), RmError> {
         let sizes = self.sizes;
-        let mut request = map_dma_request(sizes, self.client, map);
+        let adjusted = self.host_views.get(&map.memory).map(|view| view.mapping(map)).transpose()?;
+        let mut request = map_dma_request(sizes, self.client, adjusted.as_ref().unwrap_or(map));
         ioctl(&self.control_file, ESCAPE_MAP_MEMORY_DMA, &mut request)?;
         let status = get32(&request, sizes.map_dma_request_status);
         RmError::check(|| format!("map at {:#x}", map.address), status)
@@ -389,12 +419,12 @@ impl Rm for LinuxRm {
     ) -> Result<(), RmError> {
         let sizes = self.sizes;
         let mut request = vec![0; sizes.unmap_dma_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, device);
-        put32(&mut request, 8, range);
-        put32(&mut request, 12, memory);
-        put64(&mut request, 24, address);
-        put64(&mut request, 32, length);
+        put32(&mut request, offset_of!(UnmapDma, client), self.client);
+        put32(&mut request, offset_of!(UnmapDma, device), device);
+        put32(&mut request, offset_of!(UnmapDma, range), range);
+        put32(&mut request, offset_of!(UnmapDma, memory), memory);
+        put64(&mut request, offset_of!(UnmapDma, address), address);
+        put64(&mut request, offset_of!(UnmapDma, length), length);
         ioctl(&self.control_file, ESCAPE_UNMAP_MEMORY_DMA, &mut request)?;
         let status = get32(&request, sizes.unmap_dma_request_status);
         RmError::check(|| format!("unmap {address:#x}"), status)
@@ -407,6 +437,10 @@ impl Rm for LinuxRm {
 
     fn export_dmabuf(&mut self, device: Handle, memory: Handle, size: u64) -> Result<OwnedFd, RmError> {
         let sizes = self.sizes;
+        let page = page_size().map_err(|error| system("host page size", error))? as u64;
+        if size == 0 || !size.is_multiple_of(page) || self.host_views.contains_key(&memory) {
+            return Err(RmError::System("dmabuf export needs whole Linux pages".into()));
+        }
         // The memory's file is only a step on the way, and the GEM object holds what it needs.
         let open = OpenOptions::new().read(true).write(true).open(CONTROL_DEVICE);
         let export = open.map_err(|error| system(CONTROL_DEVICE, error))?;
@@ -416,7 +450,8 @@ impl Rm for LinuxRm {
 
         let render = self.open_render_node()?;
         let params = dmabuf::import_params(sizes, export.as_raw_fd());
-        let mut request = dmabuf::import_request(sizes, size, &params);
+        let mut aligned = AlignedParams::new(&params);
+        let mut request = dmabuf::import_request_at(sizes, size, aligned.address(), params.len());
         drm_ioctl(render, dmabuf::import_number(sizes), &mut request)?;
         let handle = dmabuf::imported_handle(sizes, &request);
 
@@ -456,6 +491,13 @@ impl Rm for LinuxRm {
 
     fn ring_doorbell(&mut self, token: u32) {
         assert!(!self.doorbell.is_null(), "the doorbell page is not mapped yet");
+        // Publish the ring and USERD's GP_PUT to the GPU before the Device-memory write.
+        // A release store to GP_PUT alone doesn't order it before the MMIO doorbell.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: this store barrier has no register or stack side effects.
+        unsafe {
+            core::arch::asm!("dsb oshst", options(nostack, preserves_flags));
+        }
         // SAFETY: the page is mapped for the life of the process, and the register is inside it.
         unsafe { ptr::write_volatile(self.doorbell.add(DOORBELL_REGISTER).cast::<u32>(), token) };
     }
@@ -506,6 +548,24 @@ mod tests {
     fn request_numbers_follow_the_kernels_encoding() {
         assert_eq!(request_number(ESCAPE_ALLOC, 32), 0xC020_462B);
         assert_eq!(request_number(ESCAPE_REGISTER_FD, 4), 0xC004_46C9);
+    }
+
+    #[test]
+    fn all_escape_numbers_match_libc_on_glibc_and_musl() {
+        use super::super::abi::*;
+        fn check<T>(escape: u64) {
+            let code = request_number(escape, size_of::<T>()) as libc::Ioctl;
+            assert_eq!(code, libc::_IOWR::<T>(u32::from(b'F'), escape as u32));
+        }
+        check::<Version>(ESCAPE_CHECK_VERSION);
+        check::<RegisterFd>(ESCAPE_REGISTER_FD);
+        check::<Alloc>(ESCAPE_ALLOC);
+        check::<Control>(ESCAPE_CONTROL);
+        check::<Free>(ESCAPE_FREE);
+        check::<AllocMemoryFd>(ESCAPE_ALLOC_MEMORY);
+        check::<MapMemoryFd>(ESCAPE_MAP_MEMORY);
+        check::<MapDma>(ESCAPE_MAP_MEMORY_DMA);
+        check::<UnmapDma>(ESCAPE_UNMAP_MEMORY_DMA);
     }
 
     fn a_map() -> DmaMap {

@@ -1,12 +1,21 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Source: https://github.com/ruxnlabs/guesthouse
 Upstream-Name: pvg, Guesthouse's Linux driver for the Mac host's graphics device
-Comment: The sources of the kernel module pvg, in guest/drivers/linux-pvg of the
- repository above, which DKMS builds for each installed kernel.
+Comment: The sources of the kernel modules, in guest/drivers/linux-pvg and
+ guest/drivers/linux-kosm-bus of the repository above, which DKMS builds for each
+ installed kernel.
 
 Files: usr/src/pvg-*/driver/*
 Copyright: 2026 Guesthouse contributors
 License: GPL-2.0-only
+
+Files: usr/src/pvg-*/bus/* usr/src/pvg-*/Kbuild usr/lib/udev/rules.d/72-guesthouse-bus.rules
+Copyright: 2026 RUXN LLC and contributors
+License: GPL-2.0-only
+
+Files: usr/src/pvg-*/bus/kosm_bus_proto.h usr/src/pvg-*/bus/kosm_bus_proto_services.h
+Copyright: 2026 RUXN LLC and contributors
+License: GPL-2.0-only or MIT
 
 Files: usr/src/pvg-*/driver/kosm_protocol.h usr/src/pvg-*/uapi/*
 Copyright: 2026 Guesthouse contributors

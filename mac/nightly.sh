@@ -415,7 +415,7 @@ while IFS= read -r file; do
     fi
     case $base_name in
         guesthouse-vmm)
-            [ -f "$ent" ] || ent=$here/vmm/entitlements.plist
+            [ -f "$ent" ] || ent=$here/../shared/vmm/entitlements.plist
             ident=com.ruxn.guesthouse.vmm
             ;;
         guesthouse-kosm-helper)

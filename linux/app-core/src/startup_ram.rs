@@ -100,7 +100,12 @@ fn other_slots(context: &Context, machine: &Machine) -> Result<OtherVms> {
         // The daemon and QEMU can both map a GPU VM's RAM and I/O files.
         // A plain VM has no such files. Charge its boot size once, plus any
         // extension that could still become resident.
-        let gpu = backed.is_some() || qemu.words.iter().any(|word| word.starts_with(b"gpupv-render,"));
+        // A native VMM's memory is counted without a GPU too, so there only its I/O space tells.
+        let gpu = if qemu.is_native_vmm() {
+            qemu.words.iter().any(|word| word == b"--gpupv-iomem-fd")
+        } else {
+            backed.is_some() || qemu.words.iter().any(|word| word.starts_with(b"gpupv-render,"))
+        };
         // For a supervised boot the driver can advance only one burst between
         // acknowledgements. The directory lock excludes a second request while
         // we check and launch. Unknown devices keep their entire address range.
@@ -457,6 +462,21 @@ mod tests {
         let plan = budget(&context, &windows()).unwrap();
         assert_eq!(plan.capacity_gib, 14);
         assert_eq!(plan.initial_gib, 9, "keep space for pages not yet charged to Linux");
+    }
+
+    #[test]
+    fn a_native_vm_is_charged_for_io_space_only_with_a_gpu_and_for_ram_it_has_not_touched() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let run = context.paths.run_folder(slots::number(1)).display().to_string();
+        let words = ["/opt/guesthouse-vmm", "--run-dir", &run, "--memory-mb", "6144"];
+        fake_process(&context, 40, &words, &[], "");
+        scratch.write("proc/40/status", format!("RssShmem:\t{} kB\n", 2 << 20));
+        let plain = other_slots(&context, &windows()).unwrap();
+        assert_eq!((plain.committed, plain.pending), (6 * GIB, 4 * GIB));
+        fake_process(&context, 40, &[&words[..], &["--gpupv-iomem-fd", "12"]].concat(), &[], "");
+        let gpu = other_slots(&context, &windows()).unwrap();
+        assert_eq!((gpu.committed, gpu.pending), (8 * GIB, 6 * GIB));
     }
 
     #[test]

@@ -205,7 +205,7 @@ class DropTests(unittest.TestCase):
         absent = str(self.desktop / "no-such-kosm-drop")
         with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": absent}):
             replies = self.exchange(request("hello"))
-            self.assertEqual(replies[0]["version"], 6)
+            self.assertEqual(replies[0]["version"], HELPER["HELPER_VERSION"])
             self.assertEqual(replies[0]["drop_bin"], 1)
             self.assertEqual(replies[0]["drop_stream"], 1)
             self.assertNotIn("drop_shm", replies[0])
@@ -222,7 +222,7 @@ class DropTests(unittest.TestCase):
                     request("drop_begin", name="movie.bin", bytes=len(payload), drop_shm=1),
                     request("drop_end", sha256=checksum),
                 )
-        self.assertEqual(replies[0]["version"], 6)
+        self.assertEqual(replies[0]["version"], HELPER["HELPER_VERSION"])
         self.assertEqual(replies[0]["drop_shm"], 1)
         self.assertEqual(replies[0]["drop_bin"], 1)
         self.assertEqual(replies[0]["drop_stream"], 1)

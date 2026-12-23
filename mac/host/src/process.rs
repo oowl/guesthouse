@@ -49,7 +49,7 @@ pub fn is_running(pid: &Pid) -> bool {
 
 /// Wait for a process inherited from a previous agent, without reaping it.
 /// Check the start time *after* registration too, in case the pid was reused.
-pub(crate) fn wait_for_exit(pid: &Pid) {
+pub fn wait_for_exit(pid: &Pid) {
     use std::time::Duration;
     const RECHECK: Duration = Duration::from_secs(60);
     const RETRY: Duration = Duration::from_millis(500);

@@ -331,6 +331,8 @@ obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out)
 		has_bytes(d->u.data.data, (size_t)d->u.data.length, "air.wg.barrier") &&
 		!has_bytes(d->u.data.data, (size_t)d->u.data.length, "threadgroup_position_in_grid") &&
 		!has_bytes(d->u.data.data, (size_t)d->u.data.length, "thread_position_in_grid");
+	objects[h].u.kosm.pixel_order =
+		has_bytes(d->u.data.data, (size_t)d->u.data.length, "dxmt.rov.per_pixel");
 	return h;
 }
 
@@ -384,7 +386,21 @@ obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name)
 	objects[h].u.kosm.id = fid;
 	objects[h].u.kosm.owns_id = true;
 	objects[h].u.kosm.persistent_compute = l->u.kosm.persistent_compute;
+	objects[h].u.kosm.pixel_order = l->u.kosm.pixel_order;
 	return h;
+}
+
+// Rasterizer ordered views of a shader that runs once a pixel, on a multisampled
+// target: the host GPU runs such a shader for more than one of the pixel's
+// samples, so what it adds up would be wrong. No pipeline then, rather than a
+// wrong picture. A shader that runs for each sample is ordered by sample.
+static bool ordered_views_refused(const struct object *fs, uint32_t samples, obj_handle_t *err_out)
+{
+	if (!fs || !fs->u.kosm.pixel_order || samples <= 1)
+		return false;
+	pvg_log("pipeline refused: rasterizer ordered views at pixel frequency with %u samples", samples);
+	set_error(err_out, "rasterizer ordered views at pixel frequency on a multisampled target");
+	return true;
 }
 
 obj_handle_t wm_kosm_new_compute_pipeline(const struct WMTComputePipelineInfo *info, obj_handle_t *err_out)
@@ -507,11 +523,16 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 		set_error(err_out, "newRenderPipelineState: missing function");
 		return 0;
 	}
+	if (ordered_views_refused(fs, info->raster_sample_count, err_out))
+		return 0;
 	uint32_t arg = KOSM_PL_WRITE_MASK;
 	if (info->logic_operation_enabled && info->alpha_to_coverage_enabled)
 		arg |= KOSM_PL_ALPHA_TO_COVERAGE;
 	if (!pipeline_logic_arg(info->logic_operation_enabled, info->logic_operation, &arg, err_out))
 		return 0;
+	bool multi_draw = info->support_indirect_command_buffers && wm_kosm_multi_draw();
+	if (multi_draw)
+		arg |= KOSM_PL_MULTI_DRAW;
 	pid = wm_kosm_alloc_id(false);
 	if (!pid) {
 		set_error(err_out, "newRenderPipelineState: out of kosm ids");
@@ -544,6 +565,7 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 	objects[h].u.kosm.id = pid;
 	objects[h].u.kosm.owns_id = true;
 	objects[h].u.kosm.blending = blending;
+	objects[h].u.kosm.multi_draw = multi_draw;
 	return h;
 }
 
@@ -563,6 +585,8 @@ obj_handle_t wm_kosm_new_mesh_render_pipeline(const struct WMTMeshRenderPipeline
 		set_error(err_out, "newMeshRenderPipelineState: missing function");
 		return 0;
 	}
+	if (ordered_views_refused(fs, info->raster_sample_count, err_out))
+		return 0;
 	arg = KOSM_PL_WRITE_MASK;
 	if (!pipeline_logic_arg(info->logic_operation_enabled, info->logic_operation, &arg, err_out))
 		return 0;
@@ -645,6 +669,27 @@ bool wm_kosm_has_mesh(void)
 	return dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
 	       (dp->caps.features & KOSM_FEATURE_MESH) != 0 &&
 	       wm_kosm_os_table() && wm_kosm_ms_table();
+}
+
+// The fewest draws of an ExecuteIndirect to hand over in one record, 0 for
+// none: the Mac does not take it, or RUXN_MULTI_DRAW=0. RUXN_MULTI_DRAW=N
+// sets another least number. With few draws single records cost less.
+uint32_t wm_kosm_multi_draw(void)
+{
+	static LONG least = -1;
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+
+	if (!dp || !(dp->caps.features & KOSM_FEATURE_MULTI_DRAW))
+		return 0;
+	if (least < 0) {
+		char value[16];
+		DWORD n = GetEnvironmentVariableA("RUXN_MULTI_DRAW", value, sizeof(value));
+		long v = n && n < sizeof(value) ? strtol(value, NULL, 10) : 32;
+
+		least = v < 0 || v > (long)KOSM_MULTI_COMMIT_MOST ? 32 : v;
+		pvg_log("kosm: indirect draws in one record from %ld on", (long)least);
+	}
+	return (uint32_t)least;
 }
 
 bool wm_kosm_has_timestamps(void)

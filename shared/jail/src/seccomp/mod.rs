@@ -1,8 +1,9 @@
 //! seccomp: which system calls a process may make, as a list of rules the kernel runs on each one.
 //!
 //! Rules are tried in order and the first that matches decides, so the calls made most often go
-//! first: a call costs a couple of instructions for each rule ahead of it. The filter only runs on
-//! x86-64, and a call from any other architecture, or through the x32 numbers, ends the process.
+//! first: a call costs a couple of instructions for each rule ahead of it. The filter runs on
+//! x86-64 and aarch64, and a call from any other architecture, or through the x32 numbers on
+//! x86-64, ends the process.
 
 mod bpf;
 pub mod trap;
@@ -34,6 +35,9 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
     Equals(u8, u32),
+    /// The argument's upper word is this. The others look at the lower one only, which is not enough
+    /// to tell a pointer from none.
+    UpperEquals(u8, u32),
     HasAll(u8, u32),
     HasAny(u8, u32),
     HasNone(u8, u32),
@@ -101,6 +105,18 @@ pub fn ready(filter: &Filter) -> io::Result<Ready> {
 }
 
 impl Ready {
+    /// Installs the pre-compiled filter on this thread without allocating (safe between `fork` and
+    /// `exec`). Stays active across `execve`.
+    pub fn install(&mut self) -> io::Result<()> {
+        no_new_privileges()?;
+        let fprog = libc::sock_fprog { len: self.0.len() as libc::c_ushort, filter: self.0.as_mut_ptr() };
+        // SAFETY: the program lives across the call, and its length matches `self.0`.
+        let done = unsafe {
+            libc::syscall(libc::SYS_seccomp, SET_MODE_FILTER, 0 as libc::c_ulong, &raw const fprog)
+        };
+        if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
     /// Installs the filter on this thread and gives the descriptor its [`Action::Ask`] calls are
     /// answered on. It makes system calls and nothing else.
     pub fn install_listened(&mut self) -> io::Result<RawFd> {

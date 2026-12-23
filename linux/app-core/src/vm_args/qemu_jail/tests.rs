@@ -277,6 +277,14 @@ fn a_jailed_qemu_gets_a_clean_environment() {
     );
     let rules = plan.qemu_jail_plan(&jail(true));
     assert!(granted(&rules, Grant::Own).contains(&"/home/me/Shared".to_owned()));
+    let rules = VmPlan { share_read_only: true, ..plan }.qemu_jail_plan(&jail(true));
+    let given: Vec<Grant> = rules
+        .paths
+        .iter()
+        .filter(|(_, path)| path == Path::new("/home/me/Shared"))
+        .map(|(grant, _)| *grant)
+        .collect();
+    assert_eq!(given, [Grant::Read], "a folder the guest may only read");
 }
 
 #[test]

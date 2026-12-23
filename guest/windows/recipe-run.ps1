@@ -3,9 +3,12 @@
 # to read: begin, waiting winget, start N, alive N B, ok N, fail N and why, and end. Everything the
 # recipe gave is in data.json and is only read as data here: a package id is one argument to winget,
 # and a script is a file of its own that PowerShell runs.
-# $Work is this run's folder in the account's profile, where it writes. $Data is the recipe, which
-# SYSTEM put in C:\ProgramData\Guesthouse\recipe.
-param([string]$Work, [string]$Data = 'C:\ProgramData\Guesthouse\recipe\data.json')
+param(
+    # This run's own folder, in the account's profile. Everything written here goes in it.
+    [string]$Work,
+    # The recipe. SYSTEM wrote it, and the account can read it and no more.
+    [string]$Data = 'C:\ProgramData\Guesthouse\recipe\data.json'
+)
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 # Earlier runs' folders are this account's own, and go.
 Get-ChildItem -LiteralPath (Split-Path -Parent $Work) -Directory -Force -ErrorAction SilentlyContinue |

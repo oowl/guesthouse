@@ -32,7 +32,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 | **Ubuntu guests** · `nvidia-smi`, CUDA, and Vulkan via `nvfwd` | **Windows 11 host** · RTX 5090 shared via Virtual Machine Platform |
 
 > [!NOTE]
-> **Early days.** Linux 0.22.0 is out, Windows 0.17.0 is a preview, and macOS has signed nightlies. NVIDIA and AMD cards are stable, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
+> **Early days.** Linux 0.24.0 is out, Windows 0.17.0 is a preview, and macOS has signed nightlies. NVIDIA and AMD cards are stable, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
 
 ## Install
 
@@ -111,7 +111,7 @@ Copyright (C) 2026 RUXN LLC.
 Licensed under the **RUXN Personal Use License 1.1** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including no scraping for datasets and no training AI models on the code or docs).
 
 - **Commercial / business use:** requires a separate commercial license from RUXN LLC ([x@ruxn.com](mailto:x@ruxn.com)).
-- **Separate open-source components:** Separate open-source components (kernel drivers, QEMU patches, display drivers, WinFsp share helper, standalone Windows guest scripts, Nix/libvirt-spice packaging and docs, and third-party libraries) remain under their own licenses as listed in REUSE.toml, LICENSES/ and THIRD-PARTY.md.
+- **Separate open-source components:** Separate open-source components (kernel drivers, QEMU patches, display drivers, WinFsp share helper, Nix/libvirt-spice packaging and docs, and third-party libraries) remain under their own licenses as listed in REUSE.toml, LICENSES/ and THIRD-PARTY.md.
 - **Earlier releases:** Earlier versions released prior to the license change remain under GPL-2.0-or-later for those versions.
 <!-- LICENSE-SUMMARY:END -->
 

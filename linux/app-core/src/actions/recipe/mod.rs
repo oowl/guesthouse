@@ -119,6 +119,10 @@ pub(super) fn after_install(task: &mut Task) {
 /// is only told. Before they begin, the machine is marked as having had them cut short, so a start
 /// that ends in the middle of them never leads to a second run by itself: that is the user's to ask.
 pub(super) fn after_start(task: &mut Task) {
+    // They are for the Windows this was installed with, and wait for it.
+    if task.machine.starts_from_drive() {
+        return;
+    }
     let Some(chosen) = read_chosen(task.context, &task.machine) else { return };
     // A throwaway would lose what they install at its next start, as after its install.
     let waiting = !task.machine.installing

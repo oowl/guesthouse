@@ -51,12 +51,67 @@ fn socket(args: &[CString]) -> Option<&OsStr> {
     parse_args(args).0
 }
 
+/// One word, so that the entry in guesthouse_vdec.m passes over it as over any other option.
+#[cfg(target_os = "macos")]
+fn vmm_pid(args: &[CString]) -> Option<libc::pid_t> {
+    let value =
+        args.iter().skip(1).filter_map(|arg| arg.to_str().ok()?.strip_prefix("--vmm-pid=")).next_back()?;
+    value.parse().ok().filter(|pid| *pid > 1)
+}
+
+/// Ends this process when `pid`, the machine's `guesthouse-vmm`, does. The decoder connects again
+/// whenever it is dropped, so without this it would go on for ever where no agent is left to stop it.
+#[cfg(target_os = "macos")]
+fn end_with(pid: libc::pid_t) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    // SAFETY: kqueue takes no arguments. The descriptor stays open for the life of the process.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return Err(Error::last_os_error());
+    }
+    let exit = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: a change list of one, and no room for events asked for.
+    if unsafe { libc::kevent(queue, &exit, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        let error = Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            std::process::exit(0);
+        }
+        return Err(error);
+    }
+    std::thread::Builder::new().name("vmm-exit".into()).spawn(move || {
+        // SAFETY: a plain C struct, written by the call below.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: room for the one event asked for.
+            let got = unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
+            if got < 0 && Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            // SAFETY: ends the process without running anything another thread may be in.
+            unsafe { libc::_exit(0) };
+        }
+    })?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> =
         std::env::args_os().map(|arg| CString::new(arg.as_bytes()).expect("no zero byte in argv")).collect();
     let (sock, service) = parse_args(&args);
     if let Some(path) = sock {
+        if let Some(pid) = vmm_pid(&args)
+            && let Err(why) = end_with(pid)
+        {
+            eprintln!("guesthouse-vdec: cannot watch guesthouse-vmm: {why}");
+        }
         // IOSurface assumes the main bundle exists. Let CoreFoundation find it while it can
         // still read the executable's folder, even when running a build under the home folder.
         // SAFETY: the bundle belongs to CoreFoundation and we keep no reference to it.
@@ -96,5 +151,16 @@ mod tests {
         assert_eq!(selected(&[&[b'x'; 103]]), Some(vec![b'x'; 103]));
         assert_eq!(selected(&[&[b'x'; 104]]), None);
         assert_eq!(selected(&[b"--socket"]), None);
+        assert_eq!(selected(&[b"--socket", b"last", b"--vmm-pid=12"]), Some(b"last".to_vec()));
+    }
+
+    #[test]
+    fn the_vmm_is_a_whole_pid_of_another_program() {
+        let pid = |arg: &str| vmm_pid(&[CString::new("vdec").unwrap(), CString::new(arg).unwrap()]);
+        assert_eq!(pid("--vmm-pid=4711"), Some(4711));
+        for bad in ["--vmm-pid", "--vmm-pid=", "--vmm-pid=0", "--vmm-pid=1", "--vmm-pid=-5", "--vmm-pid=12x"]
+        {
+            assert_eq!(pid(bad), None, "{bad}");
+        }
     }
 }

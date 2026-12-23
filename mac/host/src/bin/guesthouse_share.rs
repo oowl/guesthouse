@@ -28,6 +28,37 @@ fn listen(socket: &std::ffi::OsStr) -> std::io::Result<()> {
     serve_listener(share, &UnixListener::bind(socket)?)
 }
 
+/// Ends this process with the machine where no agent is left to do it: once the program that started
+/// it has gone, it lives as long as the VMM whose pid and start time are in `vmm_pid_file`.
+#[cfg(target_os = "macos")]
+fn end_with_vmm(vmm_pid_file: std::path::PathBuf) -> std::io::Result<()> {
+    use guesthouse_core::process;
+    let starter = process::identify(std::os::unix::process::parent_id() as i32);
+    std::thread::Builder::new().name("vmm-exit".into()).spawn(move || {
+        if let Some(starter) = starter {
+            process::wait_for_exit(&starter);
+        }
+        // Read only now: there is no VMM yet when this program starts.
+        if let Some(vmm) = process::read_file(&vmm_pid_file) {
+            process::wait_for_exit(&vmm);
+        }
+        std::process::exit(0);
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn serve(socket: &std::ffi::OsStr, vmm_pid_file: Option<&std::ffi::OsStr>) -> std::process::ExitCode {
+    let watched = vmm_pid_file.map_or(Ok(()), |file| end_with_vmm(file.into()));
+    match watched.and_then(|()| listen(socket)) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("guesthouse-share: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
@@ -35,16 +66,13 @@ fn main() -> std::process::ExitCode {
     match args.as_slice() {
         [] => guesthouse_share_core::run_stdio(),
         [arg] if arg == "--help" => {
-            println!("guesthouse-share --socket PATH");
+            println!("guesthouse-share --socket PATH [--vmm-pid-file PATH]");
             ExitCode::SUCCESS
         }
-        [arg, socket] if arg == "--socket" => match listen(socket) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("guesthouse-share: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        [arg, socket] if arg == "--socket" => serve(socket, None),
+        [arg, socket, flag, file] if arg == "--socket" && flag == "--vmm-pid-file" => {
+            serve(socket, Some(file))
+        }
         _ => ExitCode::from(2),
     }
 }

@@ -61,7 +61,7 @@
 <body>
 <header class="site-top px">
   <a class="brand" href="/"><img src="/icon.svg" alt="" width="44" height="44"><span>Guesthouse</span></a>
-  <span class="chip">0.22.0</span>
+  <span class="chip">0.24.0</span>
   <nav class="nav" aria-label="Primary">
     <a class="nav-wide" href="#hosts">Hosts</a>
     <a class="nav-wide" href="#architecture">Architecture</a>
@@ -77,7 +77,7 @@
 <main>
   <section class="px" style="padding-top: 3rem" aria-labelledby="hero-title">
     <div class="pill-row">
-      <span class="pill pill-green"><span class="pill-dot"></span>Linux 0.22.0 · Windows 0.18.0</span>
+      <span class="pill pill-green"><span class="pill-dot"></span>Linux 0.24.0 · Windows 0.19.0</span>
       <span class="pill pill-amber">macOS Nightly</span>
     </div>
     <h1 class="h1" id="hero-title"><span>One GPU</span><span class="acc">across your host</span><span class="dim">and every VM.</span></h1>
@@ -114,7 +114,7 @@
           <p class="inst-sub">Downloads and SHA-256 verifies the signed, notarized Apple silicon nightly DMG into <code>/Applications</code>.</p>
         </div>
         <div class="panel p4">
-          <code class="cmd url">https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.18.0.exe</code>
+          <code class="cmd url">https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.19.0.exe</code>
           <p class="inst-sub">Windows 11 Home or Pro (x64) via Virtual Machine Platform. <a href="#download">Installer &amp; SHA-256 below</a></p>
         </div>
       </div>
@@ -178,12 +178,12 @@
     </div>
     <div class="gridline g3">
       <article class="card">
-        <div class="card-head"><h3>Linux</h3><span class="pill pill-green"><span class="pill-dot"></span>0.22.0</span></div>
+        <div class="card-head"><h3>Linux</h3><span class="pill pill-green"><span class="pill-dot"></span>0.24.0</span></div>
         <p>KVM, QEMU, a native GPUI desktop app, pure-Rust Wayland/X11/Vulkan viewer, and the <code>guesthouse-vm</code> CLI. Implements Hyper-V GPU-PV for Windows guests and <code>nvfwd</code> / virtio-gpu for Ubuntu, Android, and macOS guests.</p>
         <div class="meta">x86_64 · Native apt/dnf/pacman repos, AppImage, NixOS flake, Proxmox</div>
       </article>
       <article class="card">
-        <div class="card-head"><h3>Windows 11</h3><span class="pill pill-amber">0.18.0 Preview</span></div>
+        <div class="card-head"><h3>Windows 11</h3><span class="pill pill-amber">0.19.0 Preview</span></div>
         <p>Runs on Windows 11 Home or Pro through Virtual Machine Platform, with no Hyper-V Pro license required. Windows and Linux guests share your NVIDIA, AMD, or experimental Intel Arc card.</p>
         <div class="meta">x64 · Native desktop app, system service, WinFsp folder sharing</div>
       </article>
@@ -303,27 +303,27 @@
     </div>
     <div class="gridline g3">
       <article class="card">
-        <div class="card-head"><h3>Linux</h3><span class="pill pill-green"><span class="pill-dot"></span>0.22.0</span></div>
+        <div class="card-head"><h3>Linux</h3><span class="pill pill-green"><span class="pill-dot"></span>0.24.0</span></div>
         <p>x86_64 Linux with KVM. Install via signed native packages (Debian/Ubuntu <code>apt</code>, Fedora <code>dnf</code>, Arch <code>pacman</code>), the universal script, the GUI AppImage, or NixOS / Proxmox.</p>
         <code class="cmd">curl -fsSL https://pkg.ruxn.com/install.sh | sh</code>
         <div class="files">
           <a class="file" href="https://pkg.ruxn.com"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Native Packages</span><span class="meta-r">apt · dnf · pacman</span></a>
-          <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.22.0.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Installer 0.22.0</span><span class="meta-r">AppImage · 282 MB</span></a>
-          <a class="file" href="https://github.com/ruxnlabs/guesthouse/releases/tag/v0.22.0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Release 0.22.0</span><span class="meta-r">x86_64 · 224 MB</span></a>
+          <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.24.0.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Installer 0.24.0</span><span class="meta-r">AppImage · 308 MB</span></a>
+          <a class="file" href="https://github.com/ruxnlabs/guesthouse/releases/tag/v0.24.0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Release 0.24.0</span><span class="meta-r">x86_64 · 244 MB</span></a>
           <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/nixos.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">NixOS Flake</span><span class="meta-r">Docs</span></a>
           <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/proxmox.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Proxmox VE</span><span class="meta-r">Docs</span></a>
         </div>
-        <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.22.0.AppImage.sha256">AppImage SHA-256</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md#packages">Package repos</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/headless.md">Headless CLI</a></p>
+        <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.24.0.AppImage.sha256">AppImage SHA-256</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md#packages">Package repos</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/headless.md">Headless CLI</a></p>
       </article>
       <article class="card">
-        <div class="card-head"><h3>Windows 11</h3><span class="pill pill-amber">0.18.0 Preview</span></div>
+        <div class="card-head"><h3>Windows 11</h3><span class="pill pill-amber">0.19.0 Preview</span></div>
         <p>Windows 11 Home or Pro (x64) with Virtual Machine Platform enabled. Unsigned preview installer: choose <em>More info -> Run anyway</em> in SmartScreen if prompted.</p>
         <div class="files">
-          <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.18.0.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Guesthouse 0.18.0</span><span class="meta-r">Installer · 104.8 MB</span></a>
+          <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.19.0.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Guesthouse 0.19.0</span><span class="meta-r">Installer · 104.8 MB</span></a>
           <a class="file" href="https://remoteman.ruxn.com"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">remoteman</span><span class="meta-r">Remote viewer</span></a>
           <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/windows-host.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Windows Host Guide</span><span class="meta-r">Docs</span></a>
         </div>
-        <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.18.0.exe.sha256">Setup SHA-256</a>. Bundles remoteman and <a href="https://github.com/winfsp/winfsp">WinFsp</a> (GPLv3, <a href="https://files.ruxn.com/p/guesthouse/winfsp-2.2-source.tar.gz">source tarball</a>).</p>
+        <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.19.0.exe.sha256">Setup SHA-256</a>. Bundles remoteman and <a href="https://github.com/winfsp/winfsp">WinFsp</a> (GPLv3, <a href="https://files.ruxn.com/p/guesthouse/winfsp-2.2-source.tar.gz">source tarball</a>).</p>
       </article>
       <article class="card">
         <div class="card-head"><h3>macOS</h3><span class="pill pill-amber">Nightly</span></div>

@@ -28,7 +28,9 @@ const ARGS: &str = "net.ifnames=0 console=tty1 preseed/file=/cdrom/simple-cdd/de
 
 pub(super) fn prepare(launch: &mut Launch) -> Option<TempDir> {
     let iso = launch.installer.as_deref()?;
+    // The prepared kernel is the installer's own, so a guest that restarts would install again.
     if !launch.manual_linux
+        || launch.disk_first
         || launch.answer_disc.is_some()
         || launch.installer_boot.is_some()
         || fs::metadata(iso).ok()?.len() != SIZE

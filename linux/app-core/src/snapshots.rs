@@ -1,22 +1,31 @@
-//! Snapshots: the disk's own, with the firmware file and the TPM kept beside them.
+//! Snapshots: the disk's own, with the firmware file and the TPM kept beside them. A qcow2 disk holds its
+//! part itself, and a raw one's is a copy beside the rest: see [`raw`].
+
+mod going_back;
+pub(crate) mod raw;
+
+pub(crate) use going_back::finish_cut_short;
 
 use crate::actions::Task;
 use crate::auto_snapshot;
 use crate::context::Context;
-use crate::disk_image::disk_info;
+use crate::disk_image::backing::check_before_use;
+use crate::disk_image::format::DiskFormat;
+use crate::disk_image::{disk_info, qemu_img};
 use crate::failure::{Failure, Result};
-use crate::machine::Machine;
+use crate::machine::{Machine, sorted_names};
+use crate::native_limits::check_snapshots;
+use crate::own_files;
 use crate::processes::running_vms;
 use crate::random::random_hex;
 use crate::settings::with_suffix;
 use crate::snapshot_state;
 pub use guesthouse_snapshot_core::linux_host::{MAX_SNAPSHOT_NAME, SNAPSHOT_TAG};
 use guesthouse_snapshot_core::linux_host::{
-    NAME_TAKEN, Place, TAG_RANDOM_BYTES, checked_name, name_taken, note_text, read_note,
+    NAME_TAKEN, Note, Place, TAG_RANDOM_BYTES, checked_name, name_taken, note_text, read_note,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -28,42 +37,64 @@ pub struct Snapshot {
     pub automatic: bool,
 }
 
+/// In the machine's folder.
+pub(crate) const SNAPSHOTS: &str = "snapshots";
+
 pub fn snapshots_folder(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join("snapshots")
+    machine.folder(context).join(SNAPSHOTS)
 }
 
 pub fn snapshot_file(context: &Context, machine: &Machine, tag: &str, suffix: &str) -> PathBuf {
     snapshots_folder(context, machine).join(format!("{tag}{suffix}"))
 }
 
-/// Oldest first. Only what the disk holds and has its firmware file beside it: anything else was made
+/// Oldest first. Only what the disk holds and has the machine's firmware file beside it: anything else was made
 /// some other way, or is what a crash left of an unfinished snapshot.
 pub fn list_snapshots(context: &Context, machine: &Machine) -> Vec<Snapshot> {
-    if !snapshots_folder(context, machine).is_dir() {
+    let folder = snapshots_folder(context, machine);
+    if check_snapshots(machine).is_err() || !folder.is_dir() {
         return Vec::new();
     }
-    let Ok(info) = disk_info(&machine.disk) else { return Vec::new() };
-    let empty = Vec::new();
-    let entries = info["snapshots"].as_array().unwrap_or(&empty);
-    let mut snapshots: Vec<Snapshot> = entries
-        .iter()
-        .filter_map(|entry| {
-            let tag = entry["name"].as_str()?;
-            let saved = fs::read_to_string(snapshot_file(context, machine, tag, ".json")).ok()?;
-            let saved = read_note(&saved)?;
-            snapshot_file(context, machine, tag, ".fd").exists().then(|| Snapshot {
-                tag: tag.to_owned(),
-                name: saved.name,
-                taken: entry["date-sec"].as_i64().unwrap_or(0),
-                automatic: saved.automatic,
-            })
+    let tags = match DiskFormat::of_main(machine) {
+        DiskFormat::Raw => raw::tags(&folder, |tag| snapshot_file(context, machine, tag, ".json")),
+        DiskFormat::Qcow2 => tags_inside(&machine.disk),
+    };
+    let mut snapshots: Vec<Snapshot> = tags
+        .into_iter()
+        .filter_map(|(tag, taken)| {
+            let saved = fs::read_to_string(snapshot_file(context, machine, &tag, ".json")).ok()?;
+            let Note { name, automatic } = read_note(&saved)?;
+            // Ubuntu boots with no firmware file of its own.
+            let whole = machine.vars.is_empty() || snapshot_file(context, machine, &tag, ".fd").exists();
+            whole.then_some(Snapshot { tag, name, taken, automatic })
         })
         .collect();
     snapshots.sort_by_key(|snapshot| snapshot.taken);
     snapshots
 }
 
+/// What the snapshots' folder has that is of none of [`list_snapshots`]. It is of one of a disk kept from
+/// before a switch of the backend, or not whole, and no copy or export has a use for it.
+pub(crate) fn files_of_others(context: &Context, machine: &Machine) -> Vec<PathBuf> {
+    let folder = snapshots_folder(context, machine);
+    let listed = list_snapshots(context, machine);
+    let is_ours = |name: &String| listed.iter().any(|one| name.split('.').next() == Some(&one.tag));
+    let names = sorted_names(&folder).into_iter();
+    names.filter(|name| !is_ours(name)).map(|name| folder.join(name)).collect()
+}
+
+/// The tags of the snapshots a qcow2 holds, whoever made them, each with when it was taken.
+pub(crate) fn tags_inside(disk: &str) -> Vec<(String, i64)> {
+    let Ok(info) = disk_info(disk, DiskFormat::Qcow2) else { return Vec::new() };
+    let entries = info["snapshots"].as_array().cloned().unwrap_or_default();
+    let tag = |entry: &serde_json::Value| {
+        Some((entry["name"].as_str()?.to_owned(), entry["date-sec"].as_i64().unwrap_or(0)))
+    };
+    entries.iter().filter_map(tag).collect()
+}
+
 fn find_snapshot(context: &Context, machine: &Machine, tag: &str) -> Result<Snapshot> {
+    check_snapshots(machine)?;
     let found = list_snapshots(context, machine).into_iter().find(|snapshot| snapshot.tag == tag);
     found.ok_or_else(|| Failure::new("That snapshot is gone."))
 }
@@ -71,6 +102,9 @@ fn find_snapshot(context: &Context, machine: &Machine, tag: &str) -> Result<Snap
 /// Says why this machine's snapshots can't change now. qemu-img refuses a disk that is in use too,
 /// which covers a VM this copy of the app can't see.
 fn snapshot_problem(context: &Context, machine: &Machine) -> Option<Failure> {
+    if let Err(refused) = check_snapshots(machine) {
+        return Some(refused);
+    }
     let running = running_vms(context).get(&context.slot.number()).is_some_and(|qemu| qemu.runs(machine));
     if running {
         return Some(Failure::new("Shut the VM down first."));
@@ -82,16 +116,9 @@ fn change_snapshots(context: &Context, machine: &Machine, arguments: &[&str]) ->
     if let Some(problem) = snapshot_problem(context, machine) {
         return Err(problem);
     }
-    let result = Command::new("qemu-img")
-        .args(["snapshot", "-f", "qcow2"])
-        .args(arguments)
-        .arg(&machine.disk)
-        .output()?;
-    if !result.status.success() {
-        let said = String::from_utf8_lossy(&result.stderr);
-        return Err(Failure(format!("qemu-img refused: {}", said.trim())));
-    }
-    Ok(())
+    check_before_use(&machine.disk, &machine.backing_files, "The VM's snapshots did not change")?;
+    let words = [&["snapshot", "-f", "qcow2"], arguments].concat();
+    qemu_img(&words, &[machine.disk.as_ref()]).map(drop)
 }
 
 /// Copies a folder and what is in it.
@@ -128,35 +155,54 @@ pub(crate) fn make_snapshot(task: &mut Task, name: &str, automatic: bool) -> Res
         return Err(problem);
     }
     task.step(&format!("Taking the snapshot {name}"));
+    own_files::remove_unfinished(context, &machine)?;
     let tag = format!("{SNAPSHOT_TAG}{}", random_hex::<TAG_RANDOM_BYTES>());
-    fs::create_dir_all(snapshots_folder(context, &machine))?;
-    fs::copy(&machine.vars, snapshot_file(context, &machine, &tag, ".fd"))?;
-    let tpm = machine.tpm_folder(context);
-    if tpm.is_dir() {
-        copy_tree(&tpm, &snapshot_file(context, &machine, &tag, ".tpm"))?;
-    }
-    snapshot_state::keep(context, &machine, &snapshot_file(context, &machine, &tag, ".state"))?;
-    let place =
-        Place { nvme: machine.nvme, virtio_disk: machine.virtio_disk, virtio_net: machine.virtio_net };
-    fs::write(snapshot_file(context, &machine, &tag, ".json"), note_text(name, automatic, place))?;
-    let made = auto_snapshot::record::keeping_back_to(context, &machine, || {
-        change_snapshots(context, &machine, &["-c", &tag])
+    // From before the firmware file is copied, so that no VM changes one without the other.
+    let held = match DiskFormat::of_main(&machine) {
+        DiskFormat::Raw => Some(raw::hold_disk(&machine)?),
+        DiskFormat::Qcow2 => None,
+    };
+    let kept = keep_beside(context, &machine, &tag, name, automatic).and_then(|()| match &held {
+        Some(held) => raw::keep(task, &machine, held, &tag),
+        None => auto_snapshot::record::keeping_back_to(context, &machine, || {
+            change_snapshots(context, &machine, &["-c", &tag])
+        }),
     });
-    if let Err(failure) = made {
-        remove_snapshot_files(context, &machine, &tag)?;
+    if let Err(failure) = kept {
+        // Whichever of them were made. What went wrong is the first failure, not one here.
+        let _ = remove_snapshot_files(context, &machine, &tag);
         return Err(failure);
     }
     Ok(tag)
 }
 
-fn remove_snapshot_files(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
-    for suffix in [".fd", ".json"] {
-        fs::remove_file(snapshot_file(context, machine, tag, suffix))?;
+/// Everything of a snapshot but the disk's part, which counts only once the disk has its own.
+fn keep_beside(context: &Context, machine: &Machine, tag: &str, name: &str, automatic: bool) -> Result<()> {
+    fs::create_dir_all(snapshots_folder(context, machine))?;
+    if !machine.vars.is_empty() {
+        fs::copy(&machine.vars, snapshot_file(context, machine, tag, ".fd"))?;
     }
+    let tpm = machine.tpm_folder(context);
+    if tpm.is_dir() {
+        copy_tree(&tpm, &snapshot_file(context, machine, tag, ".tpm"))?;
+    }
+    snapshot_state::keep(context, machine, &snapshot_file(context, machine, tag, ".state"))?;
+    let place =
+        Place { nvme: machine.nvme, virtio_disk: machine.virtio_disk, virtio_net: machine.virtio_net };
+    let note = note_text(name, automatic, place);
+    let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
+    Ok(fs::write(snapshot_file(context, machine, tag, ".json"), if raw { raw::dated(&note) } else { note })?)
+}
+
+fn remove_snapshot_files(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
     for suffix in [".tpm", ".state"] {
         let _ = fs::remove_dir_all(snapshot_file(context, machine, tag, suffix));
     }
     auto_snapshot::record::forget_tag(context, machine, tag);
+    let beside: &[&str] = if machine.vars.is_empty() { &[".json"] } else { &[".fd", ".json"] };
+    let gone = beside.iter().map(|suffix| fs::remove_file(snapshot_file(context, machine, tag, suffix)));
+    // Each is tried, and the first failure is the one that counts.
+    gone.collect::<Vec<_>>().into_iter().collect::<std::io::Result<()>>()?;
     Ok(())
 }
 
@@ -167,21 +213,53 @@ pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
     let snapshot = find_snapshot(context, &machine, tag)?;
     task.step(&format!("Going back to {}", snapshot.name));
-    let new = with_suffix(Path::new(&machine.vars), ".new");
-    let tpm = machine.tpm_folder(context);
-    let new_tpm = with_suffix(&tpm, ".new");
-    let saved_tpm = snapshot_file(context, &machine, tag, ".tpm");
-    fs::copy(snapshot_file(context, &machine, tag, ".fd"), &new)?;
-    let _ = fs::remove_dir_all(&new_tpm);
-    if saved_tpm.is_dir() {
-        copy_tree(&saved_tpm, &new_tpm)?;
+    if DiskFormat::of_main(&machine) == DiskFormat::Raw {
+        return going_back::go_back(task, &snapshot);
     }
+    prepare_snapshot_firmware(context, &machine, tag)?;
     if let Err(failure) = change_snapshots(context, &machine, &["-a", tag]) {
-        fs::remove_file(&new)?;
-        let _ = fs::remove_dir_all(&new_tpm);
+        drop_firmware(context, &machine);
         return Err(failure);
     }
-    fs::rename(&new, &machine.vars)?;
+    place_firmware(context, &machine)?;
+    put_notes_back(task, &snapshot)
+}
+
+/// The firmware file and the TPM a snapshot kept, each beside the machine's own, which changes nothing yet.
+fn prepare_snapshot_firmware(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
+    let [vars, tpm] = [".fd", ".tpm"].map(|suffix| snapshot_file(context, machine, tag, suffix));
+    prepare_firmware(context, machine, &vars, &tpm)
+}
+
+/// Copies these firmware settings and this TPM, if there is one, beside the machine's own.
+pub(crate) fn prepare_firmware(context: &Context, machine: &Machine, vars: &Path, tpm: &Path) -> Result<()> {
+    let new_tpm = with_suffix(&machine.tpm_folder(context), ".new");
+    // Ubuntu boots with no firmware file of its own.
+    if !machine.vars.is_empty() {
+        fs::copy(vars, with_suffix(Path::new(&machine.vars), ".new"))?;
+    }
+    let _ = fs::remove_dir_all(&new_tpm);
+    if tpm.is_dir() {
+        copy_tree(tpm, &new_tpm)?;
+    }
+    Ok(())
+}
+
+/// Takes those copies away again.
+fn drop_firmware(context: &Context, machine: &Machine) {
+    if !machine.vars.is_empty() {
+        let _ = fs::remove_file(with_suffix(Path::new(&machine.vars), ".new"));
+    }
+    let _ = fs::remove_dir_all(with_suffix(&machine.tpm_folder(context), ".new"));
+}
+
+/// Puts what [`prepare_firmware`] copied in place.
+pub(crate) fn place_firmware(context: &Context, machine: &Machine) -> Result<()> {
+    if !machine.vars.is_empty() {
+        fs::rename(with_suffix(Path::new(&machine.vars), ".new"), &machine.vars)?;
+    }
+    let tpm = machine.tpm_folder(context);
+    let new_tpm = with_suffix(&tpm, ".new");
     if new_tpm.is_dir() {
         // The old TPM is put aside, not removed, until the new one is in its place, so no moment
         // leaves the machine with none: see [`finish_tpm_swap`].
@@ -193,15 +271,22 @@ pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
         fs::rename(&new_tpm, &tpm)?;
         let _ = fs::remove_dir_all(&old_tpm);
     }
-    snapshot_state::restore(context, &task.machine, &snapshot_file(context, &machine, tag, ".state"))?;
-    let saved = snapshot_file(context, &machine, tag, ".json");
+    Ok(())
+}
+
+/// Has the machine's notes say what the snapshot's disk holds, once that is the machine's.
+fn put_notes_back(task: &mut Task, snapshot: &Snapshot) -> Result<()> {
+    let (context, kind, tag) = (task.context, task.machine.kind, &snapshot.tag);
+    let state = snapshot_file(context, &task.machine, tag, ".state");
+    snapshot_state::restore(context, &task.machine, &state)?;
+    let saved = snapshot_file(context, &task.machine, tag, ".json");
     snapshot_state::restore_disk_place(context, &mut task.machine, saved)?;
     auto_snapshot::record::went_back(context, &task.machine, tag, &snapshot.name);
     crate::actions::copy_identity::went_back(context, &task.machine);
     // A snapshot from before the app kept which folders Defender leaves out says nothing of them, so
     // the next start asks the guest.
-    if machine.kind == crate::machine::Kind::Windows {
-        crate::scan_exclusions::mark_for_look(&machine.folder(context))?;
+    if kind == crate::machine::Kind::Windows {
+        crate::scan_exclusions::mark_for_look(&task.machine.folder(context))?;
     }
     Ok(())
 }
@@ -232,9 +317,16 @@ pub fn delete_snapshot(task: &mut Task, tag: &str) -> Result<()> {
 /// Deletes the snapshot from the disk and what is kept beside it.
 pub(crate) fn delete_tag(context: &Context, machine: &Machine, tag: &str) -> Result<()> {
     find_snapshot(context, machine, tag)?;
-    auto_snapshot::record::keeping_back_to(context, machine, || {
-        change_snapshots(context, machine, &["-d", tag])
-    })?;
+    if DiskFormat::of_main(machine) == DiskFormat::Raw {
+        if let Some(problem) = snapshot_problem(context, machine) {
+            return Err(problem);
+        }
+        raw::delete(context, machine, tag)?;
+    } else {
+        auto_snapshot::record::keeping_back_to(context, machine, || {
+            change_snapshots(context, machine, &["-d", tag])
+        })?;
+    }
     remove_snapshot_files(context, machine, tag)
 }
 
@@ -253,7 +345,7 @@ mod tests {
     use crate::testing::{Scratch, scratch_context};
     use crate::vm_host::stand_in::RecordingHost;
     use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn a_swap_of_the_tpm_that_was_cut_short_is_finished_or_undone_before_a_start() {
@@ -367,9 +459,13 @@ mod tests {
         go_back(&mut task, &second.tag).unwrap();
         assert!(holds(&machine.disk, 0x22) && firmware(&machine) == "second");
         grow(&mut task, 2).unwrap();
-        assert_eq!(disk_size_gib(&machine.disk).unwrap(), 2.0);
+        assert_eq!(disk_size_gib(&machine.disk, DiskFormat::Qcow2).unwrap(), 2.0);
         go_back(&mut task, &first.tag).unwrap();
-        assert_eq!(disk_size_gib(&machine.disk).unwrap(), 1.0, "the disk's size goes back too");
+        assert_eq!(
+            disk_size_gib(&machine.disk, DiskFormat::Qcow2).unwrap(),
+            1.0,
+            "the disk's size goes back too"
+        );
         assert!(holds(&machine.disk, 0x11));
         delete_snapshot(&mut task, &second.tag).unwrap();
         let left: Vec<String> =

@@ -133,6 +133,20 @@ fn a_refresh_that_fails_leaves_the_old_clean_state() {
     assert!(!machine.folder(&context).join(MARK_FILE).exists());
 }
 
+#[test]
+fn a_clean_state_with_no_way_back_to_it_is_not_refreshed() {
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    let machine = throwaway(&context, &scratch);
+    let native =
+        Machine { disk: "/dev/null".into(), vmm_backend: crate::vmm_backend::VmmBackend::Native, ..machine };
+    let host = Run { context: &context, stays: true, disks: Mutex::default() };
+    let mut task = Task::new(&context, &host, REFRESH_CLEAN_TASK, native);
+    let refused = refresh_clean_state(&mut task).unwrap_err().0;
+    assert_eq!(refused, format!("{} {KEPT}", crate::native_limits::NO_SNAPSHOTS));
+    assert!(host.disks.lock().unwrap().is_empty(), "nothing was started");
+}
+
 /// The app went while a refresh ran: the next start of the throwaway goes back first.
 #[test]
 fn a_refresh_cut_short_is_put_back_before_the_next_run() {

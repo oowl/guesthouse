@@ -417,6 +417,7 @@ void wm_kosm_free_cb(struct wm_kosm_cb *cb)
 	if (cb->chunks != &cb->first_chunk)
 		free(cb->chunks);
 	free(cb->inlines);
+	free(cb->multi_waiting);
 	if (cb->waits != &cb->first_wait)
 		free(cb->waits);
 	if (cb->signals != &cb->first_signal)

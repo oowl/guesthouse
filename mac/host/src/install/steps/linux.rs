@@ -212,7 +212,8 @@ impl RealSteps<'_> {
         set_keys(&folder, &changes)?;
         let _ = fs::remove_dir_all(folder.join(BOOT_FOLDER));
         let id = self.setup.id.clone();
-        if self.control.machine_state(&id).0 != "running" {
+        // One whose guest restarts just then is on its way back up by itself.
+        if matches!(self.control.machine_state(&id).0.as_str(), "off" | "failed") {
             self.control.start(&id).map_err(StepError::new)?;
         }
         let usual = match guest {

@@ -10,56 +10,70 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-const KEY: &str = "0123456789abcdef0123456789abcdef";
+/// What keeps a pretend helper within reach, and the app's side of its key.
+struct Reach {
+    app: Scratch,
+    _qemu: QemuStandIn,
+}
 
-/// A helper that gives each connection the next answer, and passes on what it was sent once the
-/// caller has shown it has the key, which the scratch folder keeps; a caller that doesn't gets nothing.
-fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, (QemuStandIn, Scratch)) {
+impl Reach {
+    const KEY_FILE: &str = "key";
+}
+
+/// The request a caller makes, with the bytes that follow a put. Nothing from one that hasn't the key.
+fn hear(stream: &mut TcpStream, key: &str) -> Option<Vec<u8>> {
+    helper_key::stand_in::answer(stream, key)?;
+    let mut reader = BufReader::new(stream);
+    let mut heard = Vec::new();
+    reader.read_until(b'\n', &mut heard).unwrap();
+    let line = text(&heard);
+    if let Some(put) = line.strip_prefix("put ") {
+        let length = put.trim_end().rsplit(' ').next().unwrap().parse().unwrap();
+        reader.take(length).read_to_end(&mut heard).unwrap();
+    }
+    Some(heard)
+}
+
+/// A helper with an answer for each connection it gets, in order. What it was asked comes out of the
+/// receiver, which ends when the answers do.
+fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, Reach) {
+    let key = "7d".repeat(16);
+    let app = Scratch::new();
+    let kept = HelperKey::in_file(app.write(Reach::KEY_FILE, format!("{key}\n")));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let answers: Vec<Vec<u8>> = answers.iter().map(|answer| answer.to_vec()).collect();
     let (sent, requests) = channel();
     thread::spawn(move || {
         for answer in answers {
-            let (mut stream, _) = listener.accept().unwrap();
-            if crate::helper_key::stand_in::answer(&mut stream, KEY).is_none() {
-                continue;
+            let mut stream = listener.accept().unwrap().0;
+            if let Some(request) = hear(&mut stream, &key) {
+                sent.send(request).unwrap();
+                stream.write_all(&answer).unwrap();
             }
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request = Vec::new();
-            reader.read_until(b'\n', &mut request).unwrap();
-            // A put's last word is how many bytes follow.
-            let line = String::from_utf8_lossy(&request).into_owned();
-            let words: Vec<&str> = line.split_whitespace().collect();
-            if words.first() == Some(&"put") {
-                let mut body = vec![0; words[3].parse().unwrap()];
-                reader.read_exact(&mut body).unwrap();
-                request.extend(body);
-            }
-            sent.send(request).unwrap();
-            stream.write_all(&answer).unwrap();
         }
     });
     let qemu = QemuStandIn::forwarding(crate::network::GUEST_FILES_PORT, port);
-    let scratch = Scratch::new();
-    let key = scratch.write("files.key", format!("{KEY}\n"));
-    (Helper::new(qemu.end(), HelperKey::in_file(key)), requests, (qemu, scratch))
+    (Helper::new(qemu.end(), kept), requests, Reach { app, _qemu: qemu })
+}
+
+/// Has the app keep another key, or none, asks the helper whether it is there, and says whether it took
+/// that and what it heard. Its answer is the right one each time.
+fn greeted_with(change: impl FnOnce(&Scratch)) -> (bool, Option<String>) {
+    let greeting = format!("{VERSION}\n");
+    let (helper, requests, reach) = fake_helper(&[greeting.as_bytes()]);
+    change(&reach.app);
+    let taken = helper.answers();
+    (taken, requests.recv_timeout(Duration::from_millis(500)).ok().map(|request| text(&request)))
 }
 
 #[test]
-fn a_helper_with_another_key_is_told_nothing() {
-    let (helper, requests, (_qemu, scratch)) = fake_helper(&[b"files 1\n"]);
-    scratch.write("files.key", "ffffffffffffffffffffffffffffffff\n");
-    assert!(!helper.answers());
-    assert!(requests.recv_timeout(Duration::from_millis(500)).is_err(), "nothing was asked");
-}
-
-#[test]
-fn a_helper_no_start_gave_a_key_is_not_asked() {
-    let (helper, requests, (_qemu, scratch)) = fake_helper(&[b"Guesthouse\n"]);
-    fs::remove_file(scratch.path("files.key")).unwrap();
-    assert!(!helper.answers());
-    assert!(requests.try_recv().is_err(), "nothing was sent");
+fn only_the_key_of_the_helpers_last_start_gets_a_request_through() {
+    assert_eq!(greeted_with(|_| {}), (true, Some("hello\n".to_owned())));
+    let of_an_older_start = greeted_with(|app| drop(app.write(Reach::KEY_FILE, "e8".repeat(16))));
+    assert_eq!(of_an_older_start, (false, None));
+    let of_no_start = greeted_with(|app| fs::remove_file(app.path(Reach::KEY_FILE)).unwrap());
+    assert_eq!(of_no_start, (false, None));
 }
 
 fn text(request: &[u8]) -> String {
@@ -120,15 +134,15 @@ fn two_dropped_files_of_one_name_both_arrive() {
 }
 
 #[test]
-fn sending_makes_the_folders_and_puts_the_files_with_the_token_first() {
+fn sending_makes_the_folders_first_and_then_puts_the_files_in_them() {
     let scratch = Scratch::new();
     fs::create_dir_all(scratch.path("trip")).unwrap();
     fs::write(scratch.path("trip/a.txt"), "hello").unwrap();
     let (helper, requests, _qemu) = fake_helper(&[b"ok\n", b"ok\n"]);
     let files = dropped_files(&[scratch.path("trip")]);
     send(&helper, "d1", &files, &AtomicBool::new(false)).unwrap();
-    assert_eq!(text(&requests.recv().unwrap()), "folder d1 dHJpcA==\n");
-    assert_eq!(text(&requests.recv().unwrap()), "put d1 dHJpcC9hLnR4dA== 5\nhello");
+    let asked: Vec<String> = requests.iter().map(|request| text(&request)).collect();
+    assert_eq!(asked, ["folder d1 dHJpcA==\n", "put d1 dHJpcC9hLnR4dA== 5\nhello"]);
 }
 
 #[test]
@@ -150,7 +164,8 @@ fn the_drag_says_whether_a_press_can_reach_it_and_how_it_ended() {
     assert!(helper.drag("d1").unwrap());
     assert!(!helper.drag("d1").unwrap());
     assert_eq!(helper.wait(Until::Ended, Duration::from_millis(250)).unwrap(), DragState::OnDesktop);
-    assert_eq!(text(&requests.iter().nth(2).unwrap()), "wait ended 250\n");
+    let third = requests.iter().nth(2).map(|request| text(&request));
+    assert_eq!(third.as_deref(), Some("wait ended 250\n"), "after the two drags");
     // A helper that isn't there closes without a word, and an older app's says so.
     assert!(!helper.answers());
     assert!(!helper.answers());
@@ -168,7 +183,8 @@ fn a_caught_drag_lists_its_files_and_they_land_under_the_folder() {
     assert_eq!(dragged, [scratch.path("out/trip"), scratch.path("out/b.txt")]);
     assert_eq!(fs::read_to_string(scratch.path("out/trip/a.txt")).unwrap(), "hello");
     assert_eq!(fs::read_to_string(scratch.path("out/b.txt")).unwrap(), "hi");
-    assert_eq!(text(&requests.iter().nth(1).unwrap()), "get dHJpcC9hLnR4dA==\n");
+    let asked: Vec<String> = requests.iter().map(|request| text(&request)).collect();
+    assert_eq!(asked[1..], ["get dHJpcC9hLnR4dA==\n", "get Yi50eHQ=\n"], "one request a file, none a folder");
 }
 
 #[test]

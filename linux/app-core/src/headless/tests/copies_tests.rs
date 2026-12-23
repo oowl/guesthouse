@@ -115,7 +115,10 @@ fn export_and_import_are_checked_and_an_import_says_what_it_made() {
     crate::export::export(&mut task, &file.to_string_lossy()).unwrap();
     let (out, result) = said(&to, &format!("import {} --name Moved", file.display()));
     assert_eq!(result, Ok(()));
-    assert!(out.starts_with("Reading ") && out.ends_with("Moved is made, as moved.\n"), "{out}");
+    assert!(
+        out.starts_with("Reading ") && out.ends_with("Moved is made, as moved. It runs on QEMU.\n"),
+        "{out}"
+    );
 }
 
 #[test]

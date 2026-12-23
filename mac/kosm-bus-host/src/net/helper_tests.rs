@@ -22,18 +22,23 @@ use crate::{NetGuestFwd, NetHostFwd, RaiseMsixHandler};
 use smoltcp::iface::SocketSet;
 use smoltcp::socket::tcp;
 use smoltcp::wire::{EthernetAddress, IpAddress, IpEndpoint};
+#[cfg(target_os = "macos")]
 use std::ffi::{c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 const SUBPROC_SOCK_ENV: &str = "GH_KNET_HELPER_SUBPROC_SOCK";
+#[cfg(target_os = "macos")]
 const JAILED_HELPER_SOCK_ENV: &str = "GH_KNET_JAILED_HELPER_SOCK";
 
 #[test]
@@ -483,16 +488,16 @@ fn send_many_fds_raw(sock_fd: RawFd, payload: &[u8; NET_SUP_MSG_BYTES], fds: &[R
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as libc::socklen_t;
+    msg.msg_controllen = cmsg_space as _;
     // SAFETY: `ctrl` holds `cmsg_space` bytes aligned to 8 bytes.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         assert!(!cmsg.is_null());
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = cmsg_len;
+        (*cmsg).cmsg_len = cmsg_len as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes as usize);
-        let n = libc::sendmsg(sock_fd, &msg, 0);
+        let n = libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS);
         assert_eq!(n, payload.len() as isize, "sendmsg 32 FDs failed: {}", io::Error::last_os_error());
     }
 }
@@ -526,6 +531,63 @@ fn helper_sec_w3c_09_msg_ctrunc_32_fds_triggers_fatal_ctrunc_and_clean_exit() {
 
     handle.join().unwrap().expect("BoundNetHelper must exit cleanly on MSG_CTRUNC");
     assert!(!sock_path.exists());
+}
+
+/// What the app relies on when it can't see whose socket took a connection to a forward.
+#[test]
+fn a_helper_ends_with_its_engine_and_nobody_gets_its_forwards_before_that() {
+    let dir = TempDir::new("engine-ends");
+    let socket_path = dir.path().join("net-sup.sock");
+    let net = NetConfig {
+        host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 8765, udp: false }],
+        ..NetConfig::default()
+    };
+    let config =
+        NetHelperConfig { socket_path: socket_path.clone(), net: net.clone(), bridge_interface: None };
+    let helper = BoundNetHelper::bind(config).unwrap().with_forwards_until_exit().unwrap();
+    let port = helper.bound_hostfwd_ports()[0].0;
+    let (end_engine, stop) = (helper.end_engine_fn(), helper.stop_handle());
+    let runs = std::thread::spawn(move || helper.run());
+    let callbacks = make_rx_irq_callbacks(Arc::new(AtomicU64::new(0)));
+    let _session = NetService::start_with_helper(dir.path(), &net, &socket_path, callbacks).unwrap();
+    end_engine();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !runs.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ended = runs.is_finished();
+    stop.stop();
+    runs.join().unwrap().unwrap();
+    assert!(ended, "it goes on without its engine");
+
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap_err();
+    assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
+}
+
+/// Its forwards are gone with the engine that got no thread, and it would hold their ports for nobody.
+#[test]
+fn a_helper_ends_that_gets_no_thread_for_its_engine() {
+    let dir = TempDir::new("no-thread");
+    let socket_path = dir.path().join("net-sup.sock");
+    let config = NetHelperConfig {
+        socket_path: socket_path.clone(),
+        net: NetConfig::default(),
+        bridge_interface: None,
+    };
+    let helper = BoundNetHelper::bind(config).unwrap().without_threads();
+    let stop = helper.stop_handle();
+    let runs = std::thread::spawn(move || helper.run());
+    let callbacks = make_rx_irq_callbacks(Arc::new(AtomicU64::new(0)));
+    let session = NetService::start_with_helper(dir.path(), &NetConfig::default(), &socket_path, callbacks);
+    assert!(session.is_err());
+    let end = Instant::now() + Duration::from_secs(5);
+    while !runs.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ended = runs.is_finished();
+    stop.stop();
+    runs.join().unwrap().unwrap();
+    assert!(ended, "it goes on without its engine");
 }
 
 #[test]
@@ -580,6 +642,7 @@ fn helper_frame_bridge_dhcpv4_bounds_and_reset() {
     assert_eq!(&rx_buf[ETH_HLEN + 28 + 4..ETH_HLEN + 28 + 8], &[0x12, 0x34, 0x56, 0x78]);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn helper_net_service_operates_inside_deny_default_seatbelt() {
     let dir = TempDir::new("seatbelt");
@@ -635,6 +698,7 @@ fn helper_net_service_operates_inside_deny_default_seatbelt() {
     assert!(helper.reset_count() >= 1, "child RESET RPC inside Seatbelt did not reach helper");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn helper_seatbelt_child_proc() {
     let Ok(sock_env) = std::env::var(SUBPROC_SOCK_ENV) else {
@@ -713,6 +777,7 @@ fn helper_seatbelt_child_proc() {
     });
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn helper_sec_w3c_03_prebound_hostfwd_runs_inside_hardened_net_helper_seatbelt() {
     let dir = TempDir::new("jailed_helper");
@@ -780,6 +845,7 @@ fn helper_sec_w3c_03_prebound_hostfwd_runs_inside_hardened_net_helper_seatbelt()
     assert!(!sock_path.exists(), "jailed BoundNetHelper must unlink net-sup.sock inside Seatbelt");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn helper_jailed_bound_child_proc() {
     let Ok(sock_env) = std::env::var(JAILED_HELPER_SOCK_ENV) else {

@@ -1,93 +1,212 @@
-//! The repo's own guest folder: everything the app sends is there, and nothing that must not be.
+//! The guest's scripts, read as they are in the repo: that every one the app sends is there, and rules
+//! that hold for all of them. What each script does is tested by running it, in guest/scripts.
 
 #![cfg(target_os = "linux")]
 
+use guesthouse_remote_view_core::install::TAKE_OVER_MARK;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const SENT_TO_THE_GUEST: [&str; 35] = [
-    "SetupComplete.cmd",
-    "amd-media-foundation.ps1",
-    "api-check.ps1",
-    "autounattend.xml",
-    "check.ps1",
-    "clipboard-ask.ps1",
-    "console.ps1",
-    "display-remove.ps1",
-    "display-name.ps1",
-    "display.ps1",
-    "finish.ps1",
-    "guest-rights.ps1",
-    "guest-tools.ps1",
-    "handover.ps1",
-    "helper-link.ps1",
-    "helper-start.ps1",
-    "helper-stop.ps1",
-    "idle.ps1",
-    "lean-check.ps1",
-    "lean-start.ps1",
-    "lean.ps1",
-    "logon-secret.ps1",
-    "nv-files.ps1",
-    "nv-media-foundation.ps1",
-    "nv-profiles.ps1",
-    "nv-store.ps1",
-    "nvme-ready.ps1",
-    "scan-exclusions.ps1",
-    "session.ps1",
-    "setmode.ps1",
-    "setup.ps1",
-    "share-start.ps1",
-    "uninstall.ps1",
-    "window-size-ask.ps1",
-    "window-speed.ps1",
-];
+const TAKE_OVER_SCRIPTS: &str = "guest/drivers/windows-display/setup";
 
-fn guest_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows").join(name)
+fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
 }
 
-/// A file of the viewer's helpers, which are Guesthouse's program in the guest.
-fn viewer_file(name: &str) -> String {
-    fs::read_to_string(guest_file("app/src/viewer").join(name)).unwrap()
+fn read(path: &str) -> String {
+    fs::read_to_string(repo(path)).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
-/// Verifies session helpers authenticate with per-start keys and never touch the agent token.
-#[test]
-fn no_helper_in_the_users_session_is_given_the_token() {
-    let start = fs::read_to_string(guest_file("helper-start.ps1")).unwrap();
-    assert!(!start.contains("icacls") && !start.contains("token"), "{start}");
-    assert!(start.contains("Start-ViewerHelper -Name $helperName -Port $helper.Port "), "{start}");
-    let viewer = viewer_file("../viewer.rs") + &viewer_file("windows.rs");
-    assert!(!viewer.contains("token.txt"));
-    assert!(viewer.contains("pub fn read_key() -> Option<String> {"), "each helper reads its key");
-    assert!(viewer.contains("key_from(&String::from_utf8_lossy(&input))"));
-    for ask in ["clipboard-ask.ps1", "window-size-ask.ps1"] {
-        let text = fs::read_to_string(guest_file(ask)).unwrap();
-        assert!(text.contains("$helper = Connect-ViewerHelper 87"), "{ask}");
-        assert!(!text.contains("token.txt") && !text.contains("WriteLine($key"), "{ask}");
+fn guest(name: &str) -> String {
+    read(&format!("guest/windows/{name}"))
+}
+
+/// Every PowerShell file in a folder of the repo, by name.
+fn scripts_in(folder: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = fs::read_dir(repo(folder))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".ps1"))
+        .map(|name| (name.clone(), read(&format!("{folder}/{name}"))))
+        .collect();
+    found.sort();
+    found
+}
+
+/// All that gets into a guest: what the app sends and what is on the install disc.
+fn sent() -> Vec<(String, String)> {
+    ["guest/windows", TAKE_OVER_SCRIPTS, "linux/app-core/data"].into_iter().flat_map(scripts_in).collect()
+}
+
+/// A script's lines that do something, without the ones that are only a comment.
+fn working_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|line| !line.trim_start().starts_with('#'))
+}
+
+fn rust_files(folder: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(folder).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, found);
+        } else if path.extension().is_some_and(|ending| ending == "rs") {
+            found.push(path);
+        }
     }
-    // The program makes the key and gives it to the helper on its input: no script has it.
-    let session = fs::read_to_string(guest_file("session.ps1")).unwrap();
-    assert!(session.contains("Invoke-InSession (\"start $Name $Port $(Get-HelperLeft $Deadline)\""));
-    for name in SENT_TO_THE_GUEST {
-        let text = fs::read(guest_file(name)).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&text).contains("token.txt /grant"),
-            "{name} lets someone read the token"
-        );
+}
+
+/// Each script the app names in its code is in the repo, where the packages take it from.
+#[test]
+fn every_script_the_app_names_is_there() {
+    let mut sources = Vec::new();
+    rust_files(&repo("linux/app-core/src"), &mut sources);
+    let mut named: BTreeSet<String> = sources
+        .iter()
+        .flat_map(|path| fs::read_to_string(path).unwrap().split('"').map(str::to_owned).collect::<Vec<_>>())
+        .filter(|word| word.ends_with(".ps1") || word.ends_with(".cmd"))
+        .filter(|word| !word.starts_with('.'))
+        .filter(|word| word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+        .collect();
+    // Named by the helper it asks.
+    named.extend(["clipboard-ask.ps1".to_owned(), "window-size-ask.ps1".to_owned()]);
+    for expected in
+        ["guest-tools.ps1", "guest-rights.ps1", "helper-stop.ps1", "setup.ps1", "SetupComplete.cmd"]
+    {
+        assert!(named.contains(expected), "this test no longer finds {expected} in the code");
     }
-    let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
-    assert!(
-        rights.contains("$token = Join-Path $Folder 'token.txt'")
-            && rights.contains("Set-TokenRules $token $ownerSid")
-    );
+    assert!(named.len() >= 35, "this test finds too few: {named:?}");
+    let missing: Vec<&String> = named
+        .iter()
+        .filter(|name| {
+            let folders = ["guest/windows", TAKE_OVER_SCRIPTS, "linux/app-core/data"];
+            !folders.iter().any(|folder| repo(folder).join(name).is_file())
+        })
+        .collect();
+    assert!(missing.is_empty(), "the app names these and they are not there: {missing:?}");
+}
+
+/// Windows PowerShell reads a file without a mark in the guest's own code page.
+#[test]
+fn the_tools_scripts_are_plain_ascii() {
+    for name in ["guest-tools.ps1", "handover.ps1", "uninstall.ps1", "guest-rights.ps1", "helper-stop.ps1"] {
+        assert!(guest(name).is_ascii(), "{name}");
+    }
+}
+
+/// The agent's token opens all of the guest. The viewer's helpers run as the user and have keys of their own,
+/// which the program makes.
+#[test]
+fn no_helper_gets_the_token() {
+    let start = guest("helper-start.ps1");
+    assert!(!start.contains("icacls") && !start.contains("token"));
+    for (name, text) in sent() {
+        for line in working_lines(&text) {
+            let gives = ["icacls", "Set-Acl", "AccessRule", "/grant"].iter().any(|word| line.contains(word));
+            assert!(!(gives && line.contains("token.txt")), "{name} gives rights on the token: {line}");
+        }
+    }
+}
+
+/// The two scripts that ask a helper show it the key and never touch the token, and session.ps1 leaves
+/// the keys to the program.
+#[test]
+fn the_ask_scripts_go_by_the_helpers_keys() {
+    for (name, port) in [("clipboard-ask.ps1", 8766), ("window-size-ask.ps1", 8768)] {
+        let text = guest(name);
+        assert!(text.contains(&format!("Connect-ViewerHelper {port}")), "{name}");
+        assert!(!text.contains("token.txt"), "{name}");
+    }
+    let session = guest("session.ps1");
+    assert!(session.contains("in-session") && !session.contains("RandomNumberGenerator"));
+}
+
+/// The helper's key reaches it on its input, where no other program can read it as it could a command
+/// line, and a helper that can't have its port ends, so that the next start can try again.
+#[test]
+fn a_helper_reads_its_key_and_ends_without_its_port() {
+    let viewer = read("guest/windows/app/src/viewer/windows.rs");
+    assert!(viewer.contains("std::io::stdin()"));
+    assert!(viewer.contains("let Ok(listener) = TcpListener::bind(address) else { return 1 };"));
+}
+
+/// Folders and the token are guest-rights.ps1's, by the accounts' numbers, and it knows nobody's name.
+#[test]
+fn the_folders_rules_name_no_account() {
+    let rights = guest("guest-rights.ps1");
+    assert!(rights.contains("token.txt") && rights.contains("'keys'"));
+    // S-1-5-4 is whoever is signed in.
+    for word in ["@USER@", "S-1-5-4'", "$env:USERNAME"] {
+        assert!(!rights.contains(word), "{word}");
+    }
+}
+
+/// Windows' groups have other names in other languages.
+#[test]
+fn no_script_goes_by_a_groups_english_name() {
+    for (name, text) in sent() {
+        if let Some(line) = working_lines(&text).find(|line| line.contains("Administrators")) {
+            panic!("{name}: {line}");
+        }
+    }
 }
 
 #[test]
-fn everything_the_app_sends_is_in_the_repo() {
-    for name in SENT_TO_THE_GUEST {
-        assert!(guest_file(name).is_file(), "{name} is missing");
+fn the_install_check_goes_by_numbers_and_finds_either_agent() {
+    let check = guest("check.ps1");
+    for text in [
+        "$administrators = 'S-1-5-32-544'",
+        "-SID $administrators",
+        "'GuesthouseAgent'",
+        "'Automatic'",
+        "gpupv-agent",
+        "$user = '@USER@'",
+    ] {
+        assert!(check.contains(text), "{text}");
+    }
+    assert!(!check.contains("gpupv$"));
+}
+
+/// The install lets only the host's end of the network reach the agent, and leaves a task that runs it
+/// where the service couldn't be made.
+#[test]
+fn the_install_opens_the_agent_to_the_host_alone() {
+    let setup = guest("setup.ps1");
+    assert!(setup.contains("-RemoteAddress 10.0.2.2"));
+    assert!(setup.contains("Register-ScheduledTask -TaskName 'gpupv-agent'"));
+}
+
+/// The work at the console is the helper's to start, by console.ps1, and no task's.
+#[test]
+fn the_consoles_work_needs_no_task() {
+    let install = read(&format!("{TAKE_OVER_SCRIPTS}/install-take-over.ps1"));
+    let console = guest("console.ps1");
+    for text in [&guest("finish.ps1"), &install] {
+        assert!(!text.contains("Register-ScheduledTask"));
+    }
+    assert!(install.contains("take-over.txt") && console.contains("take-over.txt"));
+    assert!(console.contains("setmode.ps1"));
+    assert!(guest("report.ps1").contains(r"cap\console.log"));
+    let take_over = read(&format!("{TAKE_OVER_SCRIPTS}/take-over-display.ps1"));
+    assert!(take_over.contains(TAKE_OVER_MARK), "remote view takes a script without it for an old one");
+    assert!(!take_over.contains("$Log") && !take_over.contains("Out-File"));
+}
+
+/// A task in a person's session shows no window: Windows Terminal ignores a hidden window style, so it
+/// goes through conhost. The three that make tasks for SYSTEM have no desktop to show one on.
+#[test]
+fn no_task_opens_a_window_in_somebodys_session() {
+    for (name, text) in sent() {
+        if ["setup.ps1", "guest-tools.ps1", "handover.ps1"].contains(&name.as_str()) {
+            continue;
+        }
+        for line in working_lines(&text).filter(|line| line.contains("New-ScheduledTaskAction")) {
+            assert!(line.contains("-Execute conhost.exe -Argument "), "{name}: {line}");
+            assert!(
+                line.contains("--headless powershell.exe") && !line.contains("WindowStyle"),
+                "{name}: {line}"
+            );
+        }
     }
 }
 
@@ -95,7 +214,7 @@ fn everything_the_app_sends_is_in_the_repo() {
 /// touch the ones under its own name, and never names a folder the user didn't make or install into.
 #[test]
 fn the_window_speed_script_removes_only_its_own_entries() {
-    let script = fs::read_to_string(guest_file("window-speed.ps1")).unwrap();
+    let script = guest("window-speed.ps1");
     assert!(script.contains("$ours = 'guesthouse-window-speed-'"));
     let removals: Vec<&str> = script.lines().filter(|line| line.contains("Remove-Item")).collect();
     assert_eq!(removals.len(), 2, "{removals:?}");
@@ -111,7 +230,7 @@ fn the_window_speed_script_removes_only_its_own_entries() {
 /// takes an entry read from it.
 #[test]
 fn the_transforms_script_registers_only_what_the_drivers_inf_asks_for() {
-    let script = fs::read_to_string(guest_file("nv-media-foundation.ps1")).unwrap();
+    let script = guest("nv-media-foundation.ps1");
     let code: Vec<&str> = script.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
     let id = regex::Regex::new("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}").unwrap();
     for line in &code {
@@ -135,7 +254,7 @@ fn the_transforms_script_registers_only_what_the_drivers_inf_asks_for() {
 /// INF, as that is how a changed driver's are taken.
 #[test]
 fn the_transforms_script_leaves_the_switch_as_someone_set_it() {
-    let script = fs::read_to_string(guest_file("nv-media-foundation.ps1")).unwrap();
+    let script = guest("nv-media-foundation.ps1");
     let left = "if ($has -eq 'other' -and $entry.Key -match $switchKey) {";
     let (before, after) = script.split_once(left).expect("a switch value with other data is left");
     assert!(!before.contains("Write-Entry $entry"), "it is left before anything is written");
@@ -145,7 +264,7 @@ fn the_transforms_script_leaves_the_switch_as_someone_set_it() {
 
 #[test]
 fn the_amd_transforms_script_holds_no_ids_deletes_nothing_and_leaves_the_switch_alone() {
-    let script = fs::read_to_string(guest_file("amd-media-foundation.ps1")).unwrap();
+    let script = guest("amd-media-foundation.ps1");
     let code: Vec<&str> = script.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
     let id = regex::Regex::new("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}").unwrap();
     for line in &code {
@@ -162,113 +281,23 @@ fn the_amd_transforms_script_holds_no_ids_deletes_nothing_and_leaves_the_switch_
     assert!(script.contains("if (-not ($written -or $failed -or $left)) { \"kept $all in "));
 }
 
-/// The helpers for dragged files and app windows listen on the guest's network, so both the firewall
-/// rule and the helper itself keep each to this PC's end of QEMU's private link. Nothing else gets in,
-/// not a program on the guest itself, and only a caller that shows it has the key is served.
-#[test]
-fn the_files_and_app_windows_helpers_only_answer_the_host() {
-    let start = fs::read_to_string(guest_file("helper-start.ps1")).unwrap();
-    let rules: Vec<&str> = start.lines().filter(|line| line.contains("New-NetFirewallRule")).collect();
-    assert_eq!(rules.len(), 1, "{rules:?}");
-    assert!(rules[0].contains("-LocalPort $helper.Port -RemoteAddress 10.0.2.2"), "{}", rules[0]);
-    assert!(start.contains("'files'       = @{ Port = 8767; Rule = 'gpupv-files' }"));
-    assert!(start.contains("'app-windows' = @{ Port = 8769; Rule = 'gpupv-app-windows' }"));
-    assert!(start.contains("-Tell:([bool]$helper.Rule)"), "the host is told the key of those it reaches");
-    let files = viewer_file("windows/files.rs");
-    assert!(files.contains("const HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);"));
-    assert!(files.contains("Helper::new(key, IpAddr::V4(HOST), "));
-    let state = viewer_file("windows/app_windows/state.rs");
-    assert!(state.contains("pub const HOST_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);"));
-    let link = viewer_file("windows/app_windows/link.rs");
-    assert!(link.contains("if from.ip() != IpAddr::V4(HOST_ADDRESS) {"));
-    assert!(!link.contains("is_loopback"), "a program in the guest is not let in");
-    assert!(link.contains("> UNAUTHENTICATED_MAX {"), "connections that have not shown the key are capped");
-}
-
-/// A helper is started under its name by the helper of the user's session, which ends it by that name
-/// in whichever session it runs, so nothing is left holding the helper's port. A helper that can't
-/// listen ends, as the next one couldn't either, and a loop that went on would keep a core busy.
-#[test]
-fn a_stopped_helper_leaves_nothing_and_one_that_cannot_listen_leaves() {
-    let stop = fs::read_to_string(guest_file("helper-stop.ps1")).unwrap();
-    assert!(stop.contains("Stop-ViewerHelper $helperName 2000 $helperDeadline"), "{stop}");
-    assert!(stop.contains("Stop-ViewerHelper $helperName 0 $helperDeadline"), "{stop}");
-    let serve = viewer_file("windows.rs");
-    assert!(serve.contains("let Ok(listener) = TcpListener::bind(address) else { return 1 };"));
-    assert!(serve.contains("let Ok((stream, _)) = listener.accept() else { return 1 };"));
-    let link = viewer_file("windows/app_windows/link.rs");
-    assert!(link.contains("let Ok((client, from)) = listener.accept() else { std::process::exit(1) };"));
-}
-
-/// Verifies the install check recognizes the agent service or fallback scheduled task.
-#[test]
-fn the_install_check_looks_for_the_agents_service() {
-    let check = fs::read_to_string(guest_file("check.ps1")).unwrap();
-    assert!(check.contains(
-        "(Get-Service -Name 'GuesthouseAgent' -ea 0).StartType -ne 'Automatic' -and -not (Get-ScheduledTask gpupv-agent -ea 0)"
-    ));
-    let setup = fs::read_to_string(guest_file("setup.ps1")).unwrap();
-    assert!(setup.contains("Register-ScheduledTask -TaskName 'gpupv-agent'"), "the fallback");
-}
-
 #[test]
 fn the_answer_file_holds_no_password() {
-    let answers = fs::read_to_string(guest_file("autounattend.xml")).unwrap();
+    let answers = guest("autounattend.xml");
     assert_eq!(answers.matches("<Value>@PASSWORD@</Value>").count(), 2);
     assert_eq!(answers.matches("<PlainText>true</PlainText>").count(), 2);
 }
 
 #[test]
 fn the_account_is_named_by_the_host_everywhere_the_scripts_need_it() {
-    let answers = fs::read_to_string(guest_file("autounattend.xml")).unwrap();
+    let answers = guest("autounattend.xml");
     assert_eq!(answers.matches("@USER@").count(), 4, "full name, name, display name and the sign-in");
     assert!(!answers.contains(">gpupv<"), "the default name belongs to the app, not the template");
     for name in ["finish.ps1", "check.ps1"] {
-        let script = fs::read_to_string(guest_file(name)).unwrap();
+        let script = guest(name);
         assert!(script.contains("$user = '@USER@'"), "{name} takes the name from the host");
         assert!(!script.contains("gpupv$"), "{name} still matches the default name by hand");
     }
-}
-
-/// Verifies console display work runs via the session helper without per-account logon tasks.
-#[test]
-fn the_consoles_work_is_the_session_helpers() {
-    let take_over = guest_file("../drivers/windows-display/setup/install-take-over.ps1");
-    for path in [guest_file("finish.ps1"), take_over.clone()] {
-        let script = fs::read_to_string(&path).unwrap();
-        assert!(!script.contains("Register-ScheduledTask"), "{} makes a task", path.display());
-    }
-    let install = fs::read_to_string(take_over).unwrap();
-    assert!(install.contains("take-over.txt"), "the take-over's size is kept for console.ps1");
-    let console = fs::read_to_string(guest_file("console.ps1")).unwrap();
-    assert!(console.contains("take-over.txt") && console.contains("setmode.ps1"), "{console}");
-    let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
-    assert!(!rights.contains("@USER@"), "the rights name no account");
-    for gone in ["Grant-SessionFile", "Set-LogonTaskForEveryone", "S-1-5-4"] {
-        assert!(!rights.contains(gone), "the rights still have {gone}");
-    }
-    let shown =
-        fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
-    assert!(!shown.contains("$Log") && !shown.contains("Out-File"), "the take-over writes no file");
-    // Hosts don't put remoteman in a guest whose take-over they can't see tells the displays apart.
-    assert!(shown.contains(guesthouse_remote_view_core::install::TAKE_OVER_MARK), "{shown}");
-    let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
-    assert!(report.contains("'console.log'") && report.contains(r"$dataDir\cap\console.log"));
-}
-
-/// Windows names its groups in its own language, so a script that asks for one by its English
-/// name works on an English Windows only.
-#[test]
-fn no_script_finds_a_group_by_its_english_name() {
-    for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {
-        let script = fs::read_to_string(guest_file(name)).unwrap();
-        for line in script.lines().filter(|line| !line.trim_start().starts_with('#')) {
-            assert!(!line.contains("Administrators"), "{name} names the Administrators group: {line}");
-        }
-    }
-    let check = fs::read_to_string(guest_file("check.ps1")).unwrap();
-    assert!(check.contains("-SID $administrators"), "the check finds the group by its number");
-    assert!(check.contains("$administrators = 'S-1-5-32-544'"));
 }
 
 /// Windows is installed without a licence, and the only keys the answer file can carry are Microsoft's
@@ -276,7 +305,7 @@ fn no_script_finds_a_group_by_its_english_name() {
 /// edition and its key are filled in from the disc the machine installs from.
 #[test]
 fn the_only_keys_are_the_published_ones_that_activate_nothing() {
-    let answers = fs::read_to_string(guest_file("autounattend.xml")).unwrap();
+    let answers = guest("autounattend.xml");
     assert!(!answers.contains("<ProductKey>"), "the template picks its key when it is filled");
     assert!(answers.contains("<Value>@EDITION@</Value>"));
     assert!(answers.contains("@PRODUCT_KEY@"));
@@ -286,46 +315,4 @@ fn the_only_keys_are_the_published_ones_that_activate_nothing() {
         ["W269N-WFGWX-YVC9B-4J6C9-T83GX", "KBN8V-HFGQ4-MGXVD-347P6-PDQGT", "MH37W-N47XK-V7XM9-C7227-GCQG9"],
         "adding another key is a decision, and one that would activate Windows is not one this makes"
     );
-}
-
-#[test]
-fn only_the_host_reaches_the_agent() {
-    let setup = fs::read_to_string(guest_file("setup.ps1")).unwrap();
-    assert!(setup.contains("-RemoteAddress 10.0.2.2"));
-    // The agent's own tests (app/tests/agent.rs) hold it to answering that address alone.
-    let options = fs::read_to_string(guest_file("app/src/agent.rs")).unwrap();
-    assert!(options.contains(r#"host_address: "10.0.2.2".into()"#));
-}
-
-#[test]
-fn no_token_is_kept_in_the_folder() {
-    assert!(!guest_file(".token").exists());
-    assert!(!guest_file("token.txt").exists());
-}
-
-/// A task in the user's session that starts PowerShell by itself gets a window from the default
-/// terminal, which is Windows Terminal on Windows 11, and Windows Terminal doesn't hide it for
-/// -WindowStyle Hidden: an empty PowerShell window stays open as long as the helper runs. Each one
-/// launches PowerShell hidden, while SYSTEM agent/handover and session helpers run windowless.
-#[test]
-fn no_task_in_the_user_s_session_opens_a_window() {
-    for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {
-        let script = fs::read_to_string(guest_file(name)).unwrap();
-        for line in script.lines().filter(|line| line.contains("New-ScheduledTaskAction")) {
-            if ["setup.ps1", "guest-tools.ps1"].contains(name) {
-                assert!(script.contains("-User 'SYSTEM'"), "{line}");
-                continue;
-            }
-            if *name == "handover.ps1" {
-                assert!(script.contains("Set-ScheduledTask -TaskName $oldTask -Action"), "{line}");
-                continue;
-            }
-            assert!(
-                line.contains("-Execute conhost.exe -Argument ")
-                    && line.contains("--headless powershell.exe"),
-                "{name}: {line}"
-            );
-            assert!(!line.contains("WindowStyle"), "{name}: {line}");
-        }
-    }
 }

@@ -52,9 +52,9 @@ const DONE_MARK: &str = "dxdiag done";
 const REPORT_MARK: &str = "report:";
 
 fn api_start_script() -> String {
-    // Quote script path because Program Files contains a space.
+    // Start-Process joins its arguments with spaces and quotes none, and the script's path has a space.
     let script = quoted(&format!("\"{}\"", in_program(API_SCRIPT)));
-    let report = quoted(&in_data(API_FILE));
+    let report = api_report();
     format!(
         "Remove-Item -LiteralPath {report} -Force -ErrorAction SilentlyContinue; \
          Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',{script},'-Report',{report} \
@@ -62,8 +62,13 @@ fn api_start_script() -> String {
     )
 }
 
+/// The check's report in the guest, as PowerShell takes it.
+fn api_report() -> String {
+    quoted(&in_data(API_FILE))
+}
+
 fn api_poll_script() -> String {
-    let report = quoted(&in_data(API_FILE));
+    let report = api_report();
     format!(
         "if ((Test-Path -LiteralPath {report}) -and (Select-String -LiteralPath {report} -Pattern '{API_DONE_MARK}' -Quiet)) \
          {{ '{API_DONE_MARK}' }} else {{ 'waiting' }}"
@@ -133,7 +138,8 @@ fn api_check(task: &mut Task) {
     let note = |why: &str| {
         let _ = fs::write(&saved, format!("The API check did not run: {why}\n"));
     };
-    if !put_file(task, &local, &in_program(API_SCRIPT)).unwrap_or(false) {
+    let sent = put_file(task, &local, &in_program(API_SCRIPT));
+    if !matches!(sent, Ok(true)) {
         return note(
             "the script could not be put in Windows. If the machine only just started, wait a minute and run this again.",
         );
@@ -154,8 +160,8 @@ fn api_check(task: &mut Task) {
         }
     }
     task.step("Fetching the API report");
-    let answer = task.ask_guest(&fetch_script(&in_data(API_FILE)), FETCH_SECONDS);
-    match report_from(&answer) {
+    let fetch = fetch_script(&in_data(API_FILE));
+    match report_from(&task.ask_guest(&fetch, FETCH_SECONDS)) {
         Some(report) if finished => {
             let _ = fs::write(&saved, with_stage(task, report));
         }

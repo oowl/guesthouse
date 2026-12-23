@@ -8,12 +8,12 @@
 use crate::context::Context;
 use crate::monitor::LONGEST_LINE;
 use crate::monitor::WATCH_SOCKET;
+use crate::own_socket::{self, Full};
 use crate::slots;
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -35,7 +35,7 @@ fn reason_in(line: &str) -> Option<String> {
 /// Listens until QEMU hangs up, keeping the last reason it gives. A reason from an earlier VM in
 /// this folder isn't this one's, so it goes as soon as this one answers.
 fn listen(socket: &Path, note: &Path) -> Option<()> {
-    let mut writer = UnixStream::connect(socket).ok()?;
+    let (mut writer, _) = own_socket::connect(socket, Full::Wait).ok()?;
     let mut reader = BufReader::new(writer.try_clone().ok()?);
     // Its hello, and then the one command it wants before it says anything else.
     read_capped_line(&mut reader, LONGEST_LINE).ok()??;

@@ -177,11 +177,13 @@ impl Drop for CpuMap {
 #[derive(Debug)]
 pub struct XeCard {
     file: File,
+    pat: super::plan::pat::Table,
 }
 
 impl XeCard {
-    pub fn open(device_file: &Path) -> io::Result<Self> {
-        Ok(Self { file: File::options().read(true).write(true).open(device_file)? })
+    pub fn open(device_file: &Path, device: u16) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(device_file)?;
+        Ok(Self { file, pat: super::plan::pat::Table::for_device(device) })
     }
 
     /// A call whose request holds no pointer, or only pointers the caller keeps alive across it.
@@ -273,7 +275,8 @@ impl Xe for XeCard {
             Some(bytes) => (bytes.as_mut_ptr() as u64, 1),
             None => (0, 0),
         };
-        self.call(abi::VM_BIND, &mut abi::bind::request(vm, op, address, count))
+        let encoded = self.pat.encode(*op)?;
+        self.call(abi::VM_BIND, &mut abi::bind::request(vm, &encoded, address, count))
     }
 
     fn create_queue(&mut self, vm: u32, engine: EngineInstance, keying: Keying) -> io::Result<u32> {
@@ -405,7 +408,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_no_card_refuses_every_call_and_nothing_breaks() {
-        let mut card = XeCard::open(Path::new("/dev/null")).unwrap();
+        let mut card = XeCard::open(Path::new("/dev/null"), 0x56A5).unwrap();
         assert!(card.create_vm(0).is_err());
         let buffer = NewBuffer { size: 0x1000, placement: 1, flags: 0, cpu_caching: 1 };
         assert!(card.create_buffer(&buffer).is_err());

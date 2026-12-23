@@ -6,13 +6,43 @@ use libc::sock_filter;
 use std::io;
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-/// Calls with this bit set are x32's, which have numbers of their own.
+const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+/// Calls with this bit set are x32's on x86-64, which have numbers of their own.
 const X32_CALL_BIT: u32 = 0x4000_0000;
 const NUMBER_AT: u32 = 0;
 const ARCH_AT: u32 = 4;
 const ARGUMENTS_AT: u32 = 16;
 const ARGUMENT_SIZE: u32 = 8;
+const MAX_ARGUMENTS: u8 = 6;
 const MOST_INSTRUCTIONS: usize = 4096;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("guesthouse-jail seccomp BPF only supports Linux x86_64 and aarch64");
+
+/// Target Linux architecture for compiled seccomp-BPF bytecode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Only `TargetArch::CURRENT` is constructed outside unit tests.
+pub enum TargetArch {
+    X86_64,
+    Aarch64,
+}
+
+impl TargetArch {
+    /// The target architecture this binary is being built for.
+    #[cfg(target_arch = "x86_64")]
+    pub const CURRENT: Self = Self::X86_64;
+
+    /// The target architecture this binary is being built for.
+    #[cfg(target_arch = "aarch64")]
+    pub const CURRENT: Self = Self::Aarch64;
+
+    pub const fn audit_arch(self) -> u32 {
+        match self {
+            Self::X86_64 => AUDIT_ARCH_X86_64,
+            Self::Aarch64 => AUDIT_ARCH_AARCH64,
+        }
+    }
+}
 
 const LOAD_WORD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
 const JUMP_EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
@@ -46,26 +76,39 @@ fn verdict(action: Action) -> sock_filter {
 }
 
 /// The low word of an argument, which comes first on a little-endian machine.
-fn load_argument(index: u8) -> sock_filter {
-    statement(LOAD_WORD, ARGUMENTS_AT + u32::from(index) * ARGUMENT_SIZE)
+fn load_argument(index: u8) -> io::Result<sock_filter> {
+    if index >= MAX_ARGUMENTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("seccomp argument index {index} out of range (must be < {MAX_ARGUMENTS})"),
+        ));
+    }
+    Ok(statement(LOAD_WORD, ARGUMENTS_AT + u32::from(index) * ARGUMENT_SIZE))
+}
+
+/// Its high word.
+fn load_upper(index: u8) -> io::Result<sock_filter> {
+    load_argument(index).map(|low| sock_filter { k: low.k + ARGUMENT_SIZE / 2, ..low })
 }
 
 /// One argument's test, ending in a jump whose two ways are filled in by [`test`], and whether a
 /// jump taken means the test failed.
-fn one_test(condition: Condition) -> (Vec<sock_filter>, bool) {
+fn one_test(condition: Condition) -> io::Result<(Vec<sock_filter>, bool)> {
     let end = |code, k| jump(code, k, 0, 0);
-    match condition {
-        Condition::Equals(index, value) => (vec![load_argument(index), end(JUMP_EQUAL, value)], false),
+    let pair = match condition {
+        Condition::Equals(index, value) => (vec![load_argument(index)?, end(JUMP_EQUAL, value)], false),
+        Condition::UpperEquals(index, value) => (vec![load_upper(index)?, end(JUMP_EQUAL, value)], false),
         Condition::HasAll(index, bits) => {
-            (vec![load_argument(index), statement(AND, bits), end(JUMP_EQUAL, bits)], false)
+            (vec![load_argument(index)?, statement(AND, bits), end(JUMP_EQUAL, bits)], false)
         }
         Condition::Masked(index, mask, value) => {
-            (vec![load_argument(index), statement(AND, mask), end(JUMP_EQUAL, value)], false)
+            (vec![load_argument(index)?, statement(AND, mask), end(JUMP_EQUAL, value)], false)
         }
-        Condition::HasAny(index, bits) => (vec![load_argument(index), end(JUMP_ANY_BIT, bits)], false),
-        Condition::HasNone(index, bits) => (vec![load_argument(index), end(JUMP_ANY_BIT, bits)], true),
+        Condition::HasAny(index, bits) => (vec![load_argument(index)?, end(JUMP_ANY_BIT, bits)], false),
+        Condition::HasNone(index, bits) => (vec![load_argument(index)?, end(JUMP_ANY_BIT, bits)], true),
         Condition::All(_) => unreachable!("flattened first"),
-    }
+    };
+    Ok(pair)
 }
 
 fn flattened(condition: Condition, into: &mut Vec<Condition>) {
@@ -77,46 +120,64 @@ fn flattened(condition: Condition, into: &mut Vec<Condition>) {
 
 /// The tests, ending right before the verdict, which they fall through to when every one passes. A
 /// test that fails jumps one past the verdict.
-fn test(condition: Condition) -> Vec<sock_filter> {
+fn test(condition: Condition) -> io::Result<Vec<sock_filter>> {
     let mut conditions = Vec::new();
     flattened(condition, &mut conditions);
-    let tests: Vec<(Vec<sock_filter>, bool)> = conditions.into_iter().map(one_test).collect();
+    let tests: Vec<(Vec<sock_filter>, bool)> =
+        conditions.into_iter().map(one_test).collect::<io::Result<_>>()?;
     let mut after = tests.iter().map(|(test, _)| test.len()).sum::<usize>();
     let mut program = Vec::new();
     for (mut test, failed_if_taken) in tests {
         after -= test.len();
-        let (pass, fail) = (0, (after + 1) as u8);
+        let fail = after.checked_add(1).and_then(|n| u8::try_from(n).ok()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seccomp condition jump offset exceeds BPF u8 limit")
+        })?;
+        let pass = 0;
         let last = test.last_mut().expect("every test ends in a jump");
         (last.jt, last.jf) = if failed_if_taken { (fail, pass) } else { (pass, fail) };
         program.extend(test);
     }
-    program
+    Ok(program)
 }
 
 /// One rule's block. It starts and ends with the call's number in the accumulator.
-fn block(rule: &Rule) -> Vec<sock_filter> {
+fn block(rule: &Rule) -> io::Result<Vec<sock_filter>> {
+    let call = u32::try_from(rule.call).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("seccomp syscall number {} out of u32 range", rule.call),
+        )
+    })?;
     let Some(condition) = rule.when else {
-        return vec![jump(JUMP_EQUAL, rule.call as u32, 0, 1), verdict(rule.action)];
+        return Ok(vec![jump(JUMP_EQUAL, call, 0, 1), verdict(rule.action)]);
     };
-    let mut body = test(condition);
+    let mut body = test(condition)?;
     body.push(verdict(rule.action));
     body.push(statement(LOAD_WORD, NUMBER_AT));
-    let mut block = vec![jump(JUMP_EQUAL, rule.call as u32, 0, body.len() as u8)];
+    let skip = u8::try_from(body.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "seccomp rule block exceeds BPF u8 jump limit")
+    })?;
+    let mut block = vec![jump(JUMP_EQUAL, call, 0, skip)];
     block.extend(body);
-    block
+    Ok(block)
 }
 
-pub fn compile(filter: &Filter) -> io::Result<Vec<sock_filter>> {
+/// Compiles `filter` into classic BPF bytecode for `arch`.
+pub fn compile_for_arch(filter: &Filter, arch: TargetArch) -> io::Result<Vec<sock_filter>> {
     let mut program = vec![
         statement(LOAD_WORD, ARCH_AT),
-        jump(JUMP_EQUAL, AUDIT_ARCH_X86_64, 1, 0),
+        jump(JUMP_EQUAL, arch.audit_arch(), 1, 0),
         verdict(Action::Kill),
         statement(LOAD_WORD, NUMBER_AT),
-        jump(JUMP_ANY_BIT, X32_CALL_BIT, 0, 1),
-        verdict(Action::Kill),
     ];
+    // Only x86-64 has the x32 ABI sharing AUDIT_ARCH_X86_64 via bit 30 of `nr`.
+    // On AArch64, foreign 32-bit ARM calls carry AUDIT_ARCH_ARM and are already killed above.
+    if arch == TargetArch::X86_64 {
+        program.push(jump(JUMP_ANY_BIT, X32_CALL_BIT, 0, 1));
+        program.push(verdict(Action::Kill));
+    }
     for rule in &filter.rules {
-        program.extend(block(rule));
+        program.extend(block(rule)?);
     }
     program.push(verdict(filter.otherwise));
     if program.len() > MOST_INSTRUCTIONS {
@@ -125,15 +186,23 @@ pub fn compile(filter: &Filter) -> io::Result<Vec<sock_filter>> {
     Ok(program)
 }
 
+pub fn compile(filter: &Filter) -> io::Result<Vec<sock_filter>> {
+    compile_for_arch(filter, TargetArch::CURRENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Runs the program as the kernel would, on one call, and gives the verdict's value.
-    fn run(program: &[sock_filter], number: u32, arguments: [u64; 6]) -> u32 {
+    const AUDIT_ARCH_ARM: u32 = 0x4000_0028;
+    const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+
+    /// Runs the program as the kernel would, on one call with explicit `arch`, and gives the
+    /// verdict's value.
+    fn run_with_arch(program: &[sock_filter], arch: u32, number: u32, arguments: [u64; 6]) -> u32 {
         let mut data = [0u32; 16];
         data[0] = number;
-        data[1] = AUDIT_ARCH_X86_64;
+        data[1] = arch;
         for (index, argument) in arguments.iter().enumerate() {
             data[4 + 2 * index] = *argument as u32;
             data[5 + 2 * index] = (*argument >> 32) as u32;
@@ -159,27 +228,27 @@ mod tests {
         }
     }
 
+    fn run(program: &[sock_filter], number: u32, arguments: [u64; 6]) -> u32 {
+        run_with_arch(program, TargetArch::CURRENT.audit_arch(), number, arguments)
+    }
+
     fn filter() -> Filter {
         Filter {
             rules: vec![
-                Rule::always(libc::SYS_read as _, Action::Allow),
+                Rule::always(libc::SYS_read, Action::Allow),
+                Rule::when(libc::SYS_clone, Condition::HasAll(0, libc::CLONE_THREAD as u32), Action::Allow),
                 Rule::when(
-                    libc::SYS_clone as _,
-                    Condition::HasAll(0, libc::CLONE_THREAD as u32),
-                    Action::Allow,
-                ),
-                Rule::when(
-                    libc::SYS_ioctl as _,
+                    libc::SYS_ioctl,
                     Condition::Equals(1, libc::TIOCSTI as u32),
                     Action::Fail(libc::EPERM),
                 ),
                 Rule::when(
-                    libc::SYS_unshare as _,
+                    libc::SYS_unshare,
                     Condition::HasNone(0, libc::CLONE_NEWUSER as u32),
                     Action::Allow,
                 ),
-                Rule::when(libc::SYS_socket as _, Condition::HasAny(0, 0), Action::Allow),
-                Rule::always(libc::SYS_ioctl as _, Action::Allow),
+                Rule::when(libc::SYS_socket, Condition::HasAny(0, 0), Action::Allow),
+                Rule::always(libc::SYS_ioctl, Action::Allow),
             ],
             otherwise: Action::Trap,
         }
@@ -212,8 +281,8 @@ mod tests {
     fn a_rule_with_every_test_holds_only_when_all_of_them_do() {
         let filter = Filter {
             rules: vec![
-                Rule::when(libc::SYS_socket as _, Condition::All(STREAM_TCP), Action::Allow),
-                Rule::always(libc::SYS_socket as _, Action::Fail(libc::EACCES)),
+                Rule::when(libc::SYS_socket, Condition::All(STREAM_TCP), Action::Allow),
+                Rule::always(libc::SYS_socket, Action::Fail(libc::EACCES)),
             ],
             otherwise: Action::Allow,
         };
@@ -231,11 +300,173 @@ mod tests {
     }
 
     #[test]
-    fn other_architectures_and_x32_are_killed() {
-        let program = compile(&filter()).unwrap();
-        assert_eq!(run(&program, libc::SYS_read as u32 | X32_CALL_BIT, [0; 6]), RETURN_KILL_PROCESS);
-        let mut foreign = program.clone();
-        foreign[1].k = 0;
-        assert_eq!(run(&foreign, libc::SYS_read as u32, [0; 6]), RETURN_KILL_PROCESS);
+    fn a_pointer_is_null_only_if_both_its_words_are() {
+        const NULL: &[Condition] = &[Condition::Equals(1, 0), Condition::UpperEquals(1, 0)];
+        let filter = Filter {
+            rules: vec![Rule::when(libc::SYS_utimensat, Condition::All(NULL), Action::Allow)],
+            otherwise: Action::Fail(libc::EPERM),
+        };
+        let program = compile(&filter).unwrap();
+        let call = |path: u64| run(&program, libc::SYS_utimensat as u32, [3, path, 0, 0, 0, 0]);
+        assert_eq!(call(0), RETURN_ALLOW);
+        for path in [1, 0x7f00_0000_0000, 0x7f00_0000_1000] {
+            assert_eq!(call(path), RETURN_ERRNO | libc::EPERM as u32, "{path:#x}");
+        }
+    }
+
+    #[test]
+    fn x86_64_kills_foreign_architectures_and_x32() {
+        let program = compile_for_arch(&filter(), TargetArch::X86_64).unwrap();
+        assert_eq!(run_with_arch(&program, AUDIT_ARCH_X86_64, libc::SYS_read as u32, [0; 6]), RETURN_ALLOW);
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_X86_64, libc::SYS_read as u32 | X32_CALL_BIT, [0; 6]),
+            RETURN_KILL_PROCESS
+        );
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_AARCH64, libc::SYS_read as u32, [0; 6]),
+            RETURN_KILL_PROCESS
+        );
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_I386, libc::SYS_read as u32, [0; 6]),
+            RETURN_KILL_PROCESS
+        );
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_ARM, libc::SYS_read as u32, [0; 6]),
+            RETURN_KILL_PROCESS
+        );
+    }
+
+    #[test]
+    fn aarch64_allows_native_and_kills_foreign_architectures_without_x32_check() {
+        const AARCH64_READ: libc::c_long = 63;
+        const AARCH64_WRITE: libc::c_long = 64;
+        const AARCH64_IOCTL: libc::c_long = 29;
+        const SYNTHETIC_HIGH_BIT_CALL: libc::c_long = (AARCH64_READ as u32 | X32_CALL_BIT) as libc::c_long;
+
+        let arm_filter = Filter {
+            rules: vec![
+                Rule::always(AARCH64_READ, Action::Allow),
+                Rule::when(AARCH64_IOCTL, Condition::Masked(1, 0x0000_FF00, 0x0000_AE00), Action::Allow),
+                Rule::always(SYNTHETIC_HIGH_BIT_CALL, Action::Allow),
+            ],
+            otherwise: Action::Fail(libc::EPERM),
+        };
+        let program = compile_for_arch(&arm_filter, TargetArch::Aarch64).unwrap();
+
+        // Native AArch64 matching calls succeed; unmatched calls hit `otherwise`.
+        assert_eq!(run_with_arch(&program, AUDIT_ARCH_AARCH64, AARCH64_READ as u32, [0; 6]), RETURN_ALLOW);
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_AARCH64, AARCH64_IOCTL as u32, [5, 0x0000_AE80, 0, 0, 0, 0]),
+            RETURN_ALLOW
+        );
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_AARCH64, AARCH64_IOCTL as u32, [5, 0x0000_5412, 0, 0, 0, 0]),
+            RETURN_ERRNO | libc::EPERM as u32
+        );
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_AARCH64, AARCH64_WRITE as u32, [0; 6]),
+            RETURN_ERRNO | libc::EPERM as u32
+        );
+        // No x32 kill-bit instruction is emitted for AArch64.
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_AARCH64, SYNTHETIC_HIGH_BIT_CALL as u32, [0; 6]),
+            RETURN_ALLOW
+        );
+        // Foreign architectures (x86_64 and 32-bit ARM EABI) are killed immediately.
+        assert_eq!(
+            run_with_arch(&program, AUDIT_ARCH_X86_64, AARCH64_READ as u32, [0; 6]),
+            RETURN_KILL_PROCESS
+        );
+        assert_eq!(run_with_arch(&program, AUDIT_ARCH_ARM, AARCH64_READ as u32, [0; 6]), RETURN_KILL_PROCESS);
+
+        // Verify prologue instruction counts: 4 for AArch64 (no x32 check) vs 6 for x86_64.
+        let empty = Filter { rules: Vec::new(), otherwise: Action::Allow };
+        assert_eq!(compile_for_arch(&empty, TargetArch::Aarch64).unwrap().len(), 5);
+        assert_eq!(compile_for_arch(&empty, TargetArch::X86_64).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn rejects_invalid_argument_index_negative_syscall_and_oversized_jump() {
+        for bad_condition in [
+            Condition::Equals(6, 0),
+            Condition::HasAll(7, 1),
+            Condition::Masked(255, 0xff, 0),
+            Condition::HasAny(6, 1),
+            Condition::HasNone(6, 1),
+        ] {
+            let bad = Filter {
+                rules: vec![Rule::when(libc::SYS_read, bad_condition, Action::Allow)],
+                otherwise: Action::Fail(libc::EPERM),
+            };
+            for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+                let err = compile_for_arch(&bad, arch).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+
+        let negative_call =
+            Filter { rules: vec![Rule::always(-1, Action::Allow)], otherwise: Action::Fail(libc::EPERM) };
+        let err = compile_for_arch(&negative_call, TargetArch::CURRENT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 128 Conditions * 2 instructions each + 2 (verdict + reload) = 258 > u8::MAX (255).
+        const TOO_MANY_CONDITIONS: &[Condition] = &[Condition::Equals(0, 1); 128];
+        let oversized = Filter {
+            rules: vec![Rule::when(libc::SYS_read, Condition::All(TOO_MANY_CONDITIONS), Action::Allow)],
+            otherwise: Action::Fail(libc::EPERM),
+        };
+        let err = compile_for_arch(&oversized, TargetArch::CURRENT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn all_production_filters_compile_for_x86_64_and_aarch64() {
+        use crate::filters;
+
+        let production_filters = [
+            ("vmm_strict", filters::vmm_strict()),
+            ("vmm_strict_with_drives", filters::vmm_strict_with_drives()),
+            ("kosm_fs_supervisor(false)", filters::kosm_fs_supervisor(false)),
+            ("kosm_fs_supervisor(true)", filters::kosm_fs_supervisor(true)),
+            ("kosm_net_helper", filters::kosm_net_helper()),
+            ("kosm_net_helper_with_guestfwd", filters::kosm_net_helper_with_guestfwd()),
+            ("kosm_net_helper_only_through(false,true)", filters::kosm_net_helper_only_through(false, true)),
+            ("kosm_net_helper_bridged", filters::kosm_net_helper_bridged()),
+            ("kosm_audio_helper", filters::kosm_audio_helper()),
+            ("kosm_usb_helper", filters::kosm_usb_helper()),
+            ("kosm_swtpm", filters::kosm_swtpm()),
+            ("nvfwd_worker(false)", filters::nvfwd_worker(false)),
+            ("nvfwd_worker(true)", filters::nvfwd_worker(true)),
+            ("nvfwd_sensord", filters::nvfwd_sensord()),
+            ("virgl_worker(false)", filters::virgl_worker(false)),
+            ("virgl_worker(true)", filters::virgl_worker(true)),
+            ("virgl_worker_software", filters::virgl_worker_software()),
+            ("daemon", filters::daemon(1)),
+            ("qemu(false,false,false)", filters::qemu(false, false, false)),
+            ("qemu(true,true,true)", filters::qemu(true, true, true)),
+            ("tpm", filters::tpm()),
+            ("share_server(false)", filters::share_server(false)),
+            ("share_server(true)", filters::share_server(true)),
+        ];
+
+        for (name, filter) in &production_filters {
+            for (arch, foreign_arch) in
+                [(TargetArch::X86_64, AUDIT_ARCH_AARCH64), (TargetArch::Aarch64, AUDIT_ARCH_X86_64)]
+            {
+                let program = compile_for_arch(filter, arch)
+                    .unwrap_or_else(|err| panic!("{name} failed to compile for {arch:?}: {err}"));
+                assert!(!program.is_empty(), "{name} ({arch:?}) produced empty BPF program");
+                assert!(
+                    program.len() <= MOST_INSTRUCTIONS,
+                    "{name} ({arch:?}) exceeded {MOST_INSTRUCTIONS} instructions: {}",
+                    program.len()
+                );
+                assert_eq!(
+                    run_with_arch(&program, foreign_arch, 0, [0; 6]),
+                    RETURN_KILL_PROCESS,
+                    "{name} ({arch:?}) must kill foreign arch {foreign_arch:#x}"
+                );
+            }
+        }
     }
 }

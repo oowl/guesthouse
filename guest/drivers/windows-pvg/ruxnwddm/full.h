@@ -26,8 +26,16 @@ typedef struct _RUXNWDDM_ALLOCATION {
 	// allocations made with RUXNWDDM_ALLOC_SURFACE; NULL otherwise.
 	struct pvg_surface *surface;
 	BOOLEAN standard_primary;
+	// A surface of Windows' own that the CPU reads: the target of a blt
+	// present the desktop composes on the CPU (blt_present.c).
+	BOOLEAN cpu_target;
+	// Of either: the pages VidMm mapped into the aperture for it, and for
+	// a CPU target a view of them, made when first written to.
 	RUXNWDDM_LOCK aperture_lock;
 	LIST_ENTRY aperture_ranges;
+	PMDL view_mdl;
+	PUCHAR view;
+	EX_RUNDOWN_REF writers;		// a CPU target's, waited for before it goes
 	volatile LONG64 present_id;
 	volatile LONG address_flags;	// setup address or context-bearing flip
 	volatile LONG64 primary_address;	// newest flip address for this allocation
@@ -159,7 +167,7 @@ typedef struct _RUXNWDDM_FULL_COUNTS {
 
 // Where blt presents go (blt_present.c): for each program's presented
 // surface, the surface of the compositor's window it was blt to.
-#define RUXNWDDM_BLT_DEST_COUNT	16
+#define RUXNWDDM_BLT_DEST_COUNT	64
 
 typedef struct _RUXNWDDM_BLT_DEST {
 	ULONG process;
@@ -186,6 +194,8 @@ typedef struct _RUXNWDDM_BLT_DESTS {
 	UINT next;			// the entry taken next when none matches
 	volatile LONG noted;		// blts noted, for the first few records
 	volatile LONG seen;		// blt presents seen, likewise
+	RUXNWDDM_LOCK map_lock;		// a presented surface gets one system address
+	volatile LONG filled, unfilled;	// CPU targets written, and not
 } RUXNWDDM_BLT_DESTS;
 
 // caps.c
@@ -197,6 +207,8 @@ ULONG pvg_surface_holders(const struct pvg_surface *surface);	// pvg_surface.c
 void ruxnwddm_alloc_listed(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 void ruxnwddm_alloc_unlisted(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 struct ruxnwddm_escape_allocations;
+RUXNWDDM_ALLOCATION *ruxnwddm_cpu_target_hold(RUXNWDDM_ADAPTER *a, ULONG64 number);
+void ruxnwddm_cpu_target_drop(RUXNWDDM_ALLOCATION *al);
 void ruxnwddm_alloc_list_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_allocations *out);
 struct ruxnwddm_escape_my_surfaces;
 void ruxnwddm_my_surfaces_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_my_surfaces *out);
@@ -216,6 +228,8 @@ SIZE_T ruxnwddm_root_page_table_size(DXGKARG_GETROOTPAGETABLESIZE *args);
 NTSTATUS ruxnwddm_primary_map(RUXNWDDM_ALLOCATION *al, SIZE_T first, SIZE_T count, PMDL mdl, ULONG offset);
 void ruxnwddm_primary_unmap(RUXNWDDM_ALLOCATION *al, SIZE_T first, SIZE_T count);
 NTSTATUS ruxnwddm_primary_snapshot(RUXNWDDM_ALLOCATION *al, ULONG64 address);
+PUCHAR ruxnwddm_cpu_target_lock(RUXNWDDM_ALLOCATION *al);
+void ruxnwddm_cpu_target_unlock(RUXNWDDM_ALLOCATION *al);
 
 // render.c
 NTSTATUS ruxnwddm_create_device(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEDEVICE *args);

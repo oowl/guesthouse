@@ -110,3 +110,22 @@ fn the_first_start_waits_for_a_guest_that_is_restarting_after_its_driver() {
     assert!(control.started.is_empty());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn the_driver_step_waits_for_a_guest_that_is_restarting_too() {
+    let root = std::env::temp_dir().join(format!("gh-linux-driver-restarting-{}", std::process::id()));
+    fs::create_dir_all(root.join("Machines/m")).unwrap();
+    fs::write(root.join("Machines/m/machine.json"), "{}").unwrap();
+    let mut control = FakeGuest {
+        starting_until: Some(8_000),
+        says: vec![(12_000, marker::DRIVER_INSTALLED.to_string())],
+        ..FakeGuest::default()
+    };
+    let mut site = crate::install::fake::FakeSite::default();
+    let setup = setup(&root, root.clone());
+    driver::fetch_package_of(&LINUX, &mut site, &setup.downloads).unwrap();
+    let ended = RealSteps { setup, transport: &mut site, control: &mut control }.linux_driver(&mut |_| true);
+    assert!(matches!(ended, Ok(Ended::Done)), "{:?}", ended.err());
+    assert!(control.started.is_empty());
+    let _ = fs::remove_dir_all(root);
+}

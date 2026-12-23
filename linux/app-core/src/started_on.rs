@@ -48,7 +48,11 @@ pub fn now(context: &Context, machine: &Machine) -> StartedOn {
     StartedOn {
         app: VERSION.to_owned(),
         driver: host_driver_version(context, machine).unwrap_or_default(),
-        display: DriverPackage::find(context).map(|package| package.id).unwrap_or_default(),
+        // A start puts no display driver in a Windows on a drive of this PC.
+        display: DriverPackage::find(context)
+            .filter(|_| !machine.starts_from_drive())
+            .map(|package| package.id)
+            .unwrap_or_default(),
     }
 }
 

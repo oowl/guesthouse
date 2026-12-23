@@ -62,7 +62,48 @@ use std::time::{Duration, Instant};
 /// How long a start or a snapshot waits for the machine's folder lock. Clearing up after a run takes
 /// a few seconds when one of its processes has to be killed.
 const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How long the start after a restart waits: it holds up no request, and nobody is there to try again.
+const RESTART_LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 const LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Why a machine cannot be started, or copied, just now.
+#[derive(Debug)]
+pub struct Denied {
+    /// Only because another process was at the machine for too long, which says nothing of it.
+    pub busy: bool,
+    pub why: String,
+}
+
+impl From<String> for Denied {
+    fn from(why: String) -> Denied {
+        Denied { busy: false, why }
+    }
+}
+
+impl From<&str> for Denied {
+    fn from(why: &str) -> Denied {
+        why.to_owned().into()
+    }
+}
+
+impl From<Denied> for String {
+    fn from(denied: Denied) -> String {
+        denied.why
+    }
+}
+
+/// Whether to go on waiting for a lock after so long.
+type GoOn<'a> = &'a dyn Fn(Duration) -> bool;
+
+/// How a start or a snapshot that somebody asked for waits.
+pub(crate) fn asked_for(waited: Duration) -> bool {
+    waited < LOCK_WAIT
+}
+
+/// How the start after a restart waits, which is given up earlier once not `wanted`.
+pub(crate) fn restarting(waited: Duration, wanted: bool) -> bool {
+    wanted && waited < RESTART_LOCK_WAIT
+}
 
 /// Said of a snapshot the index no longer has, as the Linux host says it.
 const GONE: &str = "That snapshot is gone.";
@@ -295,26 +336,31 @@ pub fn list(machines: &Path, id: &str) -> Result<Vec<Shown>, String> {
 /// Keep this through the clones or until the new PID is visible to other clients.
 ///
 /// An agent that clears up after the last run has it too (`lock_ended`), so it is waited for.
-pub(crate) fn lock_stopped(machines: &Path, machine: &Machine) -> Result<File, String> {
+pub(crate) fn lock_stopped(machines: &Path, machine: &Machine, go_on: GoOn) -> Result<File, Denied> {
     let dir = File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
-    let deadline = Instant::now() + LOCK_WAIT;
-    while let Err(problem) = dir.try_lock() {
-        match problem {
-            fs::TryLockError::WouldBlock if Instant::now() < deadline => thread::sleep(LOCK_POLL),
-            fs::TryLockError::WouldBlock => {
-                return Err(format!("{} is starting, stopping or taking a snapshot.", machine.name));
-            }
-            fs::TryLockError::Error(error) => {
-                return Err(format!("Cannot lock {}: {error}", machine.folder));
-            }
-        }
+    if !lock_in_time(&dir, go_on).map_err(|e| format!("Cannot lock {}: {e}", machine.folder))? {
+        let why = format!("{} is starting, stopping or taking a snapshot.", machine.name);
+        return Err(Denied { busy: true, why });
     }
     refuse_running(machines, machine)?;
     // The lock outlives the folder: a copy that is deleted when it stops went while this waited.
     if !Path::new(&machine.folder).exists() {
-        return Err(format!("{} was deleted when it stopped.", machine.name));
+        return Err(format!("{} was deleted when it stopped.", machine.name).into());
     }
     Ok(dir)
+}
+
+/// Locks `file` for as long as it is open. False when another still has it and `go_on` says no.
+fn lock_in_time(file: &File, go_on: GoOn) -> std::io::Result<bool> {
+    let began = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(fs::TryLockError::WouldBlock) if go_on(began.elapsed()) => thread::sleep(LOCK_POLL),
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 /// The same lock, to clear up after a run whose VMM is gone. `None` when the run folder is not that
@@ -361,7 +407,7 @@ fn take_with(
 ) -> Result<Taken, String> {
     let machine = store::find(machines, id)?;
     let place = Place::of(&machine)?;
-    let _stopped = hold.is_none().then(|| lock_stopped(machines, &machine)).transpose()?;
+    let _stopped = hold.is_none().then(|| lock_stopped(machines, &machine, &asked_for)).transpose()?;
     let _held = lock(&place.snapshots)?;
     if hold.is_some() {
         refuse_installing(&machine)?;
@@ -490,14 +536,19 @@ pub fn delete(machines: &Path, id: &str, snapshot: u64) -> Result<(), String> {
 
 /// Finishes a going back that a crash cut short, before machine `machine` starts: a start on its
 /// disk from one time and its firmware settings from another could leave Windows unable to boot.
-/// Nothing for a machine with no snapshots, as one with no firmware files never has any.
-pub fn finish_going_back(machine: &Machine) -> Result<(), String> {
+/// Nothing for a machine with no snapshots, as one with no firmware files never has any. Whoever is at
+/// its snapshots is waited for only as long as `go_on` says: a start's request is held up meanwhile.
+pub(crate) fn finish_going_back(machine: &Machine, go_on: GoOn) -> Result<(), Denied> {
     let Ok(place) = Place::of(machine) else { return Ok(()) };
     if !place.snapshots.is_dir() {
         return Ok(());
     }
-    let _held = lock(&place.snapshots)?;
-    finish_going_back_in(&place)
+    let file = lock_file(&place.snapshots)?;
+    if !lock_in_time(&file, go_on).map_err(|e| format!("Cannot lock {}: {e}", place.snapshots.display()))? {
+        let why = format!("A snapshot of {} is still being taken or put back.", place.name);
+        return Err(Denied { busy: true, why });
+    }
+    Ok(finish_going_back_in(&place)?)
 }
 
 /// With the lock held: a going back the index marks has its clones renamed over the machine's files,
@@ -567,18 +618,24 @@ fn refuse_installing(machine: &Machine) -> Result<(), String> {
 
 /// Holds the machine's snapshot lock until what is returned is dropped.
 fn lock(snapshots: &Path) -> Result<File, String> {
-    fs::create_dir_all(snapshots).map_err(|e| format!("Cannot make {}: {e}", snapshots.display()))?;
-    let path = snapshots.join(LOCK);
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let file = lock_file(snapshots)?;
     // SAFETY: flock has no memory effects; the descriptor is open for the call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let path = snapshots.join(LOCK);
         return Err(format!("Cannot lock {}: {}", path.display(), std::io::Error::last_os_error()));
     }
     Ok(file)
+}
+
+/// The file that is locked, made if it is not there yet.
+fn lock_file(snapshots: &Path) -> Result<File, String> {
+    fs::create_dir_all(snapshots).map_err(|e| format!("Cannot make {}: {e}", snapshots.display()))?;
+    let path = snapshots.join(LOCK);
+    File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))
 }
 
 /// The index, or an empty one when there is none yet.

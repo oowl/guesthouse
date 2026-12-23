@@ -229,6 +229,17 @@ impl Device for SmolShmDevice {
 // smoltcp Interface & Socket Construction Helpers
 // ---------------------------------------------------------------------------
 
+/// The gateway's addresses, whose prefixes are also the only ones an answer has a way back to.
+const GATEWAY_ADDRESSES: [IpCidr; 3] = [
+    IpCidr::new(IpAddress::Ipv4(GW_IPV4), 24),
+    IpCidr::new(IpAddress::Ipv6(GW_IPV6_LL), 64),
+    IpCidr::new(IpAddress::Ipv6(GW_IPV6_ULA), 64),
+];
+
+// smoltcp has room for two unless a feature asks for more. Without the last one a guest's IPv6
+// connections open on the host's side and are never answered.
+const _: () = assert!(smoltcp::config::IFACE_MAX_ADDR_COUNT >= GATEWAY_ADDRESSES.len());
+
 pub(super) fn build_smoltcp_iface(dev: &mut SmolShmDevice, now: SmolInstant) -> Interface {
     let mut cfg = IfaceConfig::new(HardwareAddress::Ethernet(GW_MAC));
     // CSPRNG seed per boot for unpredictable TCP ISNs.
@@ -237,9 +248,7 @@ pub(super) fn build_smoltcp_iface(dev: &mut SmolShmDevice, now: SmolInstant) -> 
     let mut iface = Interface::new(cfg, dev, now);
     iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(GW_IPV4), 24));
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(GW_IPV6_LL), 64));
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(GW_IPV6_ULA), 64));
+        addrs.extend(GATEWAY_ADDRESSES);
     });
     iface
 }

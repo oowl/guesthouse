@@ -22,6 +22,7 @@ mod qemu_jail;
 mod remote_view_forward;
 mod serial;
 mod standalone;
+mod system_drive;
 mod throwaway;
 mod tpm_jail;
 mod ubuntu;
@@ -40,6 +41,7 @@ pub use qemu_jail::{PASST_FD, PID_FILE, TAP_FD};
 pub use remote_view_forward::{REMOTE_VIEW_PORT_FILE, note_passt_remote_view_port, passt_remote_view_port};
 pub use serial::SERIAL_FD;
 pub use standalone::memory_files_in;
+pub use system_drive::{SYSTEM_DRIVE_MARK, SystemDisk};
 pub use throwaway::{THROWAWAY_FDS, THROWAWAY_MARK, throwaway_disk};
 pub use ubuntu::{FORWARDED_INPUT_SOCKET, FRAMES_PREFIX, INSTALL_LOG, ssh_port};
 
@@ -179,17 +181,19 @@ pub struct VmPlan {
     pub screen: String,
     /// Reims needs the rate before the guest starts.
     pub refresh_hz: u32,
-    /// Path to the VM disk image.
+    /// Path to the VM disk image. Empty for a machine that starts from a drive of this PC.
     pub disk: String,
+    /// The drive it starts from in place of an image, which the app opens as it does `drives`.
+    pub system_drive: Option<SystemDisk>,
     /// Attaches the disk via NVMe instead of SATA.
     pub nvme: bool,
-    /// The disk is on virtio, which a Windows machine moves to once Windows has the driver. Never a
-    /// system drive's.
+    /// The disk is on virtio, which a Windows machine moves to once Windows has the driver. Never one
+    /// that starts from a drive of this PC.
     pub virtio_disk: bool,
     /// A small scratch disk on virtio for one boot, which Windows puts virtio-win's disk driver on
     /// before the machine's own disk moves there: see `actions::virtio_disk`.
     pub scratch_disk: Option<String>,
-    /// Extra sector parameters appended to the disk device option string.
+    /// The words for the sizes of the disk's sectors. Empty for an image, whose are QEMU's own.
     pub disk_sectors: String,
     pub vars: String,
     /// The folder of the machine's virtual TPM.
@@ -306,7 +310,7 @@ impl VmPlan {
         };
         let mac = card_address(context, machine, &boot);
         let plugin_ports = plugin_ports::plugin_ports_for(context, machine, &boot);
-        Self {
+        let plan = Self {
             boot,
             slot,
             name: machine.id.clone(),
@@ -331,6 +335,7 @@ impl VmPlan {
                 machine.basic_screen().to_owned()
             },
             disk: machine.disk.clone(),
+            system_drive: None,
             nvme: machine.nvme,
             virtio_disk: machine.kind == Kind::Windows && machine.virtio_disk,
             scratch_disk: crate::actions::virtio_scratch_disk(context, machine),
@@ -381,7 +386,8 @@ impl VmPlan {
             backing_files: machine.backing_files.clone(),
             plugin_ports,
             run_folder,
-        }
+        };
+        plan.on_its_drive(context, machine)
     }
 
     pub fn is_gpu(&self) -> bool {
@@ -453,6 +459,5 @@ fn host_resolver() -> Option<String> {
 mod extra_disk_tests;
 #[cfg(test)]
 mod passt_run_tests;
-#[cfg(test)]
 #[cfg(test)]
 mod tests;

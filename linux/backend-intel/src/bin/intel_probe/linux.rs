@@ -97,7 +97,7 @@ pub fn main() -> ExitCode {
 fn run_self_test(node: &ioctl::RenderNode, card: &CardFacts, break_steps: bool) -> ExitCode {
     println!();
     println!("self-test       a few tiny buffers and batches on this card, freed at the end");
-    let mut xe = match XeCard::open(&node.device_file) {
+    let mut xe = match XeCard::open(&node.device_file, card.pci.device) {
         Ok(xe) => xe,
         Err(error) => {
             eprintln!("Opening {} for the self-test failed: {error}", node.device_file.display());

@@ -7,6 +7,7 @@ use crate::duplicate::{DELETE_WORD, DUPLICATE_TASK, THROWAWAY_WORD, copy_name, p
 use crate::export::{EXPORT_TASK, plan_export};
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
+use crate::vmm_backend::VmmBackend;
 use std::io::Write;
 use std::path::Path;
 
@@ -83,5 +84,9 @@ pub(super) fn import(context: &Context, file: &str, name: Option<&str>, out: &mu
     for note in &made.notes {
         writeln!(out, "Note: {note}")?;
     }
-    Ok(writeln!(out, "{} is made, as {}.", made.machine.name, made.machine.id)?)
+    let backend = match made.machine.vmm_backend {
+        VmmBackend::Native => "the native backend",
+        VmmBackend::Qemu | VmmBackend::Auto => "QEMU",
+    };
+    Ok(writeln!(out, "{} is made, as {}. It runs on {backend}.", made.machine.name, made.machine.id)?)
 }

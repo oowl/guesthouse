@@ -3,6 +3,7 @@
 //! Desktop cards are in `nv_dispi.inf`. A laptop's card is only in the INF of the laptop's maker,
 //! once for each laptop, with the subsystem that laptop gives it.
 
+use crate::profile::GuestArch;
 use std::collections::HashMap;
 use std::path::Path;
 use std::{fs, io};
@@ -11,6 +12,12 @@ use std::{fs, io};
 pub const INF_NAME: &str = "nv_dispi.inf";
 const INF_ENDING: &str = ".inf";
 const SUBSYSTEM_PREFIX: &str = "&subsys_";
+
+/// Package discovery can also inspect a driver for another architecture.
+const ARCHITECTURES: [GuestArch; 2] = match GuestArch::for_host() {
+    GuestArch::X86_64 => [GuestArch::X86_64, GuestArch::Aarch64],
+    GuestArch::Aarch64 => [GuestArch::Aarch64, GuestArch::X86_64],
+};
 
 /// How well a device list's line fits the card. Better is greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,30 +32,49 @@ pub enum Fit {
 
 /// The INFs in a driver's folder: `nv_dispi.inf`, then the others by name.
 pub fn read_infs(folder: &Path) -> io::Result<Vec<Vec<u8>>> {
-    let mut found = vec![fs::read(folder.join(INF_NAME))?];
-    let mut others: Vec<_> = fs::read_dir(folder)?
+    let mut names: Vec<_> = fs::read_dir(folder)?
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
         .filter_map(|name| name.into_string().ok())
-        .filter(|name| name.to_lowercase().ends_with(INF_ENDING) && !name.eq_ignore_ascii_case(INF_NAME))
+        .filter(|name| name.to_ascii_lowercase().ends_with(INF_ENDING))
         .collect();
-    others.sort();
-    for name in others {
-        found.push(fs::read(folder.join(name))?);
+    if names.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no NVIDIA driver INF"));
     }
-    Ok(found)
+    // Some ARM64 packages only have a model-specific display INF.
+    names.sort_by(|a, b| {
+        let rank = |name: &str| !name.eq_ignore_ascii_case(INF_NAME);
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    names.into_iter().map(|name| fs::read(folder.join(name))).collect()
 }
 
 /// The INF that lists the card best, and its section there. The first INF wins a tie.
 pub fn card_section(infs: &[Inf], vendor: u16, device: u16, subsystem: u32) -> Option<(&Inf, String)> {
-    let mut best: Option<(Fit, &Inf, String)> = None;
-    for inf in infs {
-        if let Some((fit, section)) = inf.card_fit(vendor, device, subsystem)
-            && best.as_ref().is_none_or(|(known, _, _)| fit > *known)
-        {
-            best = Some((fit, inf, section));
+    card_section_for(infs, vendor, device, subsystem, None).map(|(inf, section, _)| (inf, section))
+}
+
+pub(crate) fn card_section_for(
+    infs: &[Inf],
+    vendor: u16,
+    device: u16,
+    subsystem: u32,
+    arch: Option<GuestArch>,
+) -> Option<(&Inf, String, GuestArch)> {
+    let pick = |arch| {
+        let mut best: Option<(Fit, &Inf, String)> = None;
+        for inf in infs {
+            if let Some((fit, section)) = inf.card_fit_for(vendor, device, subsystem, arch)
+                && best.as_ref().is_none_or(|(known, _, _)| fit > *known)
+            {
+                best = Some((fit, inf, section));
+            }
         }
+        best.map(|(_, inf, section)| (inf, section, arch))
+    };
+    match arch {
+        Some(arch) => pick(arch),
+        None => ARCHITECTURES.into_iter().find_map(pick),
     }
-    best.map(|(_, inf, section)| (inf, section))
 }
 const SERVICE_BINARY: &str = "ServiceBinary";
 const KERNEL_DRIVER_ENDING: &str = ".sys";
@@ -88,9 +114,14 @@ fn parse_number(text: &str) -> Option<u32> {
 }
 
 impl Inf {
-    /// Reads an INF's bytes. These files are Latin-1.
+    /// Reads a Latin-1 INF or a Windows Unicode INF with a UTF-16LE BOM.
     pub fn parse(bytes: &[u8]) -> Self {
-        let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
+        let text = if let Some(bytes) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            let units: Vec<_> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            bytes.iter().map(|&byte| char::from(byte)).collect()
+        };
         let mut inf = Self::default();
         let mut current = None;
         for line in text.lines().map(str::trim) {
@@ -105,13 +136,23 @@ impl Inf {
 
     /// The file name of the kernel driver, from the service the INF installs for it.
     pub fn kernel_driver(&self) -> Option<&str> {
-        let lines = self.sections.iter().flat_map(|(_, lines)| lines);
-        let binaries = lines
-            .filter_map(|line| line.split_once('='))
-            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(SERVICE_BINARY));
-        binaries
-            .filter_map(|(_, path)| path.trim().rsplit('\\').next())
-            .find(|file| file.to_lowercase().ends_with(KERNEL_DRIVER_ENDING))
+        self.sections.iter().flat_map(|(_, lines)| lines).find_map(|line| service_binary(line))
+    }
+
+    /// A mixed package can name more than one kernel driver. Follow the
+    /// selected model's AddService directive before using the package default.
+    pub(crate) fn kernel_driver_for(&self, section: &str) -> Option<&str> {
+        self.section(&format!("{section}.services"))
+            .iter()
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                if !key.trim().eq_ignore_ascii_case("AddService") {
+                    return None;
+                }
+                let name = value.split(',').nth(2)?.trim().to_lowercase();
+                self.section(&name).iter().find_map(|line| service_binary(line))
+            })
+            .or_else(|| self.kernel_driver())
     }
 
     fn section_index(&mut self, name: String) -> usize {
@@ -131,10 +172,21 @@ impl Inf {
     /// is as the INF writes it, the subsystem's device in the high half. Of lines that fit as well,
     /// the last wins, as the last list is for the newest Windows.
     pub fn card_fit(&self, vendor: u16, device: u16, subsystem: u32) -> Option<(Fit, String)> {
+        ARCHITECTURES.into_iter().find_map(|arch| self.card_fit_for(vendor, device, subsystem, arch))
+    }
+
+    fn card_fit_for(
+        &self,
+        vendor: u16,
+        device: u16,
+        subsystem: u32,
+        arch: GuestArch,
+    ) -> Option<(Fit, String)> {
         let wanted = format!("pci\\ven_{vendor:04x}&dev_{device:04x}");
         let mut found: Option<(Fit, String)> = None;
         for (name, lines) in &self.sections {
-            if !name.starts_with("nvidia_devices.") {
+            let Some(target) = name.strip_prefix("nvidia_devices.") else { continue };
+            if !arch.matches_inf(target.split('.').next().unwrap_or_default()) {
                 continue;
             }
             for line in lines {
@@ -180,24 +232,41 @@ impl Inf {
     }
 }
 
+fn service_binary(line: &str) -> Option<&str> {
+    let (key, path) = line.split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case(SERVICE_BINARY) {
+        return None;
+    }
+    let file = path.trim().trim_matches('"').rsplit('\\').next()?;
+    file.to_ascii_lowercase().ends_with(KERNEL_DRIVER_ENDING).then_some(file)
+}
+
 fn parse_value(entry: &str, driver_folder: &str) -> Option<(String, InfValue)> {
-    let rest = entry.strip_prefix("HKR,,")?;
+    let (root, rest) = entry.split_once(',')?;
+    if !root.trim().eq_ignore_ascii_case("HKR") {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?;
     let (name, rest) = rest.split_once(',')?;
+    let name = name.trim().trim_matches('"');
+    let (kind, value) = rest.split_once(',')?;
+    let kind = kind.trim().to_ascii_uppercase();
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
     let expand = |text: String| text.replace("%13%", driver_folder);
-    if let Some(number) = rest.strip_prefix("%REG_DWORD%,") {
-        Some((name.to_owned(), InfValue::Number(parse_number(number)?)))
-    } else if let Some(text) = rest.strip_prefix("%REG_SZ%,") {
-        let first = quoted(text).into_iter().next()?;
-        Some((name.to_owned(), InfValue::Text(expand(first))))
-    } else if let Some(text) = rest.strip_prefix("%REG_MULTI_SZ%,") {
-        let list = quoted(text).into_iter().map(expand).collect();
-        Some((name.to_owned(), InfValue::TextList(list)))
-    } else {
-        None
-    }
+    let value = match kind.as_str() {
+        "%REG_DWORD%" | "0X00010001" => InfValue::Number(parse_number(value.trim())?),
+        "%REG_SZ%" | "0X00000000" | "" => {
+            let text = quoted(value).into_iter().next().unwrap_or_else(|| value.trim().to_owned());
+            InfValue::Text(expand(text))
+        }
+        "%REG_MULTI_SZ%" | "0X00010000" => {
+            InfValue::TextList(quoted(value).into_iter().map(expand).collect())
+        }
+        _ => return None,
+    };
+    Some((name.to_owned(), value))
 }
 
 #[cfg(test)]
@@ -259,6 +328,33 @@ mod tests {
         assert!(std::ptr::eq(found, &infs[0]));
         assert_eq!(section, "section_b");
         assert!(card_section(&infs, VENDOR, 0x9999, 0).is_none());
+    }
+
+    #[test]
+    fn arm64ec_model_selects_its_own_service_from_a_mixed_package() {
+        let mixed = format!(
+            "{TEXT}\n[NVIDIA_Devices.NTarm64ec.10.0]\n\
+            %A% = Arm, PCI\\VEN_10DE&DEV_1234\n[Arm.Services]\n\
+            AddService = nvlddmkm, 0x00000002, ArmKernel\n[ArmKernel]\n\
+            ServiceBinary = \"%13%\\arm.sys\"\n"
+        );
+        let infs = [Inf::parse(mixed.as_bytes())];
+        let (inf, section, _) = card_section_for(&infs, VENDOR, 0x1234, 0, Some(GuestArch::Aarch64)).unwrap();
+        assert_eq!(inf.kernel_driver_for(&section), Some("arm.sys"));
+        let (inf, section) = card_section(&infs, VENDOR, 0x1234, 0).unwrap();
+        let native = if cfg!(target_arch = "aarch64") { "arm.sys" } else { "kernel.sys" };
+        assert_eq!(inf.kernel_driver_for(&section), Some(native));
+        assert_eq!(inf.card_fit(VENDOR, 0x1234, 0), Some((Fit::Device, section)));
+    }
+
+    #[test]
+    fn a_model_specific_inf_can_be_the_only_display_package() {
+        let folder = std::env::temp_dir().join(format!("guesthouse-arm-infs-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("nv_dispig.INF"), TEXT).unwrap();
+        let found = read_infs(&folder).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, [TEXT.as_bytes()]);
     }
 
     #[test]

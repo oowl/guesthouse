@@ -60,7 +60,7 @@ pub mod page;
 mod page_tests;
 pub mod rest;
 pub mod stand_in;
-mod start;
+pub(crate) mod start;
 #[cfg(test)]
 mod start_tests;
 mod switch;

@@ -4,10 +4,13 @@ import base64, glob, hashlib, json, mmap, os, pwd, secrets, select, shutil, sign
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
 # machine. 4: persistent file drops. 5: power, the Mac's Shut Down and Restart. 6: trim_caches
 # (host-driven memory-pressure cache trim), binary streaming file drops (drop_bin: 1), and
-# Kosm-Bus BAR 4 shared-memory file drops (drop_shm: 1 via /dev/kosm/drop).
+# Kosm-Bus BAR 4 shared-memory file drops (drop_shm: 1 via /dev/kosm/drop). 7: finds its port on
+# Kosm-Bus by itself, and refuses power while a program holds shutdowns back.
 # The driver package's install.sh reads the next line.
-HELPER_VERSION = 6
+HELPER_VERSION = 7
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
+# The same port on Kosm-Bus. Only a udev rule gives it the name above, and a guest may lack that.
+KOSM_PORT = "/dev/kosm/agent"
 DROP_SHM_DEV = "/dev/kosm/drop"
 DROP_SHM_ENV = "GUESTHOUSE_DROP_SHM_DEV"
 DROP_SHM_CHUNK = 1024 * 1024
@@ -245,6 +248,25 @@ trim_last_any = None
 trim_last_critical = None
 
 
+def shutdown_blocked():
+    """Whether a program holds shutdowns back, as apt and dnf do while they change packages. The
+    power button heeds that. systemctl as root does not before systemd 257, so it is asked here."""
+    busctl = shutil.which("busctl")
+    if busctl is None:
+        return False
+    try:
+        said = subprocess.run([busctl, "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                               "org.freedesktop.login1.Manager", "BlockInhibited"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1)
+    except subprocess.TimeoutExpired:
+        # A guest too busy to say may be busy with an update. The power button is still there.
+        return True
+    except OSError:
+        return False
+    held = said.stdout.strip().removeprefix("s ").strip('"').split(":")
+    return said.returncode == 0 and "shutdown" in held
+
+
 def power(what):
     """systemd's own poweroff or reboot, which no desktop asks about, a second after the answer.
     It runs from a transient unit of its own, so stopping this helper (which the shutdown does
@@ -255,6 +277,8 @@ def power(what):
         return {"ok": False, "error": f"Unknown power request: {what}"}
     if power_asked is not None and time.monotonic() - power_asked < POWER_PENDING_SECONDS:
         return {"ok": True}
+    if shutdown_blocked():
+        return {"ok": False, "error": "A program in the guest holds shutdowns back, such as an update."}
     systemctl, run = shutil.which("systemctl"), shutil.which("systemd-run")
     if systemctl is None or run is None:
         return {"ok": False, "error": f"{'systemctl' if systemctl is None else 'systemd-run'} is missing."}
@@ -528,13 +552,17 @@ def read_shm_stream(drops, tid):
         item.close_shm()
 
 
+def port_path():
+    return KOSM_PORT if os.path.exists(KOSM_PORT) and not os.path.exists(PORT) else PORT
+
+
 def serve(port, drops):
     buf = bytearray()
     while True:
         chunk = port.read(65536)
         if not chunk:
             drops.prune(disconnected=True)
-            if not os.path.exists(PORT):
+            if not os.path.exists(port_path()):
                 return
             # Keep the virtio-serial port open for the next client. Only idle
             # disconnects sleep; a streaming client sends all chunks on one socket.
@@ -562,11 +590,17 @@ def serve(port, drops):
                     resp = {"ok": False, "error": str(exc)}
                 if isinstance(req, dict) and "sync_id" in req:
                     resp["sync_id"] = req["sync_id"]
-                port.write((json.dumps(resp) + "\n").encode("utf-8"))
+                try:
+                    port.write((json.dumps(resp) + "\n").encode("utf-8"))
+                except BrokenPipeError:
+                    # Whoever asked has gone. The port stays open for the next one.
+                    drops.prune(disconnected=True)
+                    buf.clear()
+                    break
                 if isinstance(req, dict) and req.get("op") == "drop_begin" and resp.get("ok") is True:
                     if req.get("drop_bin") == 1:
                         if not read_bin_stream(port, buf, drops, str(req.get("id", ""))):
-                            if not os.path.exists(PORT):
+                            if not os.path.exists(port_path()):
                                 return
                             time.sleep(0.25)
                             break
@@ -593,7 +627,7 @@ def main():
     try:
         while True:
             try:
-                with open(PORT, "r+b", buffering=0) as port:
+                with open(port_path(), "r+b", buffering=0) as port:
                     serve(port, drops)
             except OSError:
                 drops.prune(disconnected=True)

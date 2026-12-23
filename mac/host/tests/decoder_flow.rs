@@ -164,7 +164,9 @@ fn a_decoder_that_ends_is_followed_by_another_and_the_machine_runs_on() {
     let run = support.run("dec");
     let first = decoder(&run, None);
     let socket = run.join("vdec.sock");
-    let expected = format!("--socket {} --vdec-service guesthouse.dec.vdec", socket.display());
+    let vmm = process::read_file(&run.join("machine.pid")).unwrap().pid;
+    let expected =
+        format!("--socket {} --vdec-service guesthouse.dec.vdec --vmm-pid={vmm}", socket.display());
     assert_eq!(started(&run, 1), std::slice::from_ref(&expected));
 
     let (sender, heard) = mpsc::channel();
@@ -300,9 +302,10 @@ fn linux_guests_also_spawn_the_vdec_helper_with_vm_scoped_mach_service() {
     let run = support.run("fed");
     let dec = decoder(&run, None);
     let socket = run.join("vdec.sock");
+    let vmm = process::read_file(&run.join("machine.pid")).unwrap().pid;
     assert_eq!(
         started(&run, 1),
-        [format!("--socket {} --vdec-service guesthouse.fed.vdec", socket.display())]
+        [format!("--socket {} --vdec-service guesthouse.fed.vdec --vmm-pid={vmm}", socket.display())]
     );
     assert!(op(&agent, "shutdown", "fed").ok);
     wait_state(&agent, "fed", "off");

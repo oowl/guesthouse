@@ -15,3 +15,5 @@ workspace = true
 guesthouse-remote-view-core.workspace = true
 # How the hosts tell a later build, which guest-tools.ps1 must agree with.
 guesthouse-update-check.workspace = true
+# The proof a stand-in for a viewer's helper gives (links.rs).
+sha2 = "0.11"

@@ -110,10 +110,10 @@ fn a_machine_without_a_note_is_noted_once_the_guest_says_its_version() {
     assert_eq!(recorded_version(&setup.context, &setup.machine).as_deref(), Some(OFFERED));
     assert!(!asked.contains(&RESTART_SCRIPT.to_owned()), "nothing changed, so nothing restarts");
     let launch = asked.iter().find(|script| script.contains(LAUNCHED)).unwrap();
-    assert!(
-        launch.contains(&format!("-Version {OFFERED} -Status C:\\ProgramData\\Guesthouse\\nv-store.status")),
-        "{launch}"
-    );
+    let run = launch.lines().find(|line| line.starts_with("Start-Process")).unwrap();
+    let (_, told) = run.split_once("nv-store.ps1\" ").unwrap();
+    let status = r"C:\ProgramData\Guesthouse\nv-store.status";
+    assert!(told.starts_with(&format!("-Version {OFFERED} -Status {status}'")), "{run}");
     assert!(launch.contains("Register-ScheduledTask -TaskName 'gpupv-nv-store'"), "{launch}");
     assert!(launch.contains("-AtStartup"), "the boot task runs the script before the agent");
 }

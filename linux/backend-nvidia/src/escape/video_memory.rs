@@ -27,10 +27,20 @@ fn kib(bytes: u64) -> u32 {
 
 /// Nothing is ever evicted here, as the guest's memory stays where it was put.
 pub(super) fn answer(memory: VideoMemoryUse, data: &mut [u8]) {
-    put(data, DEDICATED, kib(memory.total));
-    put(data, USABLE, kib(memory.total));
-    put(data, EXTRA_BEYOND_DEDICATED, 0);
-    put(data, AVAILABLE, kib(memory.total.saturating_sub(memory.used)));
+    fill(memory.total, 0, memory.total.saturating_sub(memory.used), data);
+}
+
+/// GL_NVX_gpu_memory_info adds the dedicated and extra fields. A shared
+/// allocation occupies this pool only once, including a spill allocation.
+pub(super) fn unified(share: u64, free: u64, data: &mut [u8]) {
+    fill(0, share, free.min(share), data);
+}
+
+fn fill(dedicated: u64, shared: u64, available: u64, data: &mut [u8]) {
+    put(data, DEDICATED, kib(dedicated));
+    put(data, USABLE, kib(dedicated));
+    put(data, EXTRA_BEYOND_DEDICATED, kib(shared));
+    put(data, AVAILABLE, kib(available));
     put(data, EVICTED, 0);
     put(data, EVICTIONS, 0);
 }
@@ -48,6 +58,18 @@ mod tests {
         answer(VideoMemoryUse { total: 32 << 30, used: 8 << 30 }, &mut data);
         assert_eq!(get(&data, DEDICATED), Some(32 << 20));
         assert_eq!(get(&data, AVAILABLE), Some(24 << 20));
+    }
+
+    #[test]
+    fn unified_positions_report_shared_space_once_in_kib() {
+        for gib in [4, 96] {
+            let mut data = [0xff; SIZE];
+            unified(gib << 30, (gib - 1) << 30, &mut data);
+            assert_eq!(get(&data, DEDICATED), Some(0));
+            assert_eq!(get(&data, USABLE), Some(0));
+            assert_eq!(get(&data, EXTRA_BEYOND_DEDICATED), Some((gib as u32) << 20));
+            assert_eq!(get(&data, AVAILABLE), Some((gib as u32 - 1) << 20));
+        }
     }
 
     #[test]

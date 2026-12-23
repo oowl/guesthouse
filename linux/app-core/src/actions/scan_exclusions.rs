@@ -61,6 +61,10 @@ pub(super) fn after_install(task: &mut Task) {
 /// that, so its settings and `show` say what is really there. A guest that doesn't say keeps the mark,
 /// and the next start asks again.
 pub(super) fn after_start(task: &mut Task) {
+    // The record is of the image's Windows, so the look waits for it.
+    if task.machine.starts_from_drive() {
+        return;
+    }
     if !needs_look(task.context, &task.machine) || task.pid().is_none() {
         return;
     }

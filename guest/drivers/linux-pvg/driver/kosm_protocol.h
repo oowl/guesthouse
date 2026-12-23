@@ -291,6 +291,9 @@ enum kosm_op {
    KOSM_OP_S_CB_TIMESTAMP = 0x8b,
    KOSM_OP_S_MESH_RANGE = 0x8c,
    KOSM_OP_S_MESH_NEXT = 0x8d,
+   /* Many indirect draws in two records (KOSM_FEATURE_MULTI_DRAW). */
+   KOSM_OP_S_MULTI_PREPARE = 0x8e,
+   KOSM_OP_S_MULTI_DRAW = 0x8f,
 
    /* Full host-side Split-ICD Vulkan ring (KOSM_FEATURE_VK_SPLIT). */
    KOSM_OP_VK_INIT = 0x90,
@@ -386,6 +389,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * [KOSM_VDEC_SURFACE_BASE .. KOSM_VDEC_SURFACE_BASE + KOSM_VDEC_SURFACE_SLOTS)
  * and importable via KOSM_OP_VDEC_IMPORT or K_REGION_NEW(SURFACE). */
 #define KOSM_FEATURE_VDEC_IOSURFACE    (1u << 26)
+/* S_MULTI_PREPARE, S_MULTI_DRAW and KOSM_PL_MULTI_DRAW. */
+#define KOSM_FEATURE_MULTI_DRAW        (1u << 27)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */

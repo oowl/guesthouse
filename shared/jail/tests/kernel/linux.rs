@@ -4,12 +4,18 @@ use guesthouse_jail::launch::{Passt, Tap, open_tap, start_passt};
 use guesthouse_jail::seccomp::{self, Threads, trap};
 use guesthouse_jail::{Grant, Plan, Ports, Support, filters, landlock};
 use std::env;
+use std::ffi::CString;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::time::{Duration, UNIX_EPOCH};
+
+/// Linux `fchmodat2` (same number on every architecture; `libc` lacks it on some targets).
+const SYS_FCHMODAT2: libc::c_long = 452;
 
 const CASE_VARIABLE: &str = "JAIL_TEST_CASE";
 const FOLDER_VARIABLE: &str = "JAIL_TEST_FOLDER";
@@ -105,7 +111,6 @@ fn qemu_calls() {
     assert!(Command::new("/usr/bin/true").status().unwrap().success());
 }
 
-const HELPER_VARIABLE: &str = "JAIL_TEST_HELPER";
 const TAP_AT: i32 = 7;
 
 /// Stands in for QEMU's bridge helper: sends an open file back through the descriptor it's told of.
@@ -137,8 +142,6 @@ fn pretend_bridge_helper() {
 
 fn bridged_device() {
     let tap = Tap { helper: env::current_exe().unwrap(), bridge: "br7".to_owned(), fd: TAP_AT };
-    // SAFETY: the variable is set before any thread exists.
-    unsafe { env::set_var(HELPER_VARIABLE, "1") };
     open_tap(&tap).unwrap();
     let target = fs::read_link(format!("/proc/self/fd/{TAP_AT}")).unwrap();
     assert_eq!(target, Path::new("/dev/null"));
@@ -223,10 +226,7 @@ fn qemu_file_metadata() {
     unsafe {
         assert!(failed(libc::chmod(theirs.as_ptr(), 0o644).into()), "chmod");
         assert!(failed(libc::fchmodat(libc::AT_FDCWD, theirs.as_ptr(), 0o644, 0).into()), "fchmodat");
-        assert!(
-            failed(libc::syscall(libc::SYS_fchmodat2, libc::AT_FDCWD, theirs.as_ptr(), 0o644, 0)),
-            "fchmodat2"
-        );
+        assert!(failed(libc::syscall(SYS_FCHMODAT2, libc::AT_FDCWD, theirs.as_ptr(), 0o644, 0)), "fchmodat2");
         assert!(failed(libc::chown(theirs.as_ptr(), libc::getuid(), libc::getgid()).into()), "chown");
         assert!(failed(libc::lchown(theirs.as_ptr(), libc::getuid(), libc::getgid()).into()), "lchown");
         assert!(failed(libc::utimes(theirs.as_ptr(), std::ptr::null()).into()), "utimes");
@@ -298,7 +298,118 @@ fn qemu_socket_kinds() {
     assert_eq!(unsafe { libc::socketpair(AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr()) }, 0);
 }
 
-const CASES: [(&str, fn()); 11] = [
+/// As `guesthouse-fsd` does it for a guest, and as nothing else in there may.
+fn times_of_a_share() {
+    let file = fs::File::open(folder().join("mine/file")).unwrap();
+    let theirs = CString::new(folder().join("theirs/file").into_os_string().into_vec()).unwrap();
+    seccomp::install(&filters::kosm_fs_supervisor(true), Threads::This).unwrap();
+    let then = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    file.set_modified(then).unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), then);
+    let changed = unsafe { libc::utimensat(libc::AT_FDCWD, theirs.as_ptr(), std::ptr::null(), 0) };
+    assert_eq!((changed, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::EPERM)));
+}
+
+fn times_of_a_share_only_read() {
+    let file = fs::File::open(folder().join("mine/file")).unwrap();
+    seccomp::install(&filters::kosm_fs_supervisor(false), Threads::This).unwrap();
+    assert!(refused(file.set_modified(UNIX_EPOCH)));
+}
+
+fn denied(done: i64) -> bool {
+    done == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// What a guest that has taken over `guesthouse-share` would try, with a file of the folder open.
+fn a_taken_over_share_server(writable: bool) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    let mine = folder().join("mine");
+    let peer = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let mut plan = Plan::default();
+    plan.grant(if writable { Grant::Own } else { Grant::Read }, &mine);
+    landlock::apply(&plan).unwrap();
+    let file = fs::File::open(mine.join("file")).unwrap();
+    let before = file.metadata().unwrap();
+    seccomp::install(&filters::share_server(writable), Threads::All).unwrap();
+
+    use libc::{AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM};
+    for (family, kind) in [
+        (AF_INET, SOCK_DGRAM),
+        (AF_INET6, SOCK_DGRAM),
+        (AF_INET, SOCK_STREAM),
+        (AF_UNIX, SOCK_STREAM),
+        (AF_UNIX, SOCK_DGRAM),
+        (AF_NETLINK, SOCK_RAW),
+    ] {
+        assert!(denied(unsafe { libc::socket(family, kind, 0) }.into()), "socket {family} {kind}");
+    }
+    let address = peer.as_raw_fd();
+    assert!(denied(unsafe { libc::connect(address, std::ptr::null(), 0) }.into()), "connect");
+
+    let fd = file.as_raw_fd();
+    let (name, value) = (c"user.note", b"x");
+    // `FS_IOC_SETFLAGS`, with the flag that lets nobody change the file any more left out.
+    let (set_flags, no_flags) = (0x4008_6602_u32, 0_i64);
+    unsafe {
+        assert!(denied(libc::fchmod(fd, 0o644).into()), "fchmod");
+        assert!(denied(libc::fchown(fd, libc::getuid(), libc::getgid()).into()), "fchown");
+        let set = libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), 1, 0);
+        assert!(denied(set.into()), "fsetxattr");
+        assert!(denied(libc::fremovexattr(fd, name.as_ptr()).into()), "fremovexattr");
+        assert!(denied(libc::ioctl(fd, set_flags as _, &raw const no_flags).into()), "FS_IOC_SETFLAGS");
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert!(denied(page as i64), "memory to run code in");
+        assert!(denied(libc::execv(c"/bin/true".as_ptr(), [std::ptr::null()].as_ptr()).into()), "execve");
+        assert!(denied(libc::fork().into()), "fork");
+        let mut limit: libc::rlimit64 = std::mem::zeroed();
+        let mut of_the_parent =
+            |new| libc::prlimit64(libc::getppid(), libc::RLIMIT_NOFILE, new, &raw mut limit);
+        assert!(denied(of_the_parent(std::ptr::null()).into()), "another process's limits");
+        assert!(denied(libc::kill(libc::getppid(), 0).into()), "kill");
+        assert!(denied(libc::fcntl(fd, libc::F_SETOWN, libc::getppid()).into()), "F_SETOWN");
+        assert!(denied(libc::flock(fd, libc::LOCK_SH).into()) != writable, "flock");
+        let theirs = CString::new(folder().join("theirs/file").into_os_string().into_vec()).unwrap();
+        let times = libc::utimensat(libc::AT_FDCWD, theirs.as_ptr(), std::ptr::null(), 0);
+        assert!(denied(times.into()), "times by a path");
+    }
+    let then = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    assert_eq!(file.set_modified(then).is_ok(), writable, "times of a file it has open");
+
+    let after = file.metadata().unwrap();
+    assert_eq!(after.permissions().mode(), before.permissions().mode());
+    if !writable {
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert!(refused(fs::write(mine.join("file"), "changed")));
+        assert!(refused(fs::write(mine.join("new"), "")));
+        assert!(refused(fs::rename(mine.join("file"), mine.join("other"))));
+        assert!(refused(fs::remove_file(mine.join("file"))));
+        assert!(refused(fs::create_dir(mine.join("folder"))));
+    }
+    assert_eq!(fs::read_to_string(mine.join("file")).unwrap(), "mine", "it still serves the folder");
+    assert_eq!(std::thread::spawn(|| 7).join().ok(), Some(7), "and starts its workers");
+}
+
+fn share_server() {
+    a_taken_over_share_server(true);
+}
+
+fn share_server_only_read() {
+    a_taken_over_share_server(false);
+}
+
+const CASES: [(&str, fn()); 15] = [
+    ("share_server", share_server),
+    ("share_server_only_read", share_server_only_read),
+    ("times_of_a_share", times_of_a_share),
+    ("times_of_a_share_only_read", times_of_a_share_only_read),
     ("qemu_file_metadata", qemu_file_metadata),
     ("qemu_shared_memory", qemu_shared_memory),
     ("qemu_socket_kinds", qemu_socket_kinds),
@@ -322,7 +433,7 @@ fn set_up(folder: &Path) {
 }
 
 pub fn main() {
-    if env::var_os(HELPER_VARIABLE).is_some() {
+    if env::args().nth(1).as_deref() == Some("--use-vnet") {
         pretend_bridge_helper();
         return;
     }

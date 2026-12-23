@@ -32,6 +32,7 @@ impl Agent {
                     // A graphics process left without its VMM is of no use to anyone.
                     self.end_leftover_host(&id, &run_dir);
                     self.end_leftover_vdec(&id, &run_dir);
+                    self.stop_tpm(&run_dir);
                     kosm_helpers::stop_leftovers(&run_dir);
                     webdav::stop_leftover(&run_dir);
                 }
@@ -49,6 +50,10 @@ impl Agent {
                 slot.run += 1;
                 slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
                 slot.pid = Some(pid.clone());
+                // An agent that is not signed may know a graphics process from requests only, and
+                // none names one when the guest restarts: it goes on with the one the machine has.
+                let host = super::guard::started_program(&run_dir);
+                slot.started.pvg_host = crate::tools::requested(self.shared.config.signed, host);
                 (slot.run, slot.ticket)
             };
             if status.is_none() {

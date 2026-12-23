@@ -1,250 +1,283 @@
-//! Work in a user's session, for the scripts the agent runs: `guesthouse-guest.exe in-session VERB`.
-//! The agent runs as SYSTEM in a session with no desktop, so what belongs on a desktop is asked of the
-//! service on its control pipe, in the lines [`crate::broker`] reads, and the service passes it to that
-//! session's helper. session.ps1 calls this for the hosts' scripts, under the names they know.
+//! `guesthouse-guest in-session VERB ...`: how the agent's scripts, through session.ps1, get at the
+//! users' sessions. It asks the service one thing on its control pipe and says as text what came of it.
 //!
-//! ```text
-//! script SECONDS         runs the script whose path is on the input
-//! command SECONDS        runs the PowerShell that is on the input
-//! user                   the account of the session these go to
-//! start NAME PORT MS [tell]   starts a viewer's helper, within MS
-//! stop NAME GRACE MS     ends it, after GRACE milliseconds to end by itself, within MS
-//! quit                   has every session's helper end, as for a new program
-//! ```
+//! What it writes is read by session.ps1, by hosts and by people, so the texts here stay as they are.
+//! With words or input it doesn't take it writes nothing and ends with 64, which session.ps1 takes for a
+//! program older than itself.
 //!
-//! `script` and `command` answer `ran SESSION CODE`, the account and what was written, or `nobody` or
-//! `not` and why, each on a line of its own. The others answer as the host reads it.
+//! This is what decides. What it needs of Windows is behind [`World`], a clock among it.
 
 use crate::agent::encoded_command;
-use crate::broker::{SessionEntry, decode, encode, file_arguments, target};
+use crate::broker::{LAUNCH_MS, READY_MS, SessionEntry, decode, encode, file_arguments, target};
 use std::time::Duration;
 
+#[cfg(test)]
+mod tests;
 #[cfg(windows)]
 pub mod windows;
 
-/// The most the service may take before a request reaches its session: starting that session's helper,
-/// and letting the console's work there end, with some to spare. A request says how long it may take in
-/// all, and the service drops one whose time is up rather than pass it on.
-const BEFORE_IT_RUNS: Duration =
-    Duration::from_millis((crate::broker::LAUNCH_MS + crate::broker::READY_MS) as u64 + 5000);
-/// How much longer than a request's own time its answer is waited for, so the service speaks first.
-const SERVICE_SPEAKS: Duration = Duration::from_secs(2);
-/// What a start keeps of its time: for the service's answer, and to end a helper that came too late.
-const KEPT: Duration = Duration::from_secs(4);
-const LEAST_START: Duration = Duration::from_secs(1);
-const LEAST_STOP: Duration = Duration::from_secs(1);
-/// How long a question that starts nothing may take.
-const QUESTION: Duration = Duration::from_secs(15);
-/// How long ending what runs may take, past its grace.
-const ENDING: Duration = Duration::from_secs(30);
-const LOOK: Duration = Duration::from_millis(100);
-/// The longest a caller may ask for, so no time overflows the service's numbers.
-const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest time a caller may give for a script, or for a helper to end by itself.
+const LONGEST_SECONDS: i32 = 24 * 60 * 60;
+/// What the service may need before a request reaches the session, with some to spare: a helper's start
+/// and the console's own work there.
+const BEFORE_IT_RUNS_MS: i32 = LAUNCH_MS + READY_MS + 5000;
+/// How much longer than the service this waits, so that the service is the one to say what went wrong.
+const SERVICE_FIRST: Duration = Duration::from_secs(2);
+const SHORT_ASK: Duration = Duration::from_secs(15);
+/// What a stop may take beyond the time the helper has to end by itself.
+const STOP_TIME: Duration = Duration::from_secs(30);
+/// What a start keeps of its time for the service's last words, and to end a helper that is too late.
+const KEPT_BACK: Duration = Duration::from_secs(4);
+/// The least that is worth beginning anything with.
+const LEAST: Duration = Duration::from_secs(1);
+const BETWEEN_LOOKS: Duration = Duration::from_millis(100);
 
-/// What a request needs of Windows.
-pub trait Guest {
-    /// The service's answer to a line, or nothing when none came within the wait.
-    fn ask(&mut self, line: &str, wait: Duration) -> Option<String>;
-    /// 16 random bytes in lowercase hex.
+/// What this needs of the guest around it.
+pub trait World {
+    /// The service's whole answer to a line, without its line end. `None` when none came in time, or
+    /// there is no service, which is known at once.
+    fn ask(&mut self, line: &str, within: Duration) -> Option<String>;
     fn new_key(&mut self) -> Option<String>;
-    /// Keeps a helper's key where only SYSTEM and administrators can read it.
+    /// Keeps the key of a helper's start for the agent's scripts, or says why it can't.
     fn keep_key(&mut self, name: &str, key: &str) -> Result<(), String>;
     fn forget_key(&mut self, name: &str);
-    /// The path of the script by this name in Guesthouse's folder, which needn't be there.
+    /// The script a helper goes by, in Guesthouse's folder.
     fn script(&self, name: &str) -> String;
+    /// Whether this very process listens on the port.
     fn listens(&mut self, process: u32, port: u16) -> bool;
     fn runs(&mut self, process: u32) -> bool;
-    /// How long this has been going on.
+    /// How long this program has run.
     fn spent(&self) -> Duration;
     fn pause(&mut self, time: Duration);
 }
 
-/// How a request for work in a session went.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Went {
-    Ran {
-        session: i32,
-        user: String,
-        /// A script's exit code, or the process a start made.
+/// What the words ask for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verb {
+    Script { seconds: i32 },
+    Command { seconds: i32 },
+    User,
+    Start { name: String, port: u16, time: Duration, tell: bool },
+    Stop { name: String, grace: i32, time: Duration },
+    Quit,
+}
+
+impl Verb {
+    /// `None` for words that make no sense, each too many or too few among them.
+    pub fn parse(words: &[String]) -> Option<Self> {
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        Some(match words[..] {
+            ["script", seconds] => Self::Script { seconds: number(seconds)?.min(LONGEST_SECONDS) },
+            ["command", seconds] => Self::Command { seconds: number(seconds)?.min(LONGEST_SECONDS) },
+            ["user"] => Self::User,
+            ["start", name, port, time] => Self::start(name, port, time, false)?,
+            ["start", name, port, time, "tell"] => Self::start(name, port, time, true)?,
+            ["stop", name, grace, time] => Self::Stop {
+                name: helper_name(name)?,
+                grace: number(grace)?.min(LONGEST_SECONDS * 1000),
+                time: milliseconds(number(time)?),
+            },
+            ["quit"] => Self::Quit,
+            _ => return None,
+        })
+    }
+
+    fn start(name: &str, port: &str, time: &str, tell: bool) -> Option<Self> {
+        let port = u16::try_from(number(port)?).ok()?;
+        Some(Self::Start { name: helper_name(name)?, port, time: milliseconds(number(time)?), tell })
+    }
+
+    /// Whether it needs a text on the input. The others don't look at it.
+    pub fn takes_input(&self) -> bool {
+        matches!(self, Self::Script { .. } | Self::Command { .. })
+    }
+
+    /// Does it; what to write. `None` for an input it doesn't take, with nothing asked.
+    pub fn perform(&self, input: &str, world: &mut impl World) -> Option<String> {
+        Some(match self {
+            Self::Script { seconds } => {
+                let file = input.trim_matches(|letter: char| letter.is_whitespace() || letter == MARK);
+                if file.is_empty() || file.contains('"') {
+                    return None;
+                }
+                run(world, &file_arguments(file), *seconds)
+            }
+            Self::Command { seconds } => {
+                let code = encoded_command(input.trim_matches(MARK));
+                let words = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand";
+                run(world, &encode(&format!("{words} {code}")), *seconds)
+            }
+            Self::User => user(world).unwrap_or_default(),
+            Self::Start { name, port, time, tell } => start(world, name, *port, *time, *tell),
+            Self::Stop { name, grace, time } => {
+                stop(world, name, *grace, (*time).min(milliseconds(*grace) + STOP_TIME));
+                String::new()
+            }
+            Self::Quit => world.ask("quit", SHORT_ASK).unwrap_or_default(),
+        })
+    }
+}
+
+/// Windows PowerShell may put one before what it writes, or after.
+const MARK: char = '\u{feff}';
+
+/// A whole number that isn't negative, in digits alone.
+fn number(word: &str) -> Option<i32> {
+    word.bytes().all(|byte| byte.is_ascii_digit()).then(|| word.parse().ok())?
+}
+
+fn milliseconds(count: i32) -> Duration {
+    Duration::from_millis(count.unsigned_abs().into())
+}
+
+/// A helper's name, which becomes a word of a line and a part of a file's name.
+fn helper_name(word: &str) -> Option<String> {
+    let is_plain = word.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    (is_plain && (1..=64).contains(&word.len())).then(|| word.to_owned())
+}
+
+/// What the service said of a `run` or a `start`.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Done {
+        session: u32,
+        account: String,
         code: i32,
         output: String,
     },
+    /// Nobody is signed in there.
     Nobody,
     Not {
         why: String,
-        /// It went on to the session and no answer came back, so it may have run.
         may_have_run: bool,
     },
 }
 
-impl Went {
-    fn of(answer: Option<&str>) -> Self {
+impl Answer {
+    fn read(answer: Option<&str>) -> Self {
         let not = |why: &str, may_have_run| Self::Not { why: why.to_owned(), may_have_run };
-        let words: Vec<&str> = answer.unwrap_or("").split(' ').collect();
+        let Some(answer) = answer.filter(|answer| !answer.is_empty()) else {
+            return not("the service didn't answer", true);
+        };
+        let words: Vec<&str> = answer.split(' ').collect();
         match words[..] {
-            ["ok", session, user, code, output] => {
-                match (session.parse(), text(user), code.parse(), text(output)) {
-                    (Ok(session), Some(user), Ok(code), Some(output)) => {
-                        Self::Ran { session, user, code, output }
-                    }
-                    _ => not("the service said something else", true),
-                }
-            }
-            ["none"] => Self::Nobody,
-            ["late"] => not("its time ran out before it reached the session", false),
+            ["ok", session, account, code, output] => Self::done(session, account, code, output),
+            ["none"] => Some(Self::Nobody),
+            ["late"] => Some(not("its time ran out before it reached the session", false)),
             ["unreached", ref why @ ..] => {
                 let why = why.first().and_then(|why| text(why)).filter(|why| !why.is_empty());
-                let why = why.map_or(String::new(), |why| format!(": {why}"));
-                not(&format!("the session's helper wasn't there{why}"), false)
+                let why = why.map(|why| format!(": {why}")).unwrap_or_default();
+                Some(not(&format!("the session's helper wasn't there{why}"), false))
             }
-            ["lost"] => not("the session's helper didn't answer", true),
-            ["refused"] => not("the service refused it", false),
-            [""] => not("the service didn't answer", true),
-            _ => not("the service said something else", true),
+            ["refused"] => Some(not("the service refused it", false)),
+            ["lost"] => Some(not("the session's helper didn't answer", true)),
+            _ => None,
         }
+        .unwrap_or_else(|| not("the service said something else", true))
     }
 
-    /// As session.ps1 reads it.
-    fn told(&self) -> String {
-        match self {
-            Self::Ran { session, user, code, output } => format!("ran {session} {code}\n{user}\n{output}"),
-            Self::Nobody => format!("nobody\n{NOBODY}"),
-            Self::Not { why, .. } => format!("not\n{why}"),
+    fn done(session: &str, account: &str, code: &str, output: &str) -> Option<Self> {
+        Some(Self::Done {
+            session: session.parse().ok()?,
+            account: text(account)?,
+            code: code.parse().ok()?,
+            output: text(output)?,
+        })
+    }
+}
+
+/// A word of an answer that is a text in Base64. Services say empty text as `-` or as no letter at all.
+fn text(word: &str) -> Option<String> {
+    if word == "-" { Some(String::new()) } else { decode(word) }
+}
+
+/// Runs PowerShell with these arguments as the user at the console.
+fn run(world: &mut impl World, arguments: &str, seconds: i32) -> String {
+    let limit = seconds * 1000;
+    let within = limit + BEFORE_IT_RUNS_MS;
+    let answer = world
+        .ask(&format!("run console {limit} {arguments} - {within}"), milliseconds(within) + SERVICE_FIRST);
+    match Answer::read(answer.as_deref()) {
+        Answer::Done { session, account, code, output } => {
+            format!("ran {session} {code}\n{account}\n{output}")
         }
+        Answer::Nobody => format!("nobody\n{NOBODY}"),
+        Answer::Not { why, .. } => format!("not\n{why}"),
     }
 }
 
 const NOBODY: &str = "nobody is logged in";
 
-fn text(word: &str) -> Option<String> {
-    if word == "-" { Some(String::new()) } else { decode(word) }
-}
-
-fn milliseconds(time: Duration) -> i32 {
-    i32::try_from(time.min(LONGEST).as_millis()).unwrap_or(i32::MAX)
-}
-
-/// Runs PowerShell in the session the host means, for up to `time`, by its arguments in Base64.
-fn run(guest: &mut impl Guest, arguments: &str, time: Duration) -> String {
-    let within = time + BEFORE_IT_RUNS;
-    let line = format!("run console {} {arguments} - {}", milliseconds(time), milliseconds(within));
-    Went::of(guest.ask(&line, within + SERVICE_SPEAKS).as_deref()).told()
-}
-
-/// What is left of the time a start has in all.
-fn left(guest: &impl Guest, most: Duration) -> Duration {
-    most.saturating_sub(guest.spent())
-}
-
-/// The account of the session the service takes `console` for, by its own list and its own choice.
-fn user(guest: &mut impl Guest) -> String {
-    let answer = guest.ask("sessions", QUESTION).unwrap_or_default();
+/// The account that a `run` for the console would be run as.
+fn user(world: &mut impl World) -> Option<String> {
+    let answer = world.ask("sessions", SHORT_ASK)?;
+    let mut lines = answer.lines();
+    if lines.next() != Some("sessions") {
+        return None;
+    }
     let mut console = -1;
     let mut entries = Vec::new();
-    for line in answer.strip_prefix("sessions").unwrap_or("").lines() {
-        let [id, state, user, at_console, _] = line.split('\t').collect::<Vec<_>>()[..] else { continue };
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [id, state, user, at_console, _] = fields[..] else { continue };
         let Ok(id) = id.parse() else { continue };
         if at_console == "console" {
             console = id;
         }
         entries.push(SessionEntry { id, state: state.to_owned(), user: user.to_owned() });
     }
-    let chosen = target("console", &entries, console);
-    entries.into_iter().find(|entry| entry.id == chosen).map_or(String::new(), |entry| entry.user)
+    let id = target("console", &entries, console);
+    entries.into_iter().find(|entry| entry.id == id).map(|entry| entry.user)
 }
 
-/// Ends a helper wherever it runs. Its key goes first, so nothing asks one that is going, or whatever
-/// takes its port next.
-fn stop(guest: &mut impl Guest, name: &str, grace: Duration, most: Duration) {
-    guest.forget_key(name);
-    let line = format!("stop {name} {}", milliseconds(grace));
-    guest.ask(&line, most.min(grace + ENDING));
-}
-
-/// Starts a viewer's helper in the session the host means, once the one before has ended
-/// (helper-stop.ps1), all within `most`. The key is new, and only the helper, which reads it first, and
-/// this know it: it is kept for the agent once the helper listens on its port, and told to the host
-/// for a helper the host asks itself. One that doesn't listen in time, or whose start had no answer, is
-/// ended, so none runs with a key nobody has.
-fn start(guest: &mut impl Guest, name: &str, port: u16, most: Duration, tell: bool) -> String {
-    let within = left(guest, most).saturating_sub(KEPT);
-    if within < LEAST_START {
+/// Has the console's session start one of the viewer's helpers with a new key, and says `started` once
+/// that very process listens on its port. Another program may have the port, and is not to be taken for
+/// the helper. A helper that can't be used is stopped: none may go on with a key nobody has.
+fn start(world: &mut impl World, name: &str, port: u16, time: Duration, tell: bool) -> String {
+    let within = time.saturating_sub(world.spent()).saturating_sub(KEPT_BACK);
+    if within < LEAST {
         return "not started: no time left".to_owned();
     }
-    let Some(key) = guest.new_key() else {
-        return "not started: Windows gave no random bytes for its key".to_owned();
-    };
-    let arguments = file_arguments(&guest.script(name));
-    let line = format!("start console {name} {arguments} {} {}", encode(&key), milliseconds(within));
-    let went = Went::of(guest.ask(&line, within + SERVICE_SPEAKS).as_deref());
-    let (why, may_run) = match went {
-        Went::Nobody => return NOBODY.to_owned(),
-        Went::Not { why, may_have_run } => (format!("not started: {why}"), may_have_run),
-        Went::Ran { code, output, .. } if code <= 0 => (format!("not started: {output}"), false),
-        Went::Ran { code, .. } => {
-            let process = code.unsigned_abs();
-            let mut listens = guest.listens(process, port);
-            while !listens && guest.runs(process) && left(guest, most) > KEPT {
-                guest.pause(LOOK);
-                listens = guest.listens(process, port);
+    let Some(key) = world.new_key() else { return "not started: Windows gave no random key".to_owned() };
+    let arguments = file_arguments(&world.script(name));
+    let line = format!("start console {name} {arguments} {} {}", encode(&key), within.as_millis());
+    let answer = world.ask(&line, within + SERVICE_FIRST);
+    let process = match Answer::read(answer.as_deref()) {
+        Answer::Done { code, output, .. } => match u32::try_from(code) {
+            Ok(process) if process > 0 => process,
+            _ => return format!("not started: {output}"),
+        },
+        Answer::Nobody => return NOBODY.to_owned(),
+        Answer::Not { why, may_have_run } => {
+            if may_have_run {
+                stop_late(world, name, time);
             }
-            if listens {
-                match guest.keep_key(name, &key) {
-                    Ok(()) if tell => return format!("started {key}"),
-                    Ok(()) => return "started".to_owned(),
-                    Err(why) => (format!("not started: its key was not kept: {why}"), true),
-                }
-            } else {
-                ("not listening".to_owned(), true)
-            }
+            return format!("not started: {why}");
         }
     };
-    if may_run {
-        let time = left(guest, most).max(LEAST_STOP);
-        stop(guest, name, Duration::ZERO, time);
+    while !world.listens(process, port) {
+        if !world.runs(process) || time.saturating_sub(world.spent()) <= KEPT_BACK {
+            stop_late(world, name, time);
+            return "not listening".to_owned();
+        }
+        world.pause(BETWEEN_LOOKS);
     }
-    why
+    if let Err(why) = world.keep_key(name, &key) {
+        stop_late(world, name, time);
+        return format!("not started: its key was not kept: {why}");
+    }
+    if tell { format!("started {key}") } else { "started".to_owned() }
 }
 
-/// A helper's name, which is part of a request's line and of a file's name.
-fn name_of(word: &str) -> Option<&str> {
-    let fine = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
-    (!word.is_empty() && word.len() <= 64 && word.bytes().all(fine)).then_some(word)
+/// Stops a helper whose start came to nothing, in what is left of the start's time.
+fn stop_late(world: &mut impl World, name: &str, time: Duration) {
+    let left = time.saturating_sub(world.spent()).max(LEAST);
+    stop(world, name, 0, left);
 }
 
-/// Does what the words after `in-session` say, with what was on the input: what to write, or nothing
-/// for words that aren't one of these.
-pub fn answer(words: &[&str], input: &str, guest: &mut impl Guest) -> Option<String> {
-    // Windows PowerShell can write UTF-8's mark on a program's input, and its own line end.
-    let input = input.trim_matches('\u{feff}');
-    let time = |word: &str, unit: u64| word.parse::<u64>().ok()?.checked_mul(unit).map(Duration::from_millis);
-    Some(match *words {
-        ["script", seconds] => {
-            let file = input.trim();
-            if file.is_empty() || file.contains('"') {
-                return None;
-            }
-            run(guest, &file_arguments(file), time(seconds, 1000)?.min(LONGEST))
-        }
-        ["command", seconds] => {
-            let arguments = format!(
-                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-                encoded_command(input)
-            );
-            run(guest, &encode(&arguments), time(seconds, 1000)?.min(LONGEST))
-        }
-        ["user"] => user(guest),
-        ["start", name, port, most, ref tell @ ..] if tell.is_empty() || *tell == ["tell"] => {
-            start(guest, name_of(name)?, port.parse().ok()?, time(most, 1)?, !tell.is_empty())
-        }
-        ["stop", name, grace, most] => {
-            stop(guest, name_of(name)?, time(grace, 1)?.min(LONGEST), time(most, 1)?);
-            String::new()
-        }
-        ["quit"] => guest.ask("quit", QUESTION).unwrap_or_default(),
-        _ => return None,
-    })
+/// The key goes first, whether there is a service or not, so that nobody asks a helper that is going, or
+/// what takes its port after it.
+fn stop(world: &mut impl World, name: &str, grace: i32, within: Duration) {
+    world.forget_key(name);
+    world.ask(&format!("stop {name} {grace}"), within);
 }
-
-#[cfg(test)]
-mod tests;

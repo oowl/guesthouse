@@ -171,11 +171,8 @@ mod tests {
         let (said, asked) = applied(&scratch, Some(access), &answers);
         assert_eq!(said, "");
         assert!(asked[1].contains("OpenSSH-Win64.msi.part"), "the installer went in pieces: {}", asked[1]);
-        assert!(
-            asked[3].contains("$package = 'C:\\ProgramData\\Guesthouse\\OpenSSH-Win64.msi'\n"),
-            "{}",
-            asked[3]
-        );
+        let package = asked[3].lines().find_map(|line| line.strip_prefix("$package = ")).unwrap();
+        assert_eq!(package, r"'C:\ProgramData\Guesthouse\OpenSSH-Win64.msi'", "whole, and out of the way");
         assert!(asked[4].starts_with("Remove-Item"), "the installer doesn't stay: {}", asked[4]);
     }
 

@@ -4,7 +4,9 @@
 //! to raise MSI-X vector 4 without involving QEMU's main event loop.
 
 use crate::HostCallbacks;
-use crate::shm::{Kqueue, PipePair, ShmRegion, WakeFifo, bump_private_epoch, shm_write_bytes};
+use crate::os_poll::Poller;
+use crate::shm::{PipePair, ShmRegion, WakeFifo, bump_private_epoch, shm_write_bytes};
+use crate::worker::ServiceWorker;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_INPUT_SIZE, KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_RING_F_HOST_TO_GUEST,
     KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_INPUT,
@@ -19,7 +21,7 @@ use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const TAG_STOP: usize = 1;
@@ -91,6 +93,7 @@ fn encode_input_event(ev: KosmInputEvent) -> [u8; KOSM_INPUT_SLICE_ENTRY_SIZE as
 }
 
 pub struct InputService {
+    worker: ServiceWorker,
     shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
     /// Serializes intra-process threads sharing `shm.as_raw_fd()` (since BSD `flock(2)` locks
@@ -98,12 +101,17 @@ pub struct InputService {
     producer_lock: Mutex<u32>,
     epoch: AtomicU32,
     reset_flock_warned: AtomicBool,
-    stop_pipe: Arc<PipePair>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl InputService {
-    pub fn start(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
+    #[cfg(test)]
+    fn start(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
+        let service = Self::prepare(run_dir, callbacks)?;
+        service.start_workers()?;
+        Ok(service)
+    }
+
+    pub(crate) fn prepare(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
         let shm_path = run_dir.join(KOSM_INPUT_SHM_FILE);
         let wake_path = run_dir.join(KOSM_INPUT_WAKE_FILE);
 
@@ -115,16 +123,16 @@ impl InputService {
         shm.zero_range(0, KOSM_INPUT_SLICE_DESC_OFFSET as usize);
         init_input_ring(&shm);
 
-        let kq = Kqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(wake_fifo.as_raw_fd(), TAG_WAKE)?;
 
         let worker_shm = Arc::clone(&shm);
         let worker_stop = Arc::clone(&stop_pipe);
         let worker_cb = Arc::clone(&callbacks);
-        let worker = thread::Builder::new().name("kosm-input-irq".to_owned()).spawn(move || {
+        let worker = ServiceWorker::new("kosm-input-irq", stop_pipe, move || {
             input_irq_loop(kq, wake_fifo, worker_stop, worker_shm, worker_cb);
-        })?;
+        });
 
         Ok(Self {
             shm,
@@ -132,9 +140,12 @@ impl InputService {
             producer_lock: Mutex::new(1),
             epoch: AtomicU32::new(1),
             reset_flock_warned: AtomicBool::new(false),
-            stop_pipe,
-            worker: Some(worker),
+            worker,
         })
+    }
+
+    pub(crate) fn start_workers(&self) -> io::Result<()> {
+        self.worker.start()
     }
 
     #[inline]
@@ -163,6 +174,16 @@ impl InputService {
     /// intra-process mutex and cross-process advisory `flock(LOCK_EX)`, then raises MSI-X
     /// vector 4 directly when IRQ coalescing permits.
     pub fn push_batch(&self, events: &[KosmInputEvent]) -> io::Result<usize> {
+        self.push(events, false)
+    }
+
+    /// As [`Self::push_batch`], but all of them or, if there is no room for that, none: `false`. Whoever
+    /// sends a batch again because a part of it didn't fit would give the guest the rest twice.
+    pub fn push_whole(&self, events: &[KosmInputEvent]) -> io::Result<bool> {
+        Ok(self.push(events, true)? == events.len())
+    }
+
+    fn push(&self, events: &[KosmInputEvent], whole: bool) -> io::Result<usize> {
         if events.is_empty() {
             return Ok(0);
         }
@@ -192,7 +213,7 @@ impl InputService {
             }
 
             let free = (u64::from(capacity) - used) as usize;
-            let to_write = events.len().min(free);
+            let to_write = if whole && events.len() > free { 0 } else { events.len().min(free) };
             if to_write < events.len() {
                 hdr.prod_full.fetch_add((events.len() - to_write) as u64, Ordering::Relaxed);
             }
@@ -297,6 +318,14 @@ impl crate::KosmBusHost {
         inp.push_batch(events)
     }
 
+    /// As [`Self::push_input_batch`], but all of the events or none, which `false` says.
+    pub fn push_whole_input(&self, events: &[KosmInputEvent]) -> io::Result<bool> {
+        let Some(ref inp) = self.input else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "kosm-bus input service is not enabled"));
+        };
+        inp.push_whole(events)
+    }
+
     /// Alias for [`Self::push_input_batch`].
     #[inline]
     pub fn push_input_events(&self, events: &[KosmInputEvent]) -> io::Result<usize> {
@@ -311,10 +340,6 @@ impl Drop for InputService {
     fn drop(&mut self) {
         let hdr = self.shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
         hdr.magic.store(0, Ordering::Release);
-        self.stop_pipe.kick();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -363,22 +388,21 @@ fn init_input_ring(shm: &ShmRegion) {
 }
 
 fn input_irq_loop(
-    kq: Kqueue,
+    kq: Poller,
     wake_fifo: WakeFifo,
     stop_pipe: Arc<PipePair>,
     shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
 ) {
-    // SAFETY: zeroed `kevent` buffer is populated by `kq.wait`.
-    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
+    let mut events = [crate::os_poll::Event::default(); 4];
     let hdr = shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
 
-    while let Ok(n) = kq.wait(&mut events) {
+    while let Ok(n) = kq.wait(&mut events, None) {
         let mut should_stop = false;
         let mut wake_ready = false;
 
         for ev in &events[..n] {
-            match ev.udata as usize {
+            match ev.tag {
                 TAG_STOP => {
                     stop_pipe.drain();
                     should_stop = true;
@@ -445,6 +469,26 @@ mod tests {
         // SAFETY: `slot < KOSM_INPUT_SLICE_CAPACITY`, so `off..off+16` lies within `shm`.
         unsafe { shm_read_bytes(shm.ptr_at(off, 16).unwrap(), &mut raw) };
         decode_event(&raw)
+    }
+
+    #[test]
+    fn a_batch_without_room_for_all_of_it_leaves_nothing_behind() {
+        let dir = make_temp_dir("whole");
+        let svc = InputService::start(&dir, Arc::new(HostCallbacks::default())).unwrap();
+        let hdr = svc.shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
+        let key = |value| KosmInputEvent { kind: 1, flags: 1, pad: 0, code: 30, value, seq_or_ts: 0 };
+        let filler = vec![key(0); KOSM_INPUT_SLICE_CAPACITY as usize - 1];
+        assert!(svc.push_whole(&filler).unwrap());
+        let head = hdr.head.load(Ordering::Acquire);
+
+        assert!(!svc.push_whole(&[key(1), key(0)]).unwrap());
+        assert_eq!(hdr.head.load(Ordering::Acquire), head);
+        assert_eq!(hdr.prod_full.load(Ordering::Acquire), 2);
+
+        hdr.tail.store(1, Ordering::Release);
+        assert!(svc.push_whole(&[key(1), key(0)]).unwrap());
+        assert_eq!(hdr.head.load(Ordering::Acquire), head + 2);
+        assert_eq!(svc.push_batch(&[key(1)]).unwrap(), 0, "it's full now");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::*;
 use crate::machine::load;
 use crate::network::Mode;
 use crate::remote_access::{Access, NO_OPENSSH, read_access};
+use std::path::Path;
 
 fn refused(context: &Context, words: &str) -> String {
     match said(context, words).1 {
@@ -667,4 +668,71 @@ fn microphone_is_opt_in_and_follows_sound_for_windows() {
     assert_eq!(said(&context, "set win sound off").1, Ok(()));
     assert!(said(&context, "show win").0.contains("microphone off\n"));
     assert!(!refused(&context, "set work microphone on").is_empty());
+}
+
+/// The work is the task's. Here is what is asked of it, what is refused before, and what is said after.
+#[test]
+fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten_with_a_yes() {
+    use crate::actions::Task;
+    use crate::backend_switch::{SWITCH_TASK, switch};
+    use crate::vmm_backend::VmmBackend;
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    crate::testing::with_native_backend(&scratch, &context);
+    let folder = context.paths.machines.join("work");
+    fs::create_dir_all(&folder).unwrap();
+    let vars = scratch.write("work.fd", "firmware").display().to_string();
+    let disk = folder.join("disk.qcow2").display().to_string();
+    let machine = Machine { kind: Kind::Plain, ..Machine::new("work", "Office PC", &disk, &vars) };
+    machine.save(&context).unwrap();
+    crate::library::make_disk(&context, &machine, 1).unwrap();
+    assert!(said(&context, "show work").0.contains("\nbackend   qemu\n"));
+    assert_eq!(refused(&context, "set work backend auto"), "backend is native or qemu.");
+    assert_eq!(
+        refused(&context, "old-disk work"),
+        "This machine has no disk from before a switch of its backend."
+    );
+    running(&context, &machine, 40);
+    assert_eq!(refused(&context, "set work backend native"), "The VM must be off to change this.");
+    fs::remove_dir_all(context.processes.join("40")).unwrap();
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let mut task = Task::new(&context, &host, SWITCH_TASK, machine);
+    switch(&mut task, VmmBackend::Native).unwrap();
+    let shown = said(&context, "show work").0;
+    assert!(shown.contains("\nbackend   native\n") && shown.contains(&format!("\nold-disk  {disk}\n")));
+    let (old, result) = said(&context, "old-disk work");
+    assert_eq!(result, Ok(()));
+    assert_eq!(old, format!("Office PC ran on QEMU before, and what it had there is kept: {disk}.\n"));
+    let back = refused(&context, "old-disk work go-back");
+    assert!(back.contains(&disk) && back.ends_with("Run it again with --yes to go on."), "{back}");
+    let (listed, forgotten) = said(&context, "old-disk work forget");
+    assert!(listed.contains(&format!("  {disk} (0.0 GiB)\n")), "{listed}");
+    let why = forgotten.unwrap_err().to_string();
+    assert!(why.starts_with("None of them is deleted") && why.ends_with("with --yes to go on."), "{why}");
+    assert!(Path::new(&disk).exists());
+    assert!(usage_of("old-disk").contains("old-disk needs a machine"));
+    assert!(usage_of("old-disk work away").contains("takes go-back or forget"));
+    let refused = refused(&context, "command work");
+    assert!(refused.contains("runs on the native backend"), "{refused}");
+}
+
+#[test]
+fn a_windows_disk_is_sent_off_virtio_and_let_back() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = Machine { nvme: true, virtio_disk: true, ..make(&context, "win", "Win", Kind::Windows) };
+    machine.save_disk_place(&context).unwrap();
+    let shows = |words: &str| said(&context, "show win").0.contains(&format!("\nvirtio-disk {words}\n"));
+    assert!(shows("on"));
+    let (out, result) = said(&context, "set win virtio-disk off");
+    assert_eq!(result, Ok(()));
+    assert!(out.starts_with("Its next start moves its disk to NVMe"), "{out}");
+    assert!(shows("on, and off from its next start"));
+    assert_eq!(said(&context, "set win virtio-disk on").1, Ok(()));
+    assert!(shows("on"));
+    Machine { virtio_disk: false, ..machine }.save_disk_place(&context).unwrap();
+    assert!(said(&context, "set win virtio-disk off").0.starts_with("Its disk is not on virtio"));
+    assert!(shows("off"));
+    make(&context, "work", "Office PC", Kind::Plain);
+    assert!(refused(&context, "set work virtio-disk off").contains("only for a Windows machine"));
 }

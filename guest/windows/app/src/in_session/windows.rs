@@ -1,20 +1,22 @@
-//! What a request for a session needs of Windows: the service's control pipe, the keys' folder, and who
-//! listens where.
+//! `in-session` in a guest: the service's control pipe, the keys' files, and who listens on a port.
 
-use super::Guest;
-use crate::broker::windows::rendezvous;
+use super::{Verb, World};
+use crate::broker::windows::rendezvous::control_pipe;
 use crate::broker::{MOST_ANSWER, SYSTEM_SID};
 use crate::helper::pipe_path;
 use crate::helper::windows::pipe::SessionPipe;
 use crate::viewer::windows::nonce;
-use std::io::{Read, Write};
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::mpsc::channel;
+use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LocalFree, NO_ERROR, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LocalFree, NO_ERROR, WAIT_TIMEOUT};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
@@ -22,81 +24,50 @@ use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-/// The keys' folder is SYSTEM's and administrators' alone, and so is what is in it. guest-rights.ps1
-/// keeps it so.
-const KEYS_SECURITY: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-/// The most of an input that is read: a script sent for a session.
-const MOST_INPUT: u64 = 8 << 20;
+/// Words or input it doesn't take.
+const NOT_TAKEN: i32 = 64;
+/// The longest input: a script of the host's.
+const MOST_INPUT: usize = 8 << 20;
+/// The rules of the keys' folder: SYSTEM and administrators, and nobody else.
+const KEYS_RULES: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// How often the list of listeners is asked for with more room, as it can grow in between.
+const TABLE_TRIES: u32 = 5;
 
-/// Answers on the output, and with 64 for words this doesn't know.
+/// Does what the words after `in-session` ask; the exit code.
 pub fn run(args: &[String]) -> i32 {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut input = Vec::new();
-    if matches!(words.first(), Some(&("script" | "command"))) {
-        let _ = std::io::stdin().take(MOST_INPUT).read_to_end(&mut input);
+    let mut guest = Guest { begun: Instant::now() };
+    let Some(verb) = Verb::parse(args) else { return NOT_TAKEN };
+    let input = if verb.takes_input() { read_input(io::stdin()) } else { Some(String::new()) };
+    let Some(said) = input.and_then(|input| verb.perform(&input, &mut guest)) else { return NOT_TAKEN };
+    let mut output = io::stdout();
+    match output.write_all(said.as_bytes()).and_then(|()| output.flush()) {
+        Ok(()) => 0,
+        Err(_) => 1,
     }
-    let mut guest = ThisGuest { since: Instant::now() };
-    let Some(answer) = super::answer(&words, &String::from_utf8_lossy(&input), &mut guest) else {
-        return 64;
-    };
-    let mut output = std::io::stdout();
-    i32::from(output.write_all(answer.as_bytes()).and_then(|()| output.flush()).is_err())
 }
 
-struct ThisGuest {
-    since: Instant,
+fn read_input(input: impl Read) -> Option<String> {
+    let mut bytes = Vec::new();
+    input.take(MOST_INPUT as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MOST_INPUT { None } else { String::from_utf8(bytes).ok() }
 }
 
-fn folder(variable: &str, usual: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| usual.into())).join("Guesthouse")
+struct Guest {
+    begun: Instant,
 }
 
-fn keys() -> PathBuf {
-    folder("ProgramData", r"C:\ProgramData").join("keys")
-}
-
-fn key_file(name: &str) -> PathBuf {
-    keys().join(format!("{name}.key"))
-}
-
-/// One line to the service and its whole answer. The pipe's name is where only SYSTEM and
-/// administrators may write it, and the pipe has to be SYSTEM's, as the service's is.
-fn asked(line: &str, wait: Duration) -> Option<String> {
-    let path = pipe_path(&rendezvous::control_pipe()?)?;
-    let pipe = SessionPipe::open_within(&path, SYSTEM_SID, wait)?;
-    if !pipe.send(line) {
-        return None;
-    }
-    let mut answer = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => answer.extend_from_slice(&buffer[..count]),
-            Err(_) => return None,
-        }
-        // The service's answer is a helper's, with an account and a few numbers more.
-        if answer.len() > 2 * MOST_ANSWER {
-            return None;
-        }
-    }
-    let answer = String::from_utf8_lossy(&answer).trim_end_matches('\n').to_owned();
-    (!answer.is_empty()).then_some(answer)
-}
-
-impl Guest for ThisGuest {
-    /// On a thread of its own, which is left behind when the wait is up and ends with this program.
-    fn ask(&mut self, line: &str, wait: Duration) -> Option<String> {
-        let (send, receive) = mpsc::channel();
+impl World for Guest {
+    /// The thread is left behind when the time is up, and ends with this program: whatever hangs on the
+    /// pipe doesn't hold up the agent.
+    fn ask(&mut self, line: &str, within: Duration) -> Option<String> {
+        let (give, answer) = channel();
         let line = line.to_owned();
-        std::thread::spawn(move || {
-            let _ = send.send(asked(&line, wait));
-        });
-        receive.recv_timeout(wait).ok().flatten()
+        thread::Builder::new().spawn(move || give.send(ask_service(&line, within))).ok()?;
+        answer.recv_timeout(within).ok()?
     }
 
     fn new_key(&mut self) -> Option<String> {
@@ -104,137 +75,217 @@ impl Guest for ThisGuest {
     }
 
     fn keep_key(&mut self, name: &str, key: &str) -> Result<(), String> {
-        make_keys_folder()?;
-        std::fs::write(key_file(name), key).map_err(|error| error.to_string())
+        keep(&keys_folder(), name, key).map_err(|why| why.to_string())
     }
 
     fn forget_key(&mut self, name: &str) {
-        let _ = std::fs::remove_file(key_file(name));
+        let _ = fs::remove_file(key_file(&keys_folder(), name));
     }
 
     fn script(&self, name: &str) -> String {
-        folder("ProgramFiles", r"C:\Program Files").join(format!("{name}.ps1")).display().to_string()
+        let file = known_folder("ProgramFiles", r"C:\Program Files").join(format!("{name}.ps1"));
+        file.to_string_lossy().into_owned()
     }
 
     fn listens(&mut self, process: u32, port: u16) -> bool {
-        listeners().contains(&(process, port))
+        listeners().is_some_and(|all| all.contains(&(process, port)))
     }
 
     fn runs(&mut self, process: u32) -> bool {
-        // SAFETY: plain values; the handle is closed below.
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process) };
-        if handle.is_null() {
-            return false;
-        }
-        // SAFETY: the handle was opened above, for this, and is closed once.
-        unsafe {
-            let waited = WaitForSingleObject(handle, 0);
-            CloseHandle(handle);
-            waited == WAIT_TIMEOUT
-        }
+        runs(process)
     }
 
     fn spent(&self) -> Duration {
-        self.since.elapsed()
+        self.begun.elapsed()
     }
 
     fn pause(&mut self, time: Duration) {
-        std::thread::sleep(time);
+        thread::sleep(time);
     }
 }
 
-/// Makes the keys' folder with its rules on it from the start. One that is there is left as it is.
-fn make_keys_folder() -> Result<(), String> {
-    let last = || std::io::Error::last_os_error().to_string();
-    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
-    let folder = keys();
-    if let Some(parent) = folder.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+/// Guesthouse's folder in one of Windows' own.
+fn known_folder(variable: &str, usual: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(|| usual.into(), PathBuf::from).join("Guesthouse")
+}
+
+/// One request on the service's control pipe. The pipe is opened only when SYSTEM owns it, as a line may
+/// have a key in it.
+fn ask_service(line: &str, within: Duration) -> Option<String> {
+    let pipe = SessionPipe::open_within(&pipe_path(&control_pipe()?)?, SYSTEM_SID, within)?;
+    if !pipe.send(line) {
+        return None;
     }
-    let rules = wide(KEYS_SECURITY.as_ref());
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: the text ends with a nul; the descriptor is written by the call and freed below.
-    let made = unsafe {
+    let mut answer = Vec::new();
+    let mut piece = vec![0; 64 << 10];
+    loop {
+        let read = pipe.read(&mut piece).ok()?;
+        if read == 0 {
+            break;
+        }
+        answer.extend_from_slice(&piece[..read]);
+        if answer.len() > 2 * MOST_ANSWER {
+            return None;
+        }
+    }
+    let answer = String::from_utf8(answer).ok()?;
+    let answer = answer.strip_suffix('\n').unwrap_or(&answer);
+    (!answer.is_empty()).then(|| answer.to_owned())
+}
+
+fn keys_folder() -> PathBuf {
+    known_folder("ProgramData", r"C:\ProgramData").join("keys")
+}
+
+fn key_file(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}.key"))
+}
+
+/// Writes the key to a new file, which has the folder's rules, and leaves no part of one.
+fn keep(folder: &Path, name: &str, key: &str) -> io::Result<()> {
+    make_private(folder)?;
+    let path = key_file(folder, name);
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(key.as_bytes()));
+    if written.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    written
+}
+
+/// Makes the folder with its rules in one step, so there is no moment in which others may open it. One
+/// that is there keeps its own.
+fn make_private(folder: &Path) -> io::Result<()> {
+    let (path, rules) = (wide(folder.as_os_str()), wide(OsStr::new(KEYS_RULES)));
+    let mut descriptor = null_mut();
+    // SAFETY: the text ends in a NUL. Windows allocates the descriptor, which is freed below.
+    let is_read = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             rules.as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
-            std::ptr::null_mut(),
+            null_mut(),
         )
     };
-    if made == 0 {
-        return Err(last());
+    if is_read == 0 {
+        return Err(io::Error::last_os_error());
     }
-    let security = SECURITY_ATTRIBUTES {
+    let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let path = wide(folder.as_os_str());
-    // SAFETY: the path ends with a nul, and the rules live until after the call.
-    let made = unsafe { CreateDirectoryW(path.as_ptr(), &security) };
-    // SAFETY: reads the calling thread's last error, before anything else can set it.
-    let there = made != 0 || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let result = if there { Ok(()) } else { Err(last()) };
-    // SAFETY: Windows allocated it with LocalAlloc.
+    // SAFETY: the path ends in a NUL, and the attributes and their descriptor outlive the call.
+    let is_made = unsafe { CreateDirectoryW(path.as_ptr(), &attributes) };
+    let made = if is_made == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+    // SAFETY: Windows allocated it for us, and nothing uses it any more.
     unsafe { LocalFree(descriptor) };
-    result
+    match made {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && folder.is_dir() => Ok(()),
+        other => other,
+    }
 }
 
-/// The process and port of everything that listens for IPv4, which is what the helpers listen for.
-fn listeners() -> Vec<(u32, u16)> {
-    // In u32s, which the table is made of.
-    let mut table: Vec<u32> = vec![0; 1024];
-    for _ in 0..4 {
-        let mut size = (table.len() * 4) as u32;
-        // SAFETY: the table holds `size` bytes, which the call keeps to.
-        let error = unsafe {
-            GetExtendedTcpTable(
-                table.as_mut_ptr().cast(),
-                &mut size,
-                0,
-                u32::from(AF_INET),
-                TCP_TABLE_OWNER_PID_LISTENER,
-                0,
-            )
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// Each process that listens on a TCP port over IPv4, with the port. `None` when Windows gave no list.
+fn listeners() -> Option<Vec<(u32, u16)>> {
+    let mut size = 0;
+    let mut table: Vec<u32> = Vec::new();
+    for _ in 0..TABLE_TRIES {
+        let room = if table.is_empty() { null_mut() } else { table.as_mut_ptr().cast() };
+        // SAFETY: the table has room for the size given, and Windows says there what it needs.
+        let said = unsafe {
+            GetExtendedTcpTable(room, &mut size, 0, AF_INET.into(), TCP_TABLE_OWNER_PID_LISTENER, 0)
         };
-        if error == NO_ERROR {
-            // A count, and then as many rows, each of u32s alone.
-            const ROW: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
-            const LOCAL_PORT: usize = std::mem::offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort) / 4;
-            const OWNER: usize = std::mem::offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid) / 4;
-            let rows = table[1..].as_chunks::<ROW>().0.iter().take(table[0] as usize);
-            // A port is its two bytes as they go on the wire, in the lower half.
-            return rows.map(|row| (row[OWNER], u16::from_be(row[LOCAL_PORT] as u16))).collect();
+        match said {
+            NO_ERROR if !table.is_empty() => return Some(rows(&table)),
+            NO_ERROR | ERROR_INSUFFICIENT_BUFFER => {
+                // Some more than it needs now, as it may be longer at the next try.
+                size += 1024;
+                table = vec![0; size.div_ceil(4) as usize];
+            }
+            _ => return None,
         }
-        table.resize((size as usize).div_ceil(4) + 256, 0);
     }
-    Vec::new()
+    None
+}
+
+/// The table is the number of rows and then the rows, all of 32-bit numbers.
+fn rows(table: &[u32]) -> Vec<(u32, u16)> {
+    const ROW: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+    let count = table[0] as usize;
+    let (rows, _) = table[1..].as_chunks::<ROW>();
+    let rows = rows.iter().take(count).map(|row| {
+        // SAFETY: a row is this many numbers of 32 bits, and any value is good for each of them.
+        let row: MIB_TCPROW_OWNER_PID = unsafe { std::ptr::read_unaligned(row.as_ptr().cast()) };
+        // The port is in the low half, in the network's order.
+        (row.dwOwningPid, u16::from_be(row.dwLocalPort as u16))
+    });
+    rows.collect()
+}
+
+fn runs(process: u32) -> bool {
+    // SAFETY: no pointer is given.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: the handle was just given to us, and nothing else closes it.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: the handle is open.
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::process::{Command, Stdio};
 
     #[test]
     fn a_listener_is_known_by_its_process_and_port() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut guest = ThisGuest { since: Instant::now() };
-        assert!(guest.listens(std::process::id(), port));
-        assert!(!guest.listens(std::process::id() + 1, port));
+        let own = std::process::id();
+        assert!(listeners().unwrap().contains(&(own, port)));
+        assert!(!listeners().unwrap().contains(&(own + 1, port)));
         drop(listener);
-        assert!(!guest.listens(std::process::id(), port));
+        assert!(!listeners().unwrap().contains(&(own, port)));
     }
 
     #[test]
     fn a_process_runs_until_it_ends() {
-        let mut guest = ThisGuest { since: Instant::now() };
-        assert!(guest.runs(std::process::id()));
-        let mut child = std::process::Command::new("cmd.exe").args(["/c", "exit"]).spawn().unwrap();
-        child.wait().unwrap();
-        // The child is held open here, so its number is still its own.
-        assert!(!guest.runs(child.id()));
+        let mut process = Command::new("cmd.exe").arg("/q").stdin(Stdio::piped()).spawn().unwrap();
+        assert!(runs(process.id()));
+        drop(process.stdin.take());
+        process.wait().unwrap();
+        assert!(!runs(process.id()), "its handle is still open here");
+    }
+
+    #[test]
+    fn a_key_is_a_new_file_each_time() {
+        let folder = std::env::temp_dir().join(format!("guesthouse-keys-{}", std::process::id()));
+        keep(&folder, "files", "a longer one").unwrap();
+        keep(&folder, "files", "key").unwrap();
+        assert_eq!(fs::read_to_string(folder.join("files.key")).unwrap(), "key");
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(keep(&folder.join("no parent"), "files", "key").is_err());
+    }
+
+    #[test]
+    fn the_input_has_a_limit() {
+        assert_eq!(read_input("é".as_bytes()).as_deref(), Some("é"));
+        assert_eq!(read_input(io::repeat(b'a')), None);
+        assert_eq!(read_input(&[0xff][..]), None);
     }
 }

@@ -2,15 +2,65 @@
 
 use crate::{Scratch, guest_script, quote, shell};
 
+/// What the host puts above helper-stop.ps1 is all it needs. The app windows' helper finds the file that
+/// asks it to put the user's windows back while it is stopped, with two seconds for that, and the file is
+/// gone after. The others are just stopped. It says nothing, and leaves the deadline for the start.
 #[test]
-fn helper_scripts_clear_quit_file_and_bound_start_waits() {
-    let stop = std::fs::read_to_string(guest_script("helper-stop.ps1")).unwrap();
-    let stopped = stop.find("Stop-ViewerHelper $helperName 2000").expect("helper stop call");
-    let cleared = stop
-        .rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'")
-        .expect("quit cleanup");
-    assert!(cleared > stopped, "quit marker must be removed after stopping helper");
+fn a_stop_gives_the_app_windows_time_to_put_windows_back() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.path("Guesthouse")).unwrap();
+    std::fs::write(
+        scratch.path("Guesthouse/session.ps1"),
+        "function New-HelperDeadline([double]$Seconds) { \"in $Seconds s\" }
+        function Stop-ViewerHelper([string]$Name, [int]$GraceMilliseconds, $Deadline) {
+            $asked = Test-Path -LiteralPath (Join-Path $env:ProgramData 'Guesthouse/app-windows.quit')
+            [Console]::Out.WriteLine(\"stop $Name $GraceMilliseconds $Deadline, asked by the file: $asked\")
+            'something nobody reads'
+        }",
+    )
+    .unwrap();
+    let said = crate::run(
+        shell,
+        &format!(
+            "$env:ProgramFiles = $env:ProgramData = {folder}
+            foreach ($name in 'clipboard', 'files', 'window-size', 'app-windows') {{
+                & {{
+                    $helperName = $name
+                    $helperSeconds = 10
+                    $said = . {stop}
+                    \"said '$said', on with $helperDeadline\"
+                }}
+            }}
+            \"left: $((Get-ChildItem -LiteralPath {folder} -Recurse -File -Name) -join ' ')\"",
+            folder = quote(scratch.path("").as_path()),
+            stop = quote(&guest_script("helper-stop.ps1")),
+        ),
+    );
+    assert_eq!(said.code, Some(0), "{said}");
+    let lines = said.lines();
+    for (at, (name, grace, asked)) in [
+        ("clipboard", 0, "False"),
+        ("files", 0, "False"),
+        ("window-size", 0, "False"),
+        ("app-windows", 2000, "True"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            lines[at * 2],
+            format!("stop {name} {grace} in 10 s, asked by the file: {asked}"),
+            "{said}"
+        );
+        assert_eq!(lines[at * 2 + 1], "said '', on with in 10 s", "{said}");
+    }
+    assert!(lines[8].starts_with("left: ") && lines[8].ends_with("session.ps1"), "{said}");
+    assert!(!lines[8].contains("quit"), "{said}");
+}
 
+#[test]
+fn a_start_clears_the_quit_file_and_keeps_to_the_hosts_wait() {
     let start = std::fs::read_to_string(guest_script("helper-start.ps1")).unwrap();
     let clear_at = start
         .find("if ($helperName -eq 'app-windows') { Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'")

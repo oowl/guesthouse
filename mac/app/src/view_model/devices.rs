@@ -282,7 +282,7 @@ pub fn remove_dialog(m: &Machine) -> DialogVm {
     }
 }
 
-/// A Linux machine's two switches that QEMU is started with (`machine.json`'s `tso` and
+/// A Linux machine's two switches that its VMM is started with (`machine.json`'s `tso` and
 /// `memory_give_back`). The file can be written while the machine runs, as the agent reads it only
 /// when it starts one, so the rows say the change waits for the next start; not while the agent
 /// installs, as its steps write the same file.
@@ -300,7 +300,7 @@ fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
             "The Mac runs this machine's processors in x86's order of memory accesses (total store \
              order) and tells the guest so when it starts. Guesthouse's Linux driver package then turns \
              off the ordering FEX adds to every x86 program, which costs it time. Arm programs run as \
-             before. A QEMU without the option starts the machine without it.",
+             before. On a Mac that refuses the mode, the machine doesn't start until this is off again.",
             m.tso,
             can_edit,
         ),

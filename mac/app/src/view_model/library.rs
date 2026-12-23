@@ -6,6 +6,7 @@ use std::time::Duration;
 use guesthouse_core::install::plan::{Guest, Step};
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
 use guesthouse_core::{auto_snapshot, rules};
+use guesthouse_state_core::common::State;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
@@ -83,6 +84,16 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             id: "stopping_stalled".into(),
             title: "Shutdown is taking longer than expected".into(),
             detail: "Use Force Off if needed.".into(),
+            ..OverviewBannerVm::default()
+        });
+    } else if matches!(entry.state.as_str(), "running" | "stopping")
+        && let Some(why) = &entry.reason
+    {
+        banners.push(OverviewBannerVm {
+            id: "runs_on".into(),
+            title: if entry.state == "running" { "Still running" } else { "May not shut down" }.into(),
+            detail: why.clone(),
+            is_error: true,
             ..OverviewBannerVm::default()
         });
     } else if entry.state == "starting" && entry.starting_since.is_some_and(|t| t.elapsed() >= SLOW_BOOT) {
@@ -188,12 +199,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         .get(&m.id)
         .map(|password| CredentialsVm { user: account.to_string(), password: password.clone() });
 
-    let telem_rss = app
-        .telemetry
-        .as_ref()
-        .and_then(|snap| snap.machines.iter().find(|t| t.id == m.id))
-        .and_then(|t| t.resident_memory_bytes);
-
     let mut ssh_lines = Vec::new();
     let user = if !account.is_empty() { account } else { "user" };
     for fw in &m.network.forwards {
@@ -242,7 +247,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         activity_lines: activity,
         activity_buttons,
         overview_banners: banners,
-        resource_monitor: build_resource_monitor(app, telem_rss),
+        resource_monitor: build_resource_monitor(app, &m.id),
         install_view,
         power_menu,
         ..MachineVm::default()
@@ -263,14 +268,16 @@ fn power_menu(state: rules::PageState, installing: bool) -> Vec<PowerEntryVm> {
     } else if state.can_pause(installing) {
         add("Pause", PowerAsk::Pause, true);
     }
-    add("Shut Down", PowerAsk::ShutDown, running || paused);
-    add("Restart", PowerAsk::Restart, running || paused);
+    // A guest that has not gone can be asked again, not only cut off.
+    let stalled = state == rules::PageState::Shared(State::StoppingStalled);
+    add("Shut Down", PowerAsk::ShutDown, running || paused || stalled);
+    add("Restart", PowerAsk::Restart, running || paused || stalled);
     add("Force Restart", PowerAsk::ForceRestart, running);
     add("Force Off", PowerAsk::ForceOff, true);
     entries
 }
 
-fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<ResourceMonitorVm> {
+fn build_resource_monitor(app: &App, id: &str) -> Option<ResourceMonitorVm> {
     let gpu = app.gpu_info.as_ref()?;
     let gpu_mem = if gpu.recommended_working_set_bytes > 0 {
         format!(
@@ -288,7 +295,11 @@ fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<Resour
         }
         _ => "Not read yet".into(),
     };
-    let pvg_memory = vm_rss_bytes.map(|b| format!("{:.0} MB VM RSS", b as f64 / (1024.0 * 1024.0)));
+    let pvg_memory = app.telemetry.as_ref().and_then(|snap| {
+        let vm = snap.machines.iter().find(|t| t.id == id)?;
+        let what = if vm.guest_ram_resident_bytes.is_some() { "guest RAM" } else { "VM RSS" };
+        Some(format!("{:.0} MB {what}", vm.held_bytes()? as f64 / (1024.0 * 1024.0)))
+    });
     Some(ResourceMonitorVm {
         gpu_name: gpu.name.clone(),
         gpu_memory: gpu_mem,

@@ -1,7 +1,11 @@
 //! The VM and the daemon as processes on this PC.
 
+mod native;
+
 use super::android_stop::long_power_press;
 use super::macos_stop::{KEYS_SHARE, shutdown_keys};
+use super::private_files::{ensure_private_dir, remove_stale_path, write_private_file};
+use super::stale::{STALE_FILES, STALE_NATIVE_NOTES, TPM_SOCKET, remove_native_files};
 use super::{Stopped, VmHost};
 use crate::capped_log;
 use crate::context::Context;
@@ -16,25 +20,36 @@ use crate::jailing;
 use crate::kept_logs;
 use crate::log::write_log;
 use crate::machine::{Machine, sorted_names};
-use crate::processes::{memory_taken, passt_pid, qemu_pid};
+use crate::native_vmm::{
+    KOSM_SWTPM_PID_FILE, NATIVE_FORWARDS_FILE, NativeForwardsNote, NativeHelperKind, NativeHelperSpec,
+    NativeTpmSpec, NativeVmmLaunchPlan, TPM_SUBDIR, VMM_NOTE_FILE,
+};
+use crate::processes::{kosm_helper_pids, memory_taken, passt_pid, qemu_pid};
+use crate::run_files::GUEST_SERIAL;
 use crate::setup::swtpm_profile::{self, missing_rules};
 use crate::start_checks::SECOND_INSTANCE_REFUSAL;
 use crate::throwaway::ThrowawayRun;
 use crate::vm_args::{OUTPUT_FILE, PASST_PID_FILE, SERIAL_FD, Sound, VmPlan};
-use crate::vm_control::{QmpControl, VmmControl};
+use crate::vm_control::vm_in_slot;
+use crate::vmm_backend::{NativeVmmBinaries, VmmBackend, find_native_vmm_binaries};
+use crate::vmm_control::VMM_CONTROL_SOCKET;
 use guesthouse_daemon::handover::leave_open_at;
+use guesthouse_jail::launch::start_time;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 const LAST_WORDS_BYTES: usize = 300;
+
 /// QEMU's words when its D-Bus display isn't installed, which is a package of its own.
 const NO_DBUS_DISPLAY: &str = "Display 'dbus' is not available";
+
 const NO_DBUS_DISPLAY_HELP: &str = "This QEMU can't show its screen in Guesthouse. Install its D-Bus \
                                     display, which Fedora calls qemu-ui-dbus, and start the machine again.";
+
 const NO_QEMU_HELP: &str = "QEMU isn't installed. Install qemu-system-x86_64, and start the machine again.";
 const STOP_POLL: Duration = Duration::from_millis(500);
 const MONITOR_WAIT: Duration = Duration::from_secs(20);
@@ -47,23 +62,41 @@ const AGENT_ANSWER_SECONDS: u64 = 4;
 const AGENT_RETRY: Duration = Duration::from_secs(3);
 const DAEMON_STOP_ATTEMPTS: u32 = 100;
 const DAEMON_STOP_POLL: Duration = Duration::from_millis(100);
+const TPM_READY_WAIT: Duration = Duration::from_secs(5);
 const SOUND_CHECK_SECONDS: &str = "3";
+
 /// What versions before the memfds left in shared memory, which goes once nothing holds it.
 const OLD_SHARED_FILES: [&str; 3] = ["iomem", "ram", "display"];
-/// These can only be left by an earlier run, and a stale socket would pass for a ready daemon.
-/// The daemon writes the desktop note again at each start, but the app reads it before then.
-const STALE_FILES: [&str; 5] =
-    ["vgpu.sock", "global.sock", "screen.sock", PASST_PID_FILE, guesthouse_daemon::desktop_note::NOTE_FILE];
+
+/// Environment variables explicitly forwarded to `sound-helper` after `env_clear()`.
+const AUDIO_HELPER_ENV_ALLOWLIST: [&str; 3] = ["XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR", "PULSE_SERVER"];
+
 /// Which machine a run folder's logs are from. Slots are shared, so the folder alone can't say, and
 /// a file older than the note is from an earlier run, maybe another machine's.
 pub const MACHINE_NOTE: &str = "run-machine";
+
 /// The last run's logs are the only evidence of whatever made someone restart. The note goes along,
 /// so the kept logs still say whose they are. It is the app's own, in its notes folder, as the run
 /// folder is the jailed programs' to write in.
 const LOGS_TO_KEEP: [&str; 3] = [daemon::OUTPUT_FILE, "serial.log", "qemu.log"];
-const TPM_SOCKET: &str = "tpm.sock";
+
 /// A new VM hasn't booted yet, whatever an earlier one noted.
 const BOOTS_FILE: &str = "guesthouse-boots";
+
+/// How long a Windows on a drive of this PC has to shut down before its power is cut, whatever the caller
+/// would give it: it also starts the PC, and may be in the middle of an update.
+const DRIVE_STOP_SECONDS: u64 = 600;
+
+/// How much of that a shutdown the agent took has before the power button asks for it once more. A
+/// Windows that took it can still be held up, and the button is a second way in.
+const BUTTON_AFTER_SECONDS: u64 = 120;
+
+/// A whole shutdown, and not the hibernation of Fast Startup. It says so, so that silence means the agent
+/// didn't take it.
+const WHOLE_SHUTDOWN: &str = "shutdown.exe /s /f /t 0; if ($LASTEXITCODE -eq 0) { 'shutting down' }";
+
+const SHUTTING_DOWN: &str = "shutting down";
+const NOT_FROM_DRIVE: &str = "The VM did not start, as it is set to start from a drive of this PC and this start was not made for one.";
 const STOPPED_LATE: &str = "The VM would not stop. Try Force Off.";
 const AGENT_UP_SCRIPT: &str = "\"up\"";
 
@@ -73,11 +106,13 @@ pub struct LocalHost<'a> {
     /// A throwaway machine's run, kept for as long as this task, so a start that starts the VM
     /// again goes on from the same overlay.
     throwaway: Mutex<Option<ThrowawayRun>>,
+    /// What the slot's last VM had said, and when, as this task came to its first start.
+    said_before: OnceLock<Option<(SystemTime, u64)>>,
 }
 
 impl<'a> LocalHost<'a> {
     pub fn new(context: &'a Context) -> Self {
-        Self { context, throwaway: Mutex::default() }
+        Self { context, throwaway: Mutex::default(), said_before: OnceLock::new() }
     }
 }
 
@@ -125,6 +160,19 @@ impl LocalHost<'_> {
             clock.sleep(STOP_POLL);
         }
         qemu_pid(self.context, None).is_none()
+    }
+
+    /// Asks a Windows that runs from a drive of this PC to shut down whole, through its agent or else with
+    /// the power button, and gives it [`DRIVE_STOP_SECONDS`]. A Windows still there well after its agent
+    /// took it gets the power button too, and what is left of the same time.
+    fn shut_down_from_drive(&self, machine: &Machine) -> bool {
+        let said = self.context.ask_guest(machine, WHOLE_SHUTDOWN, crate::agent::QUICK_SECONDS, None);
+        let alone = if said.contains(SHUTTING_DOWN) { BUTTON_AFTER_SECONDS } else { 0 };
+        if self.wait_gone(alone) {
+            return true;
+        }
+        let _ = vm_in_slot(self.context, None).powerdown();
+        self.wait_gone(DRIVE_STOP_SECONDS - alone)
     }
 
     /// passt quits once QEMU has gone, as QEMU was its one client. This is for one that hasn't yet,
@@ -225,7 +273,11 @@ impl LocalHost<'_> {
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
         plan.note_remote_view_forward()?;
         self.end_passt();
+        self.end_kosm_helpers();
+        self.clear_native_notes();
         let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
+        let _ = fs::remove_file(self.run_file(VMM_CONTROL_SOCKET));
+        let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
         if !plan.qemu.exists() {
             return Err(Failure::new(NO_QEMU_HELP));
         }
@@ -331,7 +383,8 @@ impl LocalHost<'_> {
             }
             if qemu.try_wait()?.is_some() {
                 let words = self.last_words();
-                return Err(Failure(format!("The VM stopped unexpectedly. {words}").trim().to_owned()));
+                let what = crate::stopped::failed_end(&words).unwrap_or("The VM stopped unexpectedly.");
+                return Err(Failure(format!("{what} {words}").trim().to_owned()));
             }
             if daemon.try_wait()?.is_some() {
                 return Err(Failure(format!("The VM did not start: {}", self.daemons_last_words())));
@@ -364,6 +417,8 @@ impl LocalHost<'_> {
             return Err(Failure::new("The VM did not start: something is still running."));
         }
         self.clear_run_folder(machine)?;
+        self.clear_native_notes();
+        let _ = fs::remove_file(self.run_file(NATIVE_FORWARDS_FILE));
         self.remove_old_shared_files();
         // The app's own copies close when this returns, and the memory goes back once both have gone.
         let ram_bytes = u64::from(machine.ram_gib) * GIB;
@@ -403,34 +458,73 @@ impl LocalHost<'_> {
         }
         let answered = self.wait_for_agent(machine, &mut qemu, &mut daemon);
         if answered.is_err() {
+            if machine.starts_from_drive() {
+                self.shut_down_from_drive(machine);
+            }
             self.end_qemu(&mut qemu);
         }
         answered
     }
-}
 
-impl VmHost for LocalHost<'_> {
-    fn start(&self, plan: &VmPlan, machine: &Machine) -> Result<()> {
+    fn end_children(&self, children: &mut [Child]) {
+        for child in children.iter_mut().rev() {
+            self.end_qemu(child);
+        }
+    }
+
+    pub(crate) fn start_with_resolution(
+        &self,
+        plan: &VmPlan,
+        machine: &Machine,
+        env_override: Option<VmmBackend>,
+        native_binaries: Option<NativeVmmBinaries>,
+    ) -> Result<()> {
         if let Some(why) = crate::cpu_placement::problem(self.context, machine) {
             return Err(Failure(why));
         }
+        // A task starts a VM again by itself, but not after one that could not save everything, however that
+        // one came to its end. The user's next start is another task.
+        let said = fs::metadata(self.run_file(OUTPUT_FILE)).ok();
+        let said = said.and_then(|found| Some((found.modified().ok()?, found.len())));
+        if *self.said_before.get_or_init(|| said) != said {
+            crate::stopped::saved(self.context, machine)?;
+        }
+        let backend = VmmBackend::resolve(machine.vmm_backend, env_override, native_binaries.is_some())?;
         // QEMU opens whatever a disk's header names, jailed or not, and it may have written the header.
         plan.checked_backing_files()?;
         self.context.make_run_folder(Some(plan.slot))?;
-        // What the plugins' program hands out while this QEMU runs. Without it, it hands out none.
+        // What the plugins' program hands out while this VM runs. Without it, it hands out none.
         let _ = crate::plugins::keep_started_ports(
             &self.context.notes_folder(Some(plan.slot)),
             &plan.plugin_ports,
         );
-        // Before anything is started, so a drive that can't be had leaves nothing running.
-        let drives = OpenDrives::open(self.context, &plan.drives)?;
-        let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
-        // An install writes to the disk itself, whatever the machine is.
-        let throwaway = machine.throwaway && !machine.installing;
-        if throwaway && kept.as_ref().is_none_or(|run| run.machine != machine.id) {
-            *kept = Some(ThrowawayRun::prepare(self.context, machine)?);
+        if backend == VmmBackend::Native {
+            crate::native_limits::check_start_disk(machine)?;
+            let binaries = native_binaries.ok_or_else(|| {
+                Failure::new(
+                    "The native guesthouse-vmm backend was requested, but the guesthouse-vmm binary was not found.",
+                )
+            })?;
+            let _ram_guard = crate::startup_ram::check_launch(self.context, machine)?;
+            let started = self.start_native(plan, machine, &binaries);
+            if started.is_ok() {
+                crate::cpu_placement::start(self.context, machine);
+                if machine.throwaway && !machine.installing {
+                    crate::throwaway::note_started(self.context, machine);
+                }
+                crate::cpu_scheduling::start(self.context, machine);
+            }
+            return started;
         }
-        let run = kept.as_ref().filter(|_| throwaway);
+        // Before anything is started, so a drive that can't be had leaves nothing running.
+        let drives = match &plan.system_drive {
+            Some(system) => OpenDrives::with_system(self.context, machine, &system.start, &plan.drives)?,
+            // The image must not start in place of the drive, whatever made the plan.
+            None if machine.starts_from_drive() => return Err(Failure::new(NOT_FROM_DRIVE)),
+            None => OpenDrives::open(self.context, &plan.drives)?,
+        };
+        let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = ThrowawayRun::kept_or_new(&mut kept, self.context, machine, VmmBackend::Qemu)?;
         let plan = run.map_or_else(|| Ok(plan.clone()), |run| run.applied_to(plan))?;
         // A kept run's own disks are checked too, jailed or not.
         if run.is_some() {
@@ -456,16 +550,27 @@ impl VmHost for LocalHost<'_> {
         }
         started
     }
+}
+
+impl VmHost for LocalHost<'_> {
+    fn start(&self, plan: &VmPlan, machine: &Machine) -> Result<()> {
+        let env_override = VmmBackend::from_env();
+        let native_binaries = find_native_vmm_binaries(&self.context.paths);
+        self.start_with_resolution(plan, machine, env_override, native_binaries)
+    }
 
     /// With no daemon there's no agent to rely on, so the power button goes first.
     fn stop(&self, machine: &Machine, seconds: u64) -> Result<Stopped> {
         if machine.has_gpu() && self.context.second_instance() {
             return Err(Failure::new(SECOND_INSTANCE_REFUSAL));
         }
-        let mut how = Stopped::Cleanly;
+        let mut how = Ok(Stopped::Cleanly);
         if qemu_pid(self.context, None).is_some() {
             let mut left = seconds;
-            if machine.has_gpu() {
+            if machine.starts_from_drive() {
+                self.shut_down_from_drive(machine);
+                left = 0;
+            } else if machine.has_gpu() {
                 self.context.ask_guest(machine, "Stop-Computer -Force", crate::agent::QUICK_SECONDS, None);
             } else if machine.android() {
                 self.context.ask_monitor(None, &long_power_press());
@@ -473,27 +578,29 @@ impl VmHost for LocalHost<'_> {
                 self.context.ask_monitor(None, &shutdown_keys());
                 left -= seconds / KEYS_SHARE;
                 if !self.wait_gone(seconds / KEYS_SHARE) {
-                    let _ = QmpControl::new(self.context, None).powerdown();
+                    let _ = vm_in_slot(self.context, None).powerdown();
                 }
             } else {
-                let _ = QmpControl::new(self.context, None).powerdown();
+                let _ = vm_in_slot(self.context, None).powerdown();
             }
             if !self.wait_gone(left) {
                 terminate(qemu_pid(self.context, None));
                 if !self.wait_gone(AFTER_SIGTERM_SECONDS) {
                     return Err(Failure::new(STOPPED_LATE));
                 }
-                how = Stopped::TurnedOff;
+                how = Ok(Stopped::TurnedOff);
             }
+            how = crate::stopped::saved(self.context, machine).and(how);
         }
         self.end_passt();
+        self.end_kosm_helpers();
         crate::remote_view::end(self.context, None);
         crate::remote_view::sweep_clocks(self.context, machine);
         crate::plugins::end(self.context, None);
         if machine.has_gpu() {
             self.release()?;
         }
-        Ok(how)
+        how
     }
 
     fn release(&self) -> Result<()> {
@@ -502,6 +609,7 @@ impl VmHost for LocalHost<'_> {
         }
         if qemu_pid(self.context, None).is_none() {
             self.end_passt();
+            self.end_kosm_helpers();
             crate::remote_view::end(self.context, None);
             crate::plugins::end(self.context, None);
         }
@@ -527,6 +635,20 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
+fn force_kill(pid: Option<u32>) {
+    if let Some(pid) = pid.and_then(|pid| Pid::from_raw(pid as i32)) {
+        let _ = kill_process(pid, Signal::KILL);
+    }
+}
+
+/// Reads the kernel start time (field 22 of `/proc/<pid>/stat`) for a freshly spawned child process.
+fn read_child_start_time(context: &Context, pid: u32) -> Option<u64> {
+    let real_stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+    let stat = real_stat
+        .or_else(|| fs::read_to_string(context.processes.join(pid.to_string()).join("stat")).ok())?;
+    start_time(&stat)
+}
+
 /// QEMU won't start if it can't reach PipeWire, as from a session with no sound server. Only GPU
 /// machines get sound, as they always have, and a macOS guest counts as one.
 pub fn sound_on_this_host() -> Option<Sound> {
@@ -540,13 +662,13 @@ pub fn sound_on_this_host() -> Option<Sound> {
         .then(|| Sound { sink: std::env::var("SOUND_SINK").ok().filter(|sink| !sink.is_empty()) })
 }
 
-/// The end of QEMU's output, which says why it failed to start.
 /// What to tell the user when QEMU stops at once. Most of what QEMU says is clear as it is.
 pub(super) fn start_failure(said: &str) -> String {
     if said.contains(NO_DBUS_DISPLAY) {
         return NO_DBUS_DISPLAY_HELP.to_owned();
     }
-    format!("The VM did not start. {said}").trim().to_owned()
+    let what = crate::stopped::failed_end(said).unwrap_or("The VM did not start.");
+    format!("{what} {said}").trim().to_owned()
 }
 
 /// What to tell the user when QEMU's first word can't be run, which the system's error leaves out.

@@ -1,5 +1,38 @@
 //! What changes with the guest driver's branch: the layouts of what it reads and writes.
 
+/// The architecture of the Windows package, independent of the Linux host.
+/// ARM64EC user-mode components are part of the Windows ARM64 package.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GuestArch {
+    #[default]
+    X86_64,
+    Aarch64,
+}
+
+impl GuestArch {
+    /// KVM runs a Windows guest of the host's architecture.
+    pub const fn for_host() -> Self {
+        if cfg!(target_arch = "aarch64") { Self::Aarch64 } else { Self::X86_64 }
+    }
+
+    pub(crate) fn matches_inf(self, decoration: &str) -> bool {
+        match self {
+            Self::X86_64 => decoration == "ntamd64",
+            Self::Aarch64 => matches!(decoration, "ntarm64" | "ntarm64ec"),
+        }
+    }
+}
+
+/// Optional choices for a guest whose INF lists both architectures or
+/// whose unified memory share differs from the default half of host RAM.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GuestOptions {
+    /// With no preference, try the host architecture first, then the other package.
+    pub arch: Option<GuestArch>,
+    /// Bytes, ignored on discrete cards.
+    pub unified_share_bytes: Option<u64>,
+}
+
 /// Where things are in the guest driver's private data for an allocation.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AllocationLayout {

@@ -65,6 +65,9 @@ case $module in
 */updates/dkms/* | */extra/*) echo "$module: $(modinfo -F vermagic "$module")" ;;
 *) fail "the module the kernel finds is ${module:-none}, not DKMS's" ;;
 esac
+for m in kosm_bus kosm_stream kosm_audio; do
+	modinfo -k "$kernel" -n "$m" > /dev/null 2>&1 || fail "the package made no module $m"
+done
 # Out again whatever needs it (a VM with the desktop packages has them).
 case $kind in
 rpm) root rpm -e --nodeps "pvg-dkms-$version" || fail "rpm -e pvg-dkms-$version" ;;

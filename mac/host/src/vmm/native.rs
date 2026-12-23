@@ -57,6 +57,14 @@ impl NativeControl {
         &self.socket
     }
 
+    /// The guest's RAM that is in the Mac's memory. An older VMM answers without it. The wait is
+    /// short, so one that doesn't answer can't hold up the other figures.
+    pub(crate) fn guest_ram_resident_bytes(&self) -> Option<u64> {
+        let request = json!({"op": "status", "memory": true});
+        let reply = self.exchange(&request, Duration::from_millis(200)).and_then(parse_ok).ok()?;
+        reply["guest_ram_resident_bytes"].as_u64()
+    }
+
     /// Sends one JSON RPC request and reads the single-line JSON reply with `read_timeout`.
     fn exchange(&self, request: &Value, read_timeout: Duration) -> io::Result<Value> {
         let mut stream = self.connect(read_timeout)?;

@@ -19,21 +19,18 @@ pub(super) const SERIAL_FILE: &str = "serial.log";
 const SHARE_SCRIPT_SECONDS: u64 = 40;
 /// Where `share-start.ps1` has the share's address, which holds the key it is served under.
 const ADDRESS_MARK: &str = "@SHARE_ADDRESS@";
-/// Guest install directory for Guesthouse binaries and scripts (admin/SYSTEM writable).
-const GUEST_PROGRAM: &str = r"C:\Program Files\Guesthouse";
-/// Guest data directory for tokens, logs, and staged transfers (admin/SYSTEM writable).
-const GUEST_DATA: &str = r"C:\ProgramData\Guesthouse";
 const UPLOAD_SECONDS: u64 = 60;
 const PUT_MARK: &str = "file placed";
 
-/// Returns the full guest path for a file in [`GUEST_PROGRAM`].
-pub(super) fn in_program(name: &str) -> String {
-    format!(r"{GUEST_PROGRAM}\{name}")
+/// What Guesthouse runs in the guest: its program and the scripts. Like the other folder, only SYSTEM
+/// and administrators can change what is in it.
+pub(super) fn in_program(file: &str) -> String {
+    format!(r"C:\Program Files\Guesthouse\{file}")
 }
 
-/// Returns the full guest path for a file in [`GUEST_DATA`].
-pub(super) fn in_data(name: &str) -> String {
-    format!(r"{GUEST_DATA}\{name}")
+/// What goes with it: the agent's token, the logs, and files on their way in or out.
+pub(super) fn in_data(file: &str) -> String {
+    format!(r"C:\ProgramData\Guesthouse\{file}")
 }
 
 /// A script for the user's session: its name, and how many seconds it gets.
@@ -44,9 +41,34 @@ pub(super) struct SessionScript {
     pub answer_seconds: u64,
 }
 
-/// PowerShell helper used by guest scripts to invoke session commands.
+impl SessionScript {
+    fn file(self) -> String {
+        self.name.to_owned() + ".ps1"
+    }
+
+    fn guest_path(self) -> String {
+        in_program(&self.file())
+    }
+
+    /// What the agent is asked, to have the script run where the desktop is and hear what it wrote. The
+    /// answer also says whose session that was, or why there was none, which the log keeps.
+    fn request(self) -> String {
+        format!(
+            ". '{}'\n\
+             $done = Invoke-SessionScript -File '{}' -Seconds {}\n\
+             if ($done.Ran) {{ \"session user $($done.User)\"; $done.Output }}\n\
+             elseif ($done.Nobody) {{ 'nobody is signed in to run it' }}\n\
+             else {{ \"not run: $($done.Trouble)\" }}",
+            in_program(SESSION_CLIENT),
+            self.guest_path(),
+            self.patience
+        )
+    }
+}
+
+/// The file in the guest that the scripts sent to the agent load, to reach the program that runs in
+/// the session of whoever is signed in.
 pub(super) const SESSION_CLIENT: &str = "session.ps1";
-const NO_SESSION: &str = "no session to run it in";
 const DISPLAY_SCRIPT: SessionScript = SessionScript { name: "display", patience: 25, answer_seconds: 40 };
 const SET_MODE_SCRIPT: SessionScript = SessionScript { name: "setmode", patience: 40, answer_seconds: 55 };
 const DESKTOP_ATTEMPTS: u32 = 60;
@@ -112,39 +134,25 @@ pub(super) fn put_guest_file(task: &Task, local: &str, guest: &str) -> Result<()
 
 /// Runs a script this app holds as the logged-in user.
 pub(super) fn run_in_session_text(task: &Task, script: SessionScript, text: &str) -> Result<String> {
-    let data = base64_encode(text.as_bytes());
-    let file = in_program(&format!("{}.ps1", script.name));
+    let (file, data) = (script.guest_path(), base64_encode(text.as_bytes()));
     task.ask_guest(
         &format!("[IO.File]::WriteAllBytes('{file}', [Convert]::FromBase64String('{data}'))"),
         UPLOAD_SECONDS,
     );
-    run_placed_script(task, script)
+    Ok(run_placed(task, script))
 }
 
-/// Runs one of the app's scripts as the logged-in user, as session 0 has no display, and returns what
-/// it wrote. The helper Windows starts in each session runs it, which the agent reaches through its
-/// service (`session.ps1`).
+/// Sends one of the program folder's scripts and runs it as the user. The agent can't run it itself: it
+/// is a service, in session 0, which has no display to look at or change.
 fn run_in_session(task: &Task, script: SessionScript) -> Result<String> {
-    let file = in_program(&format!("{}.ps1", script.name));
-    put_guest_file(task, &format!("{}.ps1", script.name), &file)?;
-    run_placed_script(task, script)
+    put_guest_file(task, &script.file(), &script.guest_path())?;
+    Ok(run_placed(task, script))
 }
 
-/// The script is in the guest's folder by now. It runs in the session at Windows' console, or with
-/// nobody there in one signed in by Remote Desktop, and the guest says whose it was, for the log.
-fn run_placed_script(task: &Task, script: SessionScript) -> Result<String> {
-    let SessionScript { name, patience, answer_seconds } = script;
-    Ok(task.ask_guest(&session_run(&in_program(&format!("{name}.ps1")), patience), answer_seconds))
-}
-
-/// Generates the PowerShell wrapper that executes `file` inside the active user session.
-fn session_run(file: &str, timeout_secs: u32) -> String {
-    let client = in_program(SESSION_CLIENT);
-    format!(
-        ". '{client}'\n$r = Invoke-SessionScript -File '{file}' -Seconds {timeout_secs}\n\
-         if ($r.Ran) {{ \"session user $($r.User)\"; $r.Output }} elseif ($r.Nobody) {{ '{NO_SESSION}' }} \
-         else {{ \"not run: $($r.Trouble)\" }}"
-    )
+/// For a script that is in the guest by now. Windows' console comes first when it is chosen where to
+/// run it, and then a session by Remote Desktop.
+fn run_placed(task: &Task, script: SessionScript) -> String {
+    task.ask_guest(&script.request(), script.answer_seconds)
 }
 
 /// Asks the logged-in session, because Windows can stretch an old size over the screen.
@@ -178,6 +186,7 @@ pub fn apply_share(task: &mut Task) -> Result<()> {
         let key = crate::agent::share_key(task.context, &task.machine)?;
         let address = crate::agent::share_address(&key);
         let script = guest_script(task.context, "share-start.ps1")?.replace(ADDRESS_MARK, &address);
+        let script = super::on_drive::told(&task.machine, script);
         if !task.ask_guest(&script, SHARE_SCRIPT_SECONDS).replace("not mapped", "").contains("mapped") {
             task.error = "The shared folder did not reach the guest.".to_owned();
         }
@@ -251,14 +260,24 @@ pub(super) fn set_up_desktop(task: &mut Task) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The two folders are written out here: an app and a guest of different versions have to agree on
+    /// them.
     #[test]
-    fn a_session_script_goes_to_the_sessions_helper_and_says_whose_session_it_ran_in() {
-        assert_eq!(
-            session_run(r"C:\Program Files\Guesthouse\display.ps1", 25),
-            ". 'C:\\Program Files\\Guesthouse\\session.ps1'\n\
-             $r = Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\display.ps1' -Seconds 25\n\
-             if ($r.Ran) { \"session user $($r.User)\"; $r.Output } elseif ($r.Nobody) { 'no session to run it in' } \
-             else { \"not run: $($r.Trouble)\" }"
-        );
+    fn each_folder_of_ours_in_the_guest_is_where_every_version_has_it() {
+        assert_eq!(in_program(SESSION_CLIENT), r"C:\Program Files\Guesthouse\session.ps1");
+        assert_eq!(in_data("token.txt"), r"C:\ProgramData\Guesthouse\token.txt");
+    }
+
+    #[test]
+    fn a_script_for_the_desktop_is_asked_for_with_its_time_and_all_three_ends_are_told_apart() {
+        let request = DISPLAY_SCRIPT.request();
+        let lines: Vec<&str> = request.lines().collect();
+        assert_eq!(lines[0], r". 'C:\Program Files\Guesthouse\session.ps1'", "what the next line calls");
+        let (_, call) = lines[1].split_once(" = ").unwrap();
+        let display = r"C:\Program Files\Guesthouse\display.ps1";
+        assert_eq!(call, format!("Invoke-SessionScript -File '{display}' -Seconds 25"));
+        for (line, end) in lines[2..].iter().zip([".User)\"", "nobody is signed in", "not run: "]) {
+            assert!(line.contains(end), "{end} in {line}");
+        }
     }
 }

@@ -95,7 +95,7 @@ pub fn look() -> Seen {
         arm_driver: Path::new(fex::ICD_ARM).exists(),
         fex_script: Path::new(fex::SCRIPT).exists(),
         fex,
-        rule: fex::rule_of(fs::read_to_string(fex::CONFIG).ok().as_deref()),
+        rule: fex::rule_of_path(Path::new(fex::CONFIG)),
         host_thunks: host_thunks(),
         thunks: Home::of_account().thunks(),
         steam_quiet: steam::status(),

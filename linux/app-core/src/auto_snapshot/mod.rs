@@ -15,7 +15,8 @@
 //! start begins from, so it is what a failed start offers, and the automatic one there is stays.
 //!
 //! None of this may stop a start that would have worked. A snapshot that cannot be taken is said and
-//! the start goes on.
+//! the start goes on. If that start then fails, it says so again, as there is no way back from it. A
+//! disk that can't hold one at all has each start with a change due say that.
 
 pub mod record;
 pub mod risks;
@@ -23,25 +24,28 @@ pub mod risks;
 use crate::actions::Task;
 use crate::context::Context;
 use crate::disk_image::disk_info;
-use crate::failure::Result;
+use crate::disk_image::format::DiskFormat;
+use crate::failure::{Failure, Result};
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
-use crate::snapshots::{delete_tag, list_snapshots, make_snapshot};
+use crate::native_limits::{NO_SNAPSHOTS, check_snapshots};
+use crate::snapshots::{delete_tag, list_snapshots, make_snapshot, raw::is_there};
 use risks::{Pending, Risk};
+use std::path::Path;
 
 /// Whether a Windows machine takes these snapshots until its user says otherwise. The one place to
 /// change it: a machine's own setting, once made, overrides it.
 pub const AUTO_SNAPSHOT_DEFAULT_ON: bool = false;
 
 /// The most a machine keeps of the snapshots it takes before every start. Each holds what the guest
-/// has changed since, in the disk file.
+/// has changed since, in the disk file, and all of a raw disk where the drive can't share its blocks.
 pub const MOST_KEPT: u32 = 30;
 
 const NAME_START: &str = "Automatic: before ";
 const SEVERAL_CHANGES: &str = "changes";
 const A_START: &str = "a start";
-/// A disk the snapshot code refuses is told once in the settings, and a start does not nag about it.
-const DISK_CANNOT: &str = "This disk can't hold snapshots, as only a qcow2 disk can.";
+const NOT_TAKEN: &str = "No snapshot was taken before this start:";
+const NO_WAY_BACK: &str = "What the start changes in Windows can't be undone.";
 pub const STEP: &str = "Saving a snapshot first";
 
 /// What a start remembers of this, to finish it once it has succeeded.
@@ -66,9 +70,12 @@ fn name_for(risks: &[&Pending]) -> String {
     format!("{NAME_START}{what}").chars().take(crate::snapshots::MAX_SNAPSHOT_NAME).collect()
 }
 
-/// Whether this machine's disk can hold the snapshot, as qcow2 does and nothing else does.
+/// Whether this machine's disk can hold the snapshot: a qcow2 has it inside, and a raw one gets a copy.
 pub fn disk_can_hold(machine: &Machine) -> bool {
-    disk_info(&machine.disk).is_ok_and(|info| info["format"] == "qcow2")
+    match DiskFormat::of_main(machine) {
+        DiskFormat::Qcow2 => disk_info(&machine.disk, DiskFormat::Qcow2).is_ok(),
+        DiskFormat::Raw => Path::new(&machine.disk).is_file(),
+    }
 }
 
 /// Why a throwaway takes none: what a start changes is gone when it stops, so there is nothing to go
@@ -76,16 +83,16 @@ pub fn disk_can_hold(machine: &Machine) -> bool {
 pub const NOT_FOR_THROWAWAY: &str = "A throwaway starts clean each time, so it takes none.";
 
 /// Whether the machine takes automatic snapshots at all: the kinds with a start that changes Windows,
-/// and only where that change stays.
+/// and only where that change stays, in a disk image.
 pub fn applies_to(machine: &Machine) -> bool {
-    machine.kind == Kind::Windows && !machine.installing && !machine.throwaway
+    machine.kind == Kind::Windows && can_take(machine)
 }
 
 /// Whether the machine can have a snapshot taken before a start at all: a Windows or plain machine
 /// whose disk is an image and stays as a run leaves it. An Ubuntu machine has no firmware file for a
 /// snapshot to keep.
 pub fn can_take(machine: &Machine) -> bool {
-    machine.kind != Kind::Linux && !machine.installing && !machine.throwaway
+    machine.kind != Kind::Linux && !machine.installing && !machine.throwaway && !machine.starts_from_drive()
 }
 
 /// How many snapshots the machine keeps of those it takes before every start. 0 if it takes none.
@@ -110,6 +117,14 @@ pub fn before_start(task: &mut Task) {
         return;
     }
     let signatures: Vec<String> = all.iter().map(|pending| pending.signature.clone()).collect();
+    if check_snapshots(&machine).is_err() {
+        let _ = write_log(context, &format!("auto snapshot: {NO_SNAPSHOTS}"));
+        task.auto.covers = signatures;
+        if !due.is_empty() {
+            task.auto.note = format!("{NOT_TAKEN} {NO_SNAPSHOTS} {NO_WAY_BACK}");
+        }
+        return;
+    }
     if record.pending {
         // The start before this one has not finished. The snapshot behind it is the last disk that
         // worked, and one taken now would be of what that start left.
@@ -134,8 +149,9 @@ pub fn before_start(task: &mut Task) {
         }
         record.back_to = None;
     }
+    // Told once in the settings, and a start does not nag about it.
     if !disk_can_hold(&machine) {
-        let _ = write_log(context, &format!("auto snapshot: {DISK_CANNOT}"));
+        let _ = write_log(context, &format!("auto snapshot: {NO_SNAPSHOTS}"));
         task.auto.covers = signatures;
         return;
     }
@@ -154,9 +170,18 @@ pub fn before_start(task: &mut Task) {
         }
         Err(failure) => {
             let _ = write_log(context, &format!("auto snapshot: not taken: {}", failure.0));
-            task.auto.note = format!("No snapshot was taken before this start: {}", failure.0);
+            task.auto.note = format!("{NOT_TAKEN} {}", failure.0);
         }
     }
+}
+
+/// Why a start failed, with the word that nothing stands behind it, for a machine whose user is counting on
+/// a snapshot that could not be taken.
+pub fn failed_with_no_way_back(task: &Task, failure: Failure) -> Failure {
+    if task.auto.note.is_empty() {
+        return failure;
+    }
+    Failure(format!("{} {}", failure.0, task.auto.note))
 }
 
 /// Whether the disk is still as going back left it, and the snapshot it went back to is still there.
@@ -195,6 +220,10 @@ pub fn delete_all(context: &Context, machine: &Machine) -> Result<()> {
 /// changes it met are met. That holds whatever the start had due, as the change that failed a start
 /// can be gone by the next one, and a user can have turned the switch off between.
 pub fn start_succeeded(task: &Task) {
+    // A start from a drive says nothing of the image's disk, whose record waits for its own start.
+    if task.machine.starts_from_drive() {
+        return;
+    }
     let mut record = record::read(task.context, &task.machine);
     if !record.pending && task.auto.covers.is_empty() && record.back_to.is_none() {
         return;
@@ -223,7 +252,7 @@ pub struct RestorePoint {
 
 /// The snapshot to offer a machine that is off after a start that did not succeed.
 pub fn restore_point(context: &Context, machine: &Machine) -> Option<RestorePoint> {
-    if !can_take(machine) {
+    if !can_take(machine) || check_snapshots(machine).is_err() {
         return None;
     }
     let record = record::read(context, machine);
@@ -232,6 +261,13 @@ pub fn restore_point(context: &Context, machine: &Machine) -> Option<RestorePoin
     }
     match record.back_to {
         Some(back) => Some(RestorePoint { tag: back.tag, name: back.name, automatic: false }),
+        // A snapshot from another disk of the machine's is no way back for this one. Only a raw disk says
+        // at once which it has, and this is asked every second.
+        None if DiskFormat::of_main(machine) == DiskFormat::Raw
+            && !is_there(context, machine, &record.tag) =>
+        {
+            None
+        }
         None if !record.tag.is_empty() => {
             Some(RestorePoint { tag: record.tag, name: record.name, automatic: true })
         }

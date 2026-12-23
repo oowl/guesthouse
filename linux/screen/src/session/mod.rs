@@ -12,11 +12,10 @@ use crate::bench::LatencyTracker;
 use crate::frames::dbus_frames::DbusFrames;
 use crate::frames::forwarded_frames::ForwardedFrames;
 use crate::frames::socket_frames::SocketFrames;
-use crate::frames::{
-    CpuFrame, FrameRoute, FrameSource, SlotFrame, encode_thumbnail_bgra, thumbnail_from_slot,
-};
+use crate::frames::vmm_frames::VmmFrames;
+use crate::frames::{CpuFrame, FrameRoute, FrameSource, SlotFrame};
+use crate::preview_picture::PreviewPicture;
 use crate::theme;
-use crate::vulkan::thumbnail::ThumbnailGrabber;
 use capture_state::{Capture, Step};
 use clipboard_worker::ClipboardWorker;
 use files_worker::{FileEvent, FileLink};
@@ -26,7 +25,6 @@ use guesthouse_app_core::forwarded_input::ForwardedInput;
 use guesthouse_app_core::gpu_sample::{SAMPLE_INTERVAL, Sampler};
 use guesthouse_app_core::host_sensors::{HostSensors, SensorsPublisher, sensors_file};
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE};
-use guesthouse_app_core::library::save_thumbnail;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Kind, Machine, load as load_machine};
 use guesthouse_app_core::overlay;
@@ -53,8 +51,6 @@ use window_size::WindowSize;
 
 const WHEEL_STEPS_MOST: f64 = 30.0;
 const WHEEL_STEP_PIXELS: f64 = 15.0;
-const THUMBNAIL_WIDTH: usize = 256;
-const THUMBNAIL_EVERY: Duration = Duration::from_secs(30);
 /// Cap uncaptured QMP tablet `abs` sends to 250 Hz so high-polling mice do not queue stale moves.
 pub const ABS_MIN_INTERVAL: Duration = Duration::from_millis(4);
 /// Coalesce captured QMP mouse `rel` deltas losslessly to 250 Hz so high-polling mice do not flood QEMU HID.
@@ -132,6 +128,8 @@ pub struct ScreenSession {
     pub gpu_socket: Option<SocketFrames>,
     pub forwarded_frames: Option<ForwardedFrames>,
     pub qemu_display: Option<DbusFrames>,
+    /// What QEMU's display is to it, for a VM on the native backend.
+    pub vmm_display: Option<VmmFrames>,
     pub guest_input: Option<Guest>,
     pub guest_tablet_primed: bool,
     pub forwarded_input: Option<ForwardedInput>,
@@ -159,11 +157,8 @@ pub struct ScreenSession {
     pub bar: BarState,
     pub palette: ThemePalette,
     pub bench: LatencyTracker,
-    pub last_thumbnail: Instant,
     pub last_cpu_frame: Option<CpuFrame>,
-    pub last_thumbnail_png: Option<Vec<u8>>,
-    pub thumb_grabber: Option<ThumbnailGrabber>,
-    pub thumb_grabber_tried: bool,
+    pub preview: PreviewPicture,
     pub running: bool,
     pub remote_view_checked: Instant,
     pub settings_checked: Instant,
@@ -200,6 +195,7 @@ impl ScreenSession {
         let route = FrameRoute::of(&machine);
         let direct_frames = machine.direct_frames();
         let guest_card_pci = machine_card(&context, &machine);
+        let preview = PreviewPicture::new(context.clone(), machine.clone(), guest_card_pci.clone());
         let mem = machine.has_gpu() && memory_frames(&context, &machine);
         let buttons = theme::pill_buttons(button_layout.as_deref(), false);
         let mut bar = BarState::new(machine.name.clone(), machine.overlay, machine.bar_hides(), buttons);
@@ -244,6 +240,7 @@ impl ScreenSession {
             gpu_socket: None,
             forwarded_frames: None,
             qemu_display: None,
+            vmm_display: None,
             guest_input: None,
             guest_tablet_primed: false,
             forwarded_input: None,
@@ -271,11 +268,8 @@ impl ScreenSession {
             bar,
             palette,
             bench: LatencyTracker::default(),
-            last_thumbnail: Instant::now(),
             last_cpu_frame: None,
-            last_thumbnail_png: None,
-            thumb_grabber: None,
-            thumb_grabber_tried: false,
+            preview,
             running: true,
             remote_view_checked: Instant::now(),
             settings_checked: Instant::now(),
@@ -746,72 +740,15 @@ impl ScreenSession {
         self.remember_pref(json!({ guesthouse_app_core::display::SCREEN_HDR_PREF: answer.word() }));
     }
 
-    pub fn maybe_save_thumbnail_from_slot(&mut self, slot: &SlotFrame) {
-        if self.last_thumbnail.elapsed() < THUMBNAIL_EVERY && self.last_thumbnail_png.is_some() {
-            return;
-        }
-        let png = if crate::frames::ring::is_dmabuf(&slot.file) {
-            if !self.thumb_grabber_tried {
-                self.thumb_grabber_tried = true;
-                match ThumbnailGrabber::new(&self.guest_card_pci) {
-                    Ok(g) => self.thumb_grabber = Some(g),
-                    Err(err) => self.log(&format!("thumbnail: vulkan grabber unavailable: {err}")),
-                }
-            }
-            let sdr_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
-            self.thumb_grabber
-                .as_mut()
-                .and_then(|g| g.grab_png(&slot.file, slot.descriptor, THUMBNAIL_WIDTH, sdr_nits))
-        } else {
-            thumbnail_from_slot(slot, THUMBNAIL_WIDTH)
-        };
-        if let Some(png) = png {
-            if let Err(err) = save_thumbnail(&self.context, &self.machine, &png) {
-                self.log(&format!("thumbnail: {err}"));
-            }
-            self.last_thumbnail_png = Some(png);
-            self.last_thumbnail = Instant::now();
-        }
-    }
-
-    pub fn maybe_save_thumbnail_from_cpu(&mut self, cpu: &CpuFrame) {
-        if self.last_thumbnail.elapsed() < THUMBNAIL_EVERY && self.last_thumbnail_png.is_some() {
-            return;
-        }
-        if let Some(png) = encode_thumbnail_bgra(
-            cpu.width as usize,
-            cpu.height as usize,
-            cpu.stride as usize,
-            &cpu.bgra,
-            THUMBNAIL_WIDTH,
-        ) {
-            let _ = save_thumbnail(&self.context, &self.machine, &png);
-            self.last_thumbnail_png = Some(png);
-            self.last_thumbnail = Instant::now();
-        }
-    }
-
-    pub fn save_thumbnail_now(&mut self) {
-        if let Some(cpu) = &self.last_cpu_frame
-            && let Some(png) = encode_thumbnail_bgra(
-                cpu.width as usize,
-                cpu.height as usize,
-                cpu.stride as usize,
-                &cpu.bgra,
-                THUMBNAIL_WIDTH,
-            )
-        {
-            let _ = save_thumbnail(&self.context, &self.machine, &png);
-            return;
-        }
-        if let Some(png) = &self.last_thumbnail_png {
-            let _ = save_thumbnail(&self.context, &self.machine, png);
-        }
+    /// Has the preview picture taken from a frame that is about to be shown, if one is due.
+    pub fn preview_from_slot(&mut self, slot: SlotFrame) -> SlotFrame {
+        let sdr_white_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
+        self.preview.slot_came(slot, sdr_white_nits)
     }
 
     pub fn shutdown(&mut self) {
         self.release_all_input();
-        self.save_thumbnail_now();
+        self.preview.finish(self.last_cpu_frame.as_ref());
         if let Some(files) = self.files.take() {
             files.stop();
         }

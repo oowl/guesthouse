@@ -1,16 +1,18 @@
-# Sent by the host through the agent, with $helperName and $helperSeconds first: clipboard, files,
-# window-size or app-windows, and how long the host waits for this and anything sent after it, which
-# a start is. It ends that helper, in whichever user's session it runs, and its key goes (session.ps1).
-# The deadline it sets is the start's too.
-# The app windows helper has put a style on every window it shows, and it takes that off again when it
-# ends. It ends itself when it finds this file, so it is given a moment before it is stopped.
-. 'C:\Program Files\Guesthouse\session.ps1'
+# Stops one of the viewer's helpers in the user's session. Sent by the host through the agent, for a
+# stop alone or before helper-start.ps1, which goes on with $helperName and $helperDeadline. The host
+# sets above this:
+#   $helperName     clipboard, files, window-size or app-windows
+#   $helperSeconds  how long it waits for all of it
+# It says nothing: the host reads what helper-start.ps1 says last.
+. (Join-Path $env:ProgramFiles 'Guesthouse\session.ps1')
 $helperDeadline = New-HelperDeadline $helperSeconds
 if ($helperName -eq 'app-windows') {
-    [IO.File]::WriteAllText('C:\ProgramData\Guesthouse\app-windows.quit', 'quit')
-    Stop-ViewerHelper $helperName 2000 $helperDeadline
-    # The helper runs as the user and cannot delete files in C:\ProgramData\Guesthouse once guest-rights.ps1 has locked it down.
-    Remove-Item -LiteralPath 'C:\ProgramData\Guesthouse\app-windows.quit' -Force -ea 0
+    # This one has changed how the user's windows look, and puts them back when it finds this file. It
+    # can't delete the file itself, as it runs as the user.
+    $helperQuit = Join-Path $env:ProgramData 'Guesthouse\app-windows.quit'
+    Set-Content -LiteralPath $helperQuit -Value 'quit' -Encoding ASCII -ErrorAction SilentlyContinue
+    Stop-ViewerHelper $helperName 2000 $helperDeadline | Out-Null
+    Remove-Item -LiteralPath $helperQuit -Force -ErrorAction SilentlyContinue
 } else {
-    Stop-ViewerHelper $helperName 0 $helperDeadline
+    Stop-ViewerHelper $helperName 0 $helperDeadline | Out-Null
 }

@@ -1,5 +1,6 @@
 //! The objects this backend keeps in the RM: one client, one device, and what hangs from them.
 
+use super::abi::{AddressSpaceParams, DeviceParams, MemoryParams};
 use super::classes::{
     CONTROL_GET_GPU_ID, CONTROL_GET_TIME, DEVICE, MEMORY_LOCAL_USER, MEMORY_SYSTEM, MEMORY_VIRTUAL,
     SUBDEVICE, VIRTUAL_ADDRESS_SPACE,
@@ -9,10 +10,11 @@ use super::listing::CardPlace;
 use super::{DmaMap, Handle, Rm, RmError};
 use crate::channel::userd::{USERD_SLAB_SIZE, UserdPool, UserdSlot};
 use crate::guest_clock::GuestClock;
-use crate::profile::{GuestControl, HostBranch};
+use crate::profile::{Generation, GuestControl, HostBranch, MemoryArchitecture};
 use guesthouse_backend::{MemoryKind, PciAddress};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::mem::offset_of;
 use std::os::fd::OwnedFd;
 
 const DEVICE_HANDLE: Handle = 0xC000_0001;
@@ -23,22 +25,22 @@ const LAST_OBJECT: Handle = 0xFFFF_0000;
 
 /// Which of the host's GPUs the device is: the RM's device instance, which isn't the device file's
 /// number. See [`super::instance`].
-const DEVICE_PARAM_INSTANCE: usize = 0x00;
+const DEVICE_PARAM_INSTANCE: usize = offset_of!(DeviceParams, instance);
 /// Each channel gets its own address space from this client, which needs this mode on the device.
 const VA_MODE_MULTIPLE: u32 = 2;
-const DEVICE_PARAM_VA_MODE: usize = 0x30;
+const DEVICE_PARAM_VA_MODE: usize = offset_of!(DeviceParams, va_mode);
 
 /// A tag the RM keeps with memory. Any value but zero does.
 const MEMORY_OWNER: u32 = 0x6770_7576;
-const MEMORY_PARAM_OWNER: usize = 0x00;
-const MEMORY_PARAM_TYPE: usize = 0x04;
-const MEMORY_PARAM_FLAGS: usize = 0x08;
-const MEMORY_PARAM_ATTRIBUTES: usize = 0x18;
-const MEMORY_PARAM_SIZE: usize = 0x40;
-const MEMORY_PARAM_OFFSET: usize = 0x50;
-const MEMORY_PARAM_ADDRESS_SPACE: usize = 0x6C;
+const MEMORY_PARAM_OWNER: usize = offset_of!(MemoryParams, owner);
+const MEMORY_PARAM_TYPE: usize = offset_of!(MemoryParams, kind);
+const MEMORY_PARAM_FLAGS: usize = offset_of!(MemoryParams, flags);
+const MEMORY_PARAM_ATTRIBUTES: usize = offset_of!(MemoryParams, attributes);
+const MEMORY_PARAM_SIZE: usize = offset_of!(MemoryParams, size);
+const MEMORY_PARAM_OFFSET: usize = offset_of!(MemoryParams, offset);
+const MEMORY_PARAM_ADDRESS_SPACE: usize = offset_of!(MemoryParams, address_space);
 const MEMORY_FLAG_HANDLE_PROVIDED: u32 = 0x4000;
-/// `NVOS32_ATTR_LOCATION_PCI`, which system memory asks for by name.
+/// `NVOS32_ATTR_LOCATION_PCI`: the memory is the PC's own and not the card's.
 const MEMORY_ATTR_LOCATION_PCI: u32 = 1 << 25;
 /// `NVOS32_ATTR2_PROTECTION_USER_READ_ONLY`, in the second attribute word.
 const MEMORY_ATTR2_USER_READ_ONLY: u32 = 1 << 22;
@@ -50,10 +52,10 @@ const MEMORY_TYPE_DEPTH: u32 = 1;
 /// Virtual, at a fixed address, with the handle provided, and lazily. Without lazily the page tables
 /// for the whole range are made up front, which takes seconds, and every process needs its own.
 const VIRTUAL_RANGE_FLAGS: u32 = 0x0008_0000 | 0x0000_0010 | 0x0000_4000 | 0x0000_0400;
-const ADDRESS_SPACE_PARAM_SIZE: usize = 0x08;
+const ADDRESS_SPACE_PARAM_SIZE: usize = offset_of!(AddressSpaceParams, size);
 const ADDRESS_SPACE_SIZE: u64 = 1 << 40;
-/// The kernel takes a size that isn't whole pages for a bug of its own.
-const EXPORT_GRAIN: u64 = 0x1000;
+/// The GPU requires whole small pages. LinuxRm also checks the host's export granularity.
+const EXPORT_GRAIN: u64 = crate::host_pages::GPU_PAGE;
 
 fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -153,6 +155,9 @@ pub struct Device<R> {
     freed_handles: VecDeque<Handle>,
     userd: UserdPool,
     card_usage: Option<CardUsage>,
+    /// None until the adapter record has been built. Standalone RM clients
+    /// retain the generation's original discrete-memory behaviour.
+    memory_architecture: Option<MemoryArchitecture>,
     /// Upper bound on physical slots for fallback shader pools, if verified.
     pub(crate) shader_slots: Option<u32>,
     sizes: &'static HostBranch,
@@ -211,6 +216,7 @@ impl<R: Rm> Device<R> {
             freed_handles: VecDeque::new(),
             userd: UserdPool::default(),
             card_usage: None,
+            memory_architecture: None,
             shader_slots: None,
             sizes,
         })
@@ -284,8 +290,28 @@ impl<R: Rm> Device<R> {
         }
     }
 
-    /// With a reserve, include local allocations made by channels and the frame
-    /// ring as well as guest resources. System memory never enters this count.
+    pub(crate) fn set_memory_architecture(&mut self, memory: MemoryArchitecture) {
+        self.memory_architecture = Some(memory);
+        if memory.unified_share().is_some() {
+            self.track_card_usage();
+        }
+    }
+
+    pub(crate) fn unified_share(&self) -> Option<u64> {
+        self.memory_architecture?.unified_share()
+    }
+
+    /// The firmware may expose no memory counters at all on a SoC.
+    pub(crate) fn unified_free(&self) -> Option<u64> {
+        Some(self.unified_share()?.saturating_sub(self.card_usage.as_ref()?.held))
+    }
+
+    pub(crate) fn needs_userd_slab(&self, generation: &Generation) -> bool {
+        generation.userd_in_video_memory && self.unified_share().is_none()
+    }
+
+    /// Include local allocations made by channels and the frame ring as well
+    /// as guest resources. On a SoC spill allocations use this same pool.
     pub(crate) fn track_card_usage(&mut self) {
         self.card_usage.get_or_insert_with(CardUsage::default);
     }
@@ -296,40 +322,53 @@ impl<R: Rm> Device<R> {
 
     /// Makes video memory. A kind that isn't plain holds the attributes of a depth surface.
     pub fn alloc_video_memory(&mut self, size: u64, kind: MemoryKind) -> Result<(Handle, u64), RmError> {
-        let mut params = vec![0; self.sizes.memory_params];
-        put_u32(&mut params, MEMORY_PARAM_OWNER, MEMORY_OWNER);
-        put_u32(&mut params, MEMORY_PARAM_FLAGS, MEMORY_FLAG_HANDLE_PROVIDED);
-        put_u64(&mut params, MEMORY_PARAM_SIZE, size);
-        if kind != MemoryKind::PLAIN {
-            put_u32(&mut params, MEMORY_PARAM_TYPE, MEMORY_TYPE_DEPTH);
-            put_u32(&mut params, MEMORY_PARAM_ATTRIBUTES, kind.0);
-        }
-        let handle = self.alloc(self.device, MEMORY_LOCAL_USER, &mut params)?;
-        let given = params[MEMORY_PARAM_SIZE..MEMORY_PARAM_SIZE + 8].try_into().expect("eight bytes");
-        let given = u64::from_le_bytes(given);
-        if let Some(usage) = &mut self.card_usage {
-            usage.local.insert(handle, given);
-            usage.held = usage.held.saturating_add(given);
-        }
-        Ok((handle, given))
+        self.allocate_physical(size, kind, false)
     }
 
-    /// Makes system memory the GPU reaches, laid out as `kind` says, for video memory the card has
-    /// no room for. Returns it, and the size the RM gave it.
+    /// Makes system memory the GPU reaches when a discrete card has no room.
     pub fn alloc_spill_memory(&mut self, size: u64, kind: MemoryKind) -> Result<(Handle, u64), RmError> {
+        self.allocate_physical(size, kind, true)
+    }
+
+    fn allocate_physical(
+        &mut self,
+        size: u64,
+        kind: MemoryKind,
+        spill: bool,
+    ) -> Result<(Handle, u64), RmError> {
+        let free = self.unified_free();
+        let no_room = || RmError::System("the guest's unified memory share is full".into());
+        if free.is_some_and(|left| size > left) {
+            return Err(no_room());
+        }
+        let system = spill || free.is_some();
         let mut params = vec![0; self.sizes.memory_params];
         put_u32(&mut params, MEMORY_PARAM_OWNER, MEMORY_OWNER);
         put_u32(&mut params, MEMORY_PARAM_FLAGS, MEMORY_FLAG_HANDLE_PROVIDED);
         put_u64(&mut params, MEMORY_PARAM_SIZE, size);
-        let mut attributes = MEMORY_ATTR_LOCATION_PCI;
+        let mut attributes = if system { MEMORY_ATTR_LOCATION_PCI } else { 0 };
         if kind != MemoryKind::PLAIN {
             put_u32(&mut params, MEMORY_PARAM_TYPE, MEMORY_TYPE_DEPTH);
             attributes |= kind.0;
         }
         put_u32(&mut params, MEMORY_PARAM_ATTRIBUTES, attributes);
-        let handle = self.alloc(self.device, MEMORY_SYSTEM, &mut params)?;
+        let class = if system { MEMORY_SYSTEM } else { MEMORY_LOCAL_USER };
+        let handle = self.alloc(self.device, class, &mut params)?;
         let given = params[MEMORY_PARAM_SIZE..MEMORY_PARAM_SIZE + 8].try_into().expect("eight bytes");
-        Ok((handle, u64::from_le_bytes(given)))
+        let given = u64::from_le_bytes(given);
+        // RM may round up. A spill on a unified system is still paid for by
+        // the same share, so it cannot be used to bypass a refused allocation.
+        if free.is_some_and(|left| given > left) {
+            self.free(handle)?;
+            return Err(no_room());
+        }
+        if (!spill || free.is_some())
+            && let Some(usage) = &mut self.card_usage
+        {
+            usage.local.insert(handle, given);
+            usage.held = usage.held.saturating_add(given);
+        }
+        Ok((handle, given))
     }
 
     /// The same, which its user may only read. The RM writes its event records into memory of
@@ -429,7 +468,7 @@ impl<R: Rm> Device<R> {
 
     /// Hands out video memory as a dmabuf, for a consumer on this card to read where it lies.
     pub fn export_dmabuf(&mut self, memory: Handle, size: u64) -> Result<OwnedFd, RmError> {
-        if !size.is_multiple_of(EXPORT_GRAIN) {
+        if size == 0 || !size.is_multiple_of(EXPORT_GRAIN) {
             return Err(RmError::System(format!("{size:#x} bytes is not whole pages")));
         }
         self.rm.export_dmabuf(self.device, memory, size)
@@ -662,6 +701,21 @@ mod tests {
         let error =
             Device::open_at(rm, &HOST_615, &PciAddress::parse("0000:03:00.0").unwrap()).err().unwrap();
         assert!(error.to_string().contains("no GPU set up at 0000:03:00.0"), "{error}");
+    }
+
+    #[test]
+    fn unified_budget_charges_the_rounded_size_and_releases_an_oversized_allocation() {
+        let mut device = device();
+        device.rm.round_memory_to = 0x10000;
+        device.set_memory_architecture(MemoryArchitecture::unified(0x22000, None).unwrap());
+        let (first, given) = device.alloc_video_memory(4096, MemoryKind::PLAIN).unwrap();
+        assert_eq!(given, 0x10000);
+        assert_eq!(device.unified_free(), Some(4096));
+        assert!(device.alloc_spill_memory(4096, MemoryKind::PLAIN).is_err());
+        assert!(matches!(device.rm.calls.last(), Some(Call::Free { .. })));
+        assert_eq!(device.unified_free(), Some(4096));
+        device.free(first).unwrap();
+        assert_eq!(device.unified_free(), Some(0x11000));
     }
 
     #[test]

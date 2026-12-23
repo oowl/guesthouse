@@ -576,7 +576,7 @@ impl X11Screen {
                 self.session.bar.has_picture = true;
                 self.overlay_dirty = true;
             }
-            self.session.maybe_save_thumbnail_from_slot(&slot);
+            let slot = self.session.preview_from_slot(slot);
             self.render_slot(Some(slot));
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
@@ -592,7 +592,7 @@ impl X11Screen {
                 self.session.bar.has_picture = true;
                 self.overlay_dirty = true;
             }
-            self.session.maybe_save_thumbnail_from_cpu(&cpu);
+            self.session.preview.cpu_frame_came(&cpu);
             self.session.last_cpu_frame = Some(cpu);
             self.render_now();
             self.session.frames_shown += 1;

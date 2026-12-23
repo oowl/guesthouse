@@ -91,6 +91,70 @@ fn a_due_change_gets_one_snapshot_named_for_it_that_replaces_the_last_and_leaves
     assert!(Command::new("qemu-img").args(["check", "-q", &machine.disk]).status().unwrap().success());
 }
 
+/// The same changes on a raw disk: a snapshot before them, one kept, and the way back after a failed start.
+#[test]
+fn a_raw_disk_gets_its_snapshot_before_a_change_and_offers_it_after_a_failed_start() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = Machine {
+        disk: scratch.write("win.raw", vec![1; 4096]).display().to_string(),
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..windows(&context, &scratch)
+    };
+    machine.save(&context).unwrap();
+    assert!(disk_can_hold(&machine));
+    let first = start(&context, &machine, true);
+    assert!(first.auto.note.is_empty() && !first.auto.covers.is_empty());
+    assert_eq!(names(&context, &machine).len(), 1);
+    restart_due(&context, &machine);
+    start(&context, &machine, false);
+    let found = names(&context, &machine);
+    assert_eq!(found, [("Automatic: before the vendor ID".to_owned(), true)], "it replaced the last");
+    fs::write(&machine.disk, vec![2; 4096]).unwrap();
+    let point = restore_point(&context, &machine).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "go_back", machine.clone());
+    go_back(&mut task, &point.tag).unwrap();
+    assert_eq!(fs::read(&machine.disk).unwrap(), vec![1; 4096]);
+    // Its disk is that snapshot now, so the next start takes no double of it.
+    start(&context, &machine, true);
+    assert_eq!(names(&context, &machine), found);
+    // Without room there is no snapshot, the start goes on, and a failure says there is no way back.
+    fs::write(&machine.disk, vec![3; 4096]).unwrap();
+    let each = Machine { start_snapshots: 2, ..machine.clone() };
+    let full = crate::disk_image::whole::tests::with_only(0.0, || start(&context, &each, false));
+    assert!(full.auto.note.contains("No snapshot was taken") && full.auto.note.contains("GiB free"));
+    let failed = failed_with_no_way_back(&full, Failure::new("Windows did not start.")).0;
+    assert!(failed.starts_with("Windows did not start. No snapshot was taken"), "{failed}");
+}
+
+/// A machine on the native backend whose disk is a drive, whose user turned the snapshots on, with one from
+/// its time on QEMU that a failed start could offer.
+#[test]
+fn a_change_there_is_no_way_back_from_is_said_and_the_start_goes_on() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let on_qemu = windows(&context, &scratch);
+    start(&context, &on_qemu, false);
+    assert!(restore_point(&context, &on_qemu).is_some());
+    let native =
+        Machine { disk: "/dev/null".into(), vmm_backend: crate::vmm_backend::VmmBackend::Native, ..on_qemu };
+    assert_eq!(restore_point(&context, &native), None, "the snapshot is not in this disk");
+    let due = start(&context, &native, false);
+    assert!(due.auto.note.contains(NO_SNAPSHOTS) && due.auto.note.contains("can't be undone"));
+    assert!(due.said.lock().unwrap().is_empty(), "no snapshot is said to be saved");
+    let failed = failed_with_no_way_back(&due, Failure::new("Windows did not start.")).0;
+    assert!(failed.starts_with("Windows did not start. No snapshot was taken"), "{failed}");
+    assert!(!start(&context, &native, true).auto.note.is_empty(), "the change is still due after a failure");
+    let met = start(&context, &native, true);
+    assert_eq!(met.auto.note, "", "a start with nothing new to change says nothing");
+    let failed = failed_with_no_way_back(&met, Failure::new("Windows did not start.")).0;
+    assert_eq!(failed, "Windows did not start.");
+    // One before every start is a wish the settings already say can't be met.
+    let each = Machine { start_snapshots: 3, ..native };
+    assert_eq!(start(&context, &each, true).auto.note, "");
+}
+
 #[test]
 fn several_changes_are_named_as_changes() {
     let scratch = Scratch::new();

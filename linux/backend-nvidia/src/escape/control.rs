@@ -3,6 +3,7 @@
 //! object it belongs on.
 
 use super::{EscapeFacts, get, processes, pstate, put, time_pairs};
+use crate::record::card::FRAMEBUFFER_INFO;
 use crate::rm::classes::{
     BUS_ENTRIES_THAT_CLEAR, CONTROL_GET_CLASS_ENGINE, CONTROL_GET_PROBED_IDS, ENGINE_GRAPHICS,
 };
@@ -127,6 +128,51 @@ fn answered_here(facts: &EscapeFacts<'_>, command: u32, size: u32, data: &mut [u
     true
 }
 
+fn forward<R: Rm>(device: &mut Device<R>, command: u32, params: &mut [u8]) -> Result<u32, RmError> {
+    let target = device.control_target(command);
+    device.control_status(target, command, params)
+}
+
+/// FB_GET_INFO_V2 is a count and at most 128 (index, value) pairs. The RM can
+/// reject an entire list for one unsupported index, so send only hardware queries.
+fn unified_framebuffer<R: Rm>(
+    device: &mut Device<R>,
+    params: &mut [u8],
+    share: u64,
+    free: u64,
+) -> Result<u32, RmError> {
+    let count = get(params, 0).expect("validated framebuffer parameters") as usize;
+    let Some(entries) = params[4..].as_chunks_mut::<8>().0.get_mut(..count) else {
+        return Ok(STATUS_INVALID_PARAM_STRUCT);
+    };
+    let mut request = [0; FRAMEBUFFER_INFO.1];
+    let mut slots = Vec::new();
+    for entry in entries {
+        let index = get(entry, 0).expect("a whole entry");
+        if let Some(value) = crate::record::unified_fb_value(index, share, free) {
+            put(entry, 4, value);
+        } else {
+            put(&mut request, 4 + 8 * slots.len(), index);
+            slots.push(entry);
+        }
+    }
+    if slots.len() == count {
+        return forward(device, FRAMEBUFFER_INFO.0, params);
+    }
+    if slots.is_empty() {
+        return Ok(0);
+    }
+    put(&mut request, 0, slots.len() as u32);
+    let status = forward(device, FRAMEBUFFER_INFO.0, &mut request)?;
+    if status == 0 {
+        // Keep the original count, indices and ordering, including repeated indices.
+        for (slot, answer) in slots.into_iter().zip(request[4..].as_chunks::<8>().0) {
+            slot[4..].copy_from_slice(&answer[4..]);
+        }
+    }
+    Ok(status)
+}
+
 pub(super) fn run<R: Rm>(
     device: &mut Device<R>,
     facts: &EscapeFacts<'_>,
@@ -184,8 +230,13 @@ pub(super) fn run<R: Rm>(
         put(data, CONTROL_STATUS, 0);
         return Ok(());
     }
-    let target = device.control_target(command);
-    let status = device.control_status(target, command, params)?;
+    let status = if command == FRAMEBUFFER_INFO.0
+        && let Some((share, free)) = device.unified_share().zip(device.unified_free())
+    {
+        unified_framebuffer(device, params, share, free)?
+    } else {
+        forward(device, command, params)?
+    };
     put(data, CONTROL_STATUS, status);
     Ok(())
 }
@@ -208,6 +259,73 @@ mod tests {
         put(&mut data, CONTROL_COMMAND, command);
         put(&mut data, CONTROL_SIZE, params as u32);
         data
+    }
+
+    #[test]
+    fn unified_framebuffer_sizes_and_free_space_are_in_kib() {
+        let mut device = device();
+        device.set_memory_architecture(
+            crate::profile::MemoryArchitecture::unified(128 << 30, Some(96 << 30)).unwrap(),
+        );
+        device.alloc_video_memory(8 << 30, guesthouse_backend::MemoryKind::PLAIN).unwrap();
+        let (command, size) = FRAMEBUFFER_INFO;
+        let mut data = control(command, size);
+        put(&mut data, CONTROL_PARAMS, 4);
+        for (i, index) in [5, 9, 0x16, 0x17].into_iter().enumerate() {
+            put(&mut data, CONTROL_PARAMS + 4 + 8 * i, index);
+        }
+        run(&mut device, &NO_FACTS, &mut data).unwrap();
+        assert_eq!(get(&data, CONTROL_STATUS), Some(0));
+        assert!(!reached_the_rm(&device, command));
+        for (i, expected) in [0, 96 << 20, 88 << 20, 1].into_iter().enumerate() {
+            assert_eq!(get(&data, CONTROL_PARAMS + 8 + 8 * i), Some(expected));
+        }
+    }
+
+    #[test]
+    fn mixed_framebuffer_list_sends_only_hardware_indices_and_keeps_each_slot() {
+        let mut device = device();
+        device.set_memory_architecture(crate::profile::MemoryArchitecture::unified(16 << 30, None).unwrap());
+        device.alloc_video_memory(2 << 30, guesthouse_backend::MemoryKind::PLAIN).unwrap();
+        let (command, size) = FRAMEBUFFER_INFO;
+        device.rm.answer(command, |params| {
+            assert_eq!(params.len(), FRAMEBUFFER_INFO.1);
+            assert_eq!(get(params, 0), Some(3));
+            for (i, index) in [0x0B, 0x0D, 0x0B].into_iter().enumerate() {
+                assert_eq!(get(params, 4 + i * 8), Some(index));
+                put(params, 8 + i * 8, 100 + i as u32);
+            }
+            assert!(params[4 + 3 * 8..].iter().all(|&byte| byte == 0));
+            0
+        });
+        let mut data = control(command, size);
+        let indices = [9, 0x0B, 0x12, 0x0D, 0x0A, 0x0B, 0x17];
+        put(&mut data, CONTROL_PARAMS, indices.len() as u32);
+        for (i, index) in indices.into_iter().enumerate() {
+            put(&mut data, CONTROL_PARAMS + 4 + i * 8, index);
+        }
+        run(&mut device, &NO_FACTS, &mut data).unwrap();
+        assert_eq!(get(&data, CONTROL_STATUS), Some(0));
+        assert_eq!(get(&data, CONTROL_PARAMS), Some(indices.len() as u32));
+        let answers = [8 << 20, 100, 6 << 20, 101, 8 << 20, 102, 1];
+        for (i, index) in indices.into_iter().enumerate() {
+            assert_eq!(get(&data, CONTROL_PARAMS + 4 + i * 8), Some(index));
+            assert_eq!(get(&data, CONTROL_PARAMS + 8 + i * 8), Some(answers[i]));
+        }
+    }
+
+    #[test]
+    fn invalid_unified_framebuffer_count_never_reaches_the_rm() {
+        let mut device = device();
+        device.set_memory_architecture(crate::profile::MemoryArchitecture::unified(16 << 30, None).unwrap());
+        let (command, size) = FRAMEBUFFER_INFO;
+        for count in [129, u32::MAX] {
+            let mut data = control(command, size);
+            put(&mut data, CONTROL_PARAMS, count);
+            run(&mut device, &NO_FACTS, &mut data).unwrap();
+            assert_eq!(get(&data, CONTROL_STATUS), Some(STATUS_INVALID_PARAM_STRUCT));
+        }
+        assert!(!reached_the_rm(&device, command));
     }
 
     #[test]

@@ -45,6 +45,11 @@ extern "C" {
  * early framebuffer off.
  */
 #define PVG_FEATURE_FIRMWARE_SCREEN	(1 << 8)
+/*
+ * DRM_PVG_BYPASS_REGION takes a surface's handle with KOSM_REGION_GUEST too:
+ * the buffer's pages as plain memory (kosm_drm.h).
+ */
+#define PVG_FEATURE_BO_MEMORY		(1 << 9)
 
 struct drm_pvg_get_param {
 	__u32 param;

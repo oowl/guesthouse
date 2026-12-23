@@ -2,14 +2,14 @@
 /*
  * kosm_vdec_cli.c — Standalone zero-copy hardware video decode client & tester.
  *
- * Feeds an H.264 or HEVC Annex-B elementary stream directly to
+ * Feeds an H.264 or HEVC Annex-B elementary stream, or VP9 from an IVF file, directly to
  * /dev/virtio-ports/com.ruxn.guesthouse.vdec (or --device unix:/path/to/vdec.sock
  * on macOS), verifying 64-byte zero-copy surface handles, FPS, round-trip latency,
  * wire-byte budget (0 raw YUV bytes on the wire), and optional sampled pixel CRCs
  * via VDEC_CMD_READ_SURFACE — without needing ffmpeg or mpv installed.
  *
  * Usage:
- *   kosm_vdec_cli --codec h264|hevc --input STREAM.bin [--device PATH]
+ *   kosm_vdec_cli --codec h264|hevc|vp9 --input STREAM.bin [--device PATH]
  *                 [--idx STREAM.bin.idx] [--raw] [--10bit] [--verify-crc N]
  *                 [--hold N] [--warm N]
  */
@@ -120,6 +120,18 @@ static bool split_annexb(struct au_list *l, uint32_t codec) {
 	return l->count > 0;
 }
 
+/* An IVF file: a header of 32 bytes, then units of 12 bytes (size, time) and data. */
+static bool split_ivf(struct au_list *l) {
+	for (size_t at = 32; at + 12 <= l->data_len;) {
+		const uint8_t *h = l->data + at;
+		const size_t len = h[0] | (size_t)h[1] << 8 | (size_t)h[2] << 16 | (size_t)h[3] << 24;
+		at += 12;
+		if (len > l->data_len - at || !au_push(l, at, len, l->count)) return false;
+		at += len;
+	}
+	return l->count > 0;
+}
+
 static bool load_stream(const char *path, const char *idx_path, uint32_t codec, struct au_list *out) {
 	memset(out, 0, sizeof(*out));
 	FILE *f = fopen(path, "rb");
@@ -137,6 +149,8 @@ static bool load_stream(const char *path, const char *idx_path, uint32_t codec, 
 	}
 	fclose(f);
 	out->data_len = (size_t)fsz;
+
+	if (codec == VDEC_CODEC_VP9) return fsz >= 32 && !memcmp(out->data, "DKIF", 4) && split_ivf(out);
 
 	char auto_idx[1024];
 	if (!idx_path) {
@@ -176,7 +190,7 @@ static void fourcc_str(uint32_t f, char out[5]) {
 
 static void usage(const char *prog) {
 	fprintf(stderr,
-		"usage: %s --codec h264|hevc --input STREAM.bin [--idx STREAM.idx]\n"
+		"usage: %s --codec h264|hevc|vp9 --input STREAM.bin [--idx STREAM.idx]\n"
 		"          [--device PATH|unix:SOCK] [--raw] [--10bit] [--verify-crc N]\n"
 		"          [--hold N] [--warm N]\n",
 		prog);
@@ -207,7 +221,8 @@ int main(int argc, char **argv) {
 	}
 	if (!codec_s || !input) { usage(argv[0]); return 2; }
 	uint32_t codec = !strcmp(codec_s, "h264") ? VDEC_CODEC_H264 :
-			 !strcmp(codec_s, "hevc") ? VDEC_CODEC_HEVC : 0;
+			 !strcmp(codec_s, "hevc") ? VDEC_CODEC_HEVC :
+			 !strcmp(codec_s, "vp9") ? VDEC_CODEC_VP9 : 0;
 	if (!codec) { usage(argv[0]); return 2; }
 	if (hold_max > 28) hold_max = 28;
 

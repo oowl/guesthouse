@@ -11,6 +11,38 @@ use guesthouse_backend::{MapRequest, UnmapRequest};
 /// The page-table entry kinds of an Xe2 card, by index: `XE2_PAT_ENTRIES` in Mesa's
 /// `src/intel/dev/intel_device_info.c`.
 pub mod pat {
+    use super::{BindOp, abi};
+
+    /// Callers describe cache policies using the existing Xe2 indices. Convert
+    /// them once, at the ioctl boundary shared by the probe and the daemon.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Table {
+        Dg2,
+        Xe2,
+    }
+
+    impl Table {
+        pub fn for_device(device: u16) -> Self {
+            if crate::generation::is_dg2(device) { Self::Dg2 } else { Self::Xe2 }
+        }
+
+        pub fn encode(self, op: BindOp) -> std::io::Result<BindOp> {
+            if self != Self::Dg2 || !matches!(op.op, abi::BIND_MAP | abi::BIND_MAP_USERPTR) {
+                return Ok(op);
+            }
+            // Linux xe_pat.c uses xelp_pat_table on DG2. The Xe2 compressed
+            // entry has no equivalent, so never map it as uncompressed data.
+            const DG2_WRITE_BACK: u16 = 0;
+            const DG2_UNCACHED: u16 = 3;
+            let pat_index = match op.pat_index {
+                SHARED_WITH_CPU | CARD => DG2_WRITE_BACK,
+                SCANOUT => DG2_UNCACHED,
+                _ => return Err(std::io::ErrorKind::Unsupported.into()),
+            };
+            Ok(BindOp { pat_index, ..op })
+        }
+    }
+
     /// Cached, for memory only the card works on.
     pub const CARD: u16 = 0;
     /// Cached with Xe2 FlatCCS compression (`XE2_PAT(0, 1, 0, 0, 3, 0)`), for compressed VRAM.
@@ -442,6 +474,36 @@ mod tests {
         let op = bind_for(&request(0x1_4000_0000, 0, 0x1000), &backing).unwrap();
         assert_eq!(op.pat_index, pat::SHARED_WITH_CPU);
         assert!(pat::coherent(op.pat_index));
+    }
+
+    #[test]
+    fn dg2_uses_its_own_pat_for_maps_only() {
+        let dg2 = pat::Table::for_device(0x56A5);
+        assert_eq!(pat::Table::for_device(0x56A0), dg2);
+        let xe2 = pat::Table::for_device(0xE20B);
+        let map = request(0x1_4000_0000, 0, HOST_PAGE);
+        let pages = Backing::HostPages { address: 0x7F00_0000_0000, size: HOST_PAGE };
+        let userptr = bind_for(&map, &pages).unwrap();
+        assert_eq!(dg2.encode(userptr).unwrap(), BindOp { pat_index: 0, ..userptr });
+        assert_eq!(xe2.encode(userptr).unwrap(), userptr);
+        let buffer = |usage, cpu_caching| {
+            let backing = Backing::Buffer { handle: 9, size: HOST_PAGE, page: HOST_PAGE, usage, cpu_caching };
+            bind_for(&map, &backing).unwrap()
+        };
+        for (usage, caching, pat_index) in [
+            (BufferUse::HostFilled, abi::CPU_CACHING_WRITE_BACK, 0),
+            (BufferUse::Card, abi::CPU_CACHING_WRITE_COMBINED, 0),
+            (BufferUse::Scanout, abi::CPU_CACHING_WRITE_COMBINED, 3),
+        ] {
+            let op = buffer(usage, caching);
+            assert_eq!(dg2.encode(op).unwrap(), BindOp { pat_index, ..op });
+            assert_eq!(xe2.encode(op).unwrap(), op);
+        }
+        let compressed = buffer(BufferUse::CompressedCard, abi::CPU_CACHING_WRITE_COMBINED);
+        assert_eq!(dg2.encode(compressed).unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(xe2.encode(compressed).unwrap(), compressed);
+        let unmap = BindOp { op: abi::BIND_UNMAP, ..compressed };
+        assert_eq!(dg2.encode(unmap).unwrap(), unmap);
     }
 
     #[test]

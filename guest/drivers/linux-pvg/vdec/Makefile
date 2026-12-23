@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Builds kosm_drv_video.so (Linux VA-API zero-copy VideoToolbox driver) and
+# Builds kosm_drv_video.so (Linux VA-API VideoToolbox driver) and
 # kosm_vdec_cli (standalone bitstream test client).
 #
 # On Fedora/Linux with libva-devel:
@@ -24,7 +24,8 @@ else
   HAVE_LIBVA := $(shell pkg-config --exists libva 2>/dev/null && echo 1 || echo 0)
   ifeq ($(HAVE_LIBVA),1)
     USE_STUB_VA ?= 0
-    VA_CFLAGS   := $(shell pkg-config --cflags libva)
+    # ../uapi names drm.h as programs do: the kernel headers' own.
+    VA_CFLAGS   := $(shell pkg-config --cflags libva) -I/usr/include/drm
   else
     USE_STUB_VA ?= 1
   endif
@@ -36,14 +37,19 @@ endif
 
 all: kosm_drv_video.so kosm_vdec_cli
 
-kosm_drv_video.so: kosm_drv_video.c kosm_vdec_proto.h kosm_vdec_bitstream.h kosm_vdec_io.h kosm_vdec_surface.h va_compat.h
+kosm_drv_video.so: kosm_drv_video.c kosm_vdec_proto.h kosm_vdec_bitstream.h kosm_vdec_slice.h kosm_vdec_av1.h kosm_vdec_gpu.h kosm_vdec_io.h kosm_vdec_picture.h kosm_vdec_surface.h va_compat.h
 	$(CC) $(CFLAGS_BASE) $(VA_CFLAGS) $(LDFLAGS_SO) kosm_drv_video.c -o $@
 
 kosm_vdec_cli: kosm_vdec_cli.c kosm_vdec_proto.h
 	$(CC) $(CFLAGS_BASE) kosm_vdec_cli.c -o $@
 
-check: all
-	./kosm_vdec_cli --help 2>/dev/null || true
+# The stream's slices and parameter sets, with no VM and no decoder.
+kosm_vdec_test: kosm_vdec_test.c kosm_vdec_test_av1.h kosm_vdec_test_host.h kosm_drv_video.so
+	$(CC) $(CFLAGS_BASE) $(VA_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+		kosm_vdec_test.c -o $@ -pthread
+
+check: all kosm_vdec_test
+	./kosm_vdec_test
 
 install: all
 	install -d $(DESTDIR)$(LIBVA_DRIVERS_PATH)
@@ -52,6 +58,7 @@ install: all
 	install -m 0755 kosm_vdec_cli $(DESTDIR)$(PREFIX)/bin/kosm_vdec_cli
 
 clean:
-	rm -f kosm_drv_video.so kosm_vdec_cli
+	rm -f kosm_drv_video.so kosm_vdec_cli kosm_vdec_test
+	rm -rf kosm_vdec_test.dSYM
 
 .PHONY: all check install clean

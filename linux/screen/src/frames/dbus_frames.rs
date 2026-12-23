@@ -4,6 +4,7 @@ use super::display_surface::{PIXMAN_A8R8G8B8, PIXMAN_X8R8G8B8, Surface};
 use super::guest_cursor::CursorPicture;
 use super::{CpuFrame, CursorUpdate, FrameSource, SlotFrame};
 use guesthouse_app_core::monitor::LONGEST_LINE;
+use guesthouse_app_core::own_socket::{self, Full};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_frame_socket::{Colour, Descriptor, Format};
 use rustix::net::{
@@ -333,7 +334,7 @@ fn attach_and_run(
     wake: Option<calloop::ping::Ping>,
     allow_dmabuf: bool,
 ) -> io::Result<()> {
-    let stream = UnixStream::connect(monitor)?;
+    let (stream, _) = own_socket::connect(monitor, Full::Wait)?;
     stream.set_read_timeout(Some(ANSWER_TIME))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     read_capped_line(&mut reader, LONGEST_LINE)?;

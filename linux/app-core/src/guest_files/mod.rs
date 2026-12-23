@@ -2,10 +2,10 @@
 //! of it.
 //!
 //! A helper in the guest user's session does the guest's half, as only a program there can start a
-//! drag or see one. It listens on a port of its own that QEMU forwards from loopback, and takes one
-//! connection per request, mutually authenticated with the per-start helper key before sending a line.
-//! request carries any. Files go straight from where they are to where they are wanted, so there is
-//! no folder both sides share, and no limit on a file's size.
+//! drag or see one. It listens on a port of its own that QEMU forwards from loopback. Each request is a
+//! connection of its own, on which the two ends first show each other the key the helper's start gave.
+//! Files go straight from where they are to where they are wanted, so there is no folder both sides
+//! share, and no limit on a file's size.
 
 mod fetching;
 mod names;
@@ -17,7 +17,7 @@ pub use fetching::{Entry, fetch};
 pub use sending::{DroppedFile, dropped_files, send};
 
 use crate::guest_end::GuestEnd;
-use crate::helper_key::{HelperKey, prove};
+use crate::helper_key::{self, HelperKey};
 use crate::text::{base64_decode, base64_encode};
 use guesthouse_basics::capped_line::read_capped_line;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -94,7 +94,8 @@ pub enum Until {
 #[derive(Clone)]
 pub struct Helper {
     end: GuestEnd,
-    key: HelperKey,
+    /// Where the key of its last start is kept, which a later start changes.
+    kept_key: HelperKey,
 }
 
 fn refused(answer: &str) -> io::Error {
@@ -102,20 +103,28 @@ fn refused(answer: &str) -> io::Error {
 }
 
 impl Helper {
-    pub fn new(end: GuestEnd, key: HelperKey) -> Self {
-        Self { end, key }
+    pub fn new(end: GuestEnd, kept_key: HelperKey) -> Self {
+        Self { end, kept_key }
     }
 
-    /// Sends a request after mutual authentication with the helper's latest start key.
+    /// A connection to the helper with nothing asked yet. The caller knows by then that it is the
+    /// helper, and the helper that it is the app.
+    fn meet(&self) -> io::Result<TcpStream> {
+        let Some(key) = self.kept_key.read() else {
+            return Err(io::Error::new(ErrorKind::NotFound, "no start of the files helper gave a key"));
+        };
+        let mut met = self.end.connect(CONNECT)?;
+        met.set_write_timeout(Some(PATIENCE))?;
+        met.set_read_timeout(Some(SOON))?;
+        helper_key::prove(&mut met, &key, None).map(|()| met)
+    }
+
+    /// Sends one request. What comes back is read by the caller, each part of it within `patience`.
     fn ask(&self, request: &str, patience: Duration) -> io::Result<TcpStream> {
-        let key = self.key.read().ok_or(ErrorKind::NotFound)?;
-        let mut stream = self.end.connect(CONNECT)?;
-        stream.set_read_timeout(Some(SOON))?;
-        stream.set_write_timeout(Some(PATIENCE))?;
-        prove(&mut stream, &key, None)?;
-        stream.set_read_timeout(Some(patience))?;
-        writeln!(stream, "{request}")?;
-        Ok(stream)
+        let mut asked = self.meet()?;
+        asked.set_read_timeout(Some(patience))?;
+        asked.write_all(format!("{request}\n").as_bytes())?;
+        Ok(asked)
     }
 
     fn answer(stream: impl Read) -> io::Result<String> {

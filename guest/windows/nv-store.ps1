@@ -7,7 +7,11 @@
 # for the next boot, when Windows makes it before anything loads. A copy that fails or doesn't check
 # out is removed, and the driver there stays as it was.
 #
-# Usage: nv-store.ps1 [-Version VERSION] [-Source FOLDER] [-Status FILE]
+# With -NoQueue nothing is ever left for the next boot, for a Windows on a drive of the PC, whose next
+# boot may be the PC's own: a refused rename then only says so, and the checked copy stays beside the
+# folder for the next start in the VM. Such a Windows has no store before its first start there.
+#
+# Usage: nv-store.ps1 [-Version VERSION] [-Source FOLDER] [-Status FILE] [-NoQueue]
 # Without -Version the disc's own version is the one wanted. Without -Source the disc is looked for
 # on the CD drives. The last line said, also added to the status file, is one of these:
 #   store current VERSION [restart]    the folder has that version, as the disc has it
@@ -20,7 +24,8 @@ param(
     [string]$Source = '',
     [string]$Status = '',
     [string]$StoreRoot = 'C:\Windows\System32\HostDriverStore\FileRepository',
-    [string]$StoreFolder = 'nv_dispi.inf_amd64_gpupv'
+    [string]$StoreFolder = 'nv_dispi.inf_amd64_gpupv',
+    [switch]$NoQueue
 )
 $DiscFolder = 'nvidia'
 $InfName = 'nv_dispi.inf'
@@ -175,7 +180,7 @@ function Add-Pending($store, $new, $old) {
     $key.Close()
 }
 
-function Update-Store($Version, $Source, $StoreRoot, $StoreFolder) {
+function Update-Store($Version, $Source, $StoreRoot, $StoreFolder, [switch]$NoQueue) {
     $store = Join-Path $StoreRoot $StoreFolder
     $new = "$store.new"
     $old = "$store.old"
@@ -213,6 +218,7 @@ function Update-Store($Version, $Source, $StoreRoot, $StoreFolder) {
         }
         Say 'store copying'
         try {
+            New-Item -ItemType Directory -Force -Path $StoreRoot -ErrorAction Stop | Out-Null
             Copy-Item -LiteralPath $from -Destination $new -Recurse -Force -ErrorAction Stop
             # A disc's files are read-only, and the old copy has to be removable once it is replaced.
             Get-ChildItem -LiteralPath $new -Recurse -File -Force | ForEach-Object { $_.IsReadOnly = $false }
@@ -231,6 +237,7 @@ function Update-Store($Version, $Source, $StoreRoot, $StoreFolder) {
             Move-Folder $store $old
         } catch {
             # Windows refused the rename: something has a file in it open.
+            if ($NoQueue) { return "store failed: a program has the driver there open, so the new copy waits at $new" }
             try {
                 Add-Pending $store $new $old
             } catch {
@@ -260,7 +267,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         if (-not $held) {
             Say 'store failed: another run kept the store busy'
         } else {
-            try { Say (Update-Store -Version $Version -Source $Source -StoreRoot $StoreRoot -StoreFolder $StoreFolder) } catch { Say "store failed: $($_.Exception.Message)" }
+            try { Say (Update-Store -Version $Version -Source $Source -StoreRoot $StoreRoot -StoreFolder $StoreFolder -NoQueue:$NoQueue) } catch { Say "store failed: $($_.Exception.Message)" }
         }
     } finally {
         if ($held) { $lock.ReleaseMutex() }

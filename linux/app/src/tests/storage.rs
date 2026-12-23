@@ -121,6 +121,33 @@ fn a_running_machine_s_storage_is_greyed_with_the_reason() {
     assert_eq!(drives.note, "Changes apply the next time the VM starts.");
 }
 
+/// Its disk is raw, and it has all of the page. One whose disk is no file is told what that can't do.
+#[test]
+fn a_native_machine_s_storage_is_whole() {
+    use guesthouse_app_core::native_limits::{NO_GROWING, NO_SNAPSHOTS};
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    let raw = scratch.write("native/disk.raw", vec![0; 1 << 20]).display().to_string();
+    for (disk, whole) in [(raw.as_str(), true), ("/dev/null", false)] {
+        let machine = &mut app.entry_mut("w11").unwrap().machine;
+        machine.disk = disk.to_owned();
+        machine.vmm_backend = guesthouse_app_core::vmm_backend::VmmBackend::Native;
+        keep_up(&mut app);
+        run_jobs(&mut app);
+        let model = crate::view_model::build(&app);
+        let shown = area(&model, 0);
+        let disk = shown.disk.as_ref().unwrap();
+        assert_eq!((disk.can_grow, disk.why_not.as_deref()), (whole, (!whole).then_some(NO_GROWING)));
+        let snapshots = shown.snapshots.as_ref().unwrap();
+        assert!(snapshots.note.starts_with("Copies of the disk"));
+        assert_eq!((snapshots.can_take, snapshots.can_manage), (whole, whole));
+        assert_eq!(snapshots.why_not.as_deref(), (!whole).then_some(NO_SNAPSHOTS));
+        assert_eq!(snapshots.auto.as_ref().unwrap().can_change, whole);
+        let extra = shown.extra_disks.as_ref().unwrap();
+        assert!(extra.can_add && extra.why_not.is_none() && extra.note.contains("raw disks"));
+    }
+}
+
 #[test]
 fn ubuntu_has_no_disc_drives_extra_disks_or_snapshots_as_in_the_gtk_app() {
     let scratch = Scratch::new();

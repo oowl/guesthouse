@@ -146,10 +146,16 @@ function Remove-DisplayResize {
     Say 'The display helper''s task is removed'
 }
 
+# Whose clipboard program was stopped, for Start-KosmStreamClients to start again.
+$script:clipboardUsers = @()
+
 # Release open handles on \\.\Kosm* before pnputil replaces kosmstream.sys so
 # upgrades from older drivers (which can bugcheck on live collision teardown) stay clean.
 function Stop-KosmStreamClients {
     $stopped = @()
+    # Only a sign-in starts the clipboard's program (the Run key), so remember whose it was.
+    $script:clipboardUsers = @(Get-Process -Name 'guesthouse-clipboard' -IncludeUserName -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -gt 0 -and $_.UserName } | ForEach-Object { $_.UserName } | Sort-Object -Unique)
     foreach ($taskName in 'GuesthouseAgent', 'Guesthouse Clipboard Resume', 'Guesthouse Osmose') {
         $scheduled = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         if ($scheduled -and $scheduled.State -eq 'Running') {
@@ -186,7 +192,7 @@ function Start-KosmStreamClients([string[]]$StoppedTasks) {
     $hasExplorer = $null -ne (Get-Process -Name explorer -ErrorAction SilentlyContinue)
     $toStart = @('GuesthouseAgent')
     if ($hasExplorer) {
-        $toStart += 'Guesthouse Clipboard Resume', 'Guesthouse Osmose'
+        $toStart += 'Guesthouse Osmose'
     }
     foreach ($taskName in $toStart) {
         if ($StoppedTasks -and ($StoppedTasks -contains $taskName -or $taskName -eq 'GuesthouseAgent')) {
@@ -195,6 +201,32 @@ function Start-KosmStreamClients([string[]]$StoppedTasks) {
                 Start-ScheduledTask -InputObject $scheduled -ErrorAction SilentlyContinue
             }
         }
+    }
+    foreach ($user in $script:clipboardUsers) { Start-ClipboardProgram $user }
+    $script:clipboardUsers = @()
+}
+
+# Starts the clipboard's program again in the session of the person it was stopped for, with that
+# person's own limited rights, as the clipboard's own installer does. The task is gone afterwards.
+function Start-ClipboardProgram([string]$User) {
+    $program = Join-Path $env:ProgramFiles 'Guesthouse\guesthouse-clipboard.exe'
+    if (-not (Test-Path -LiteralPath $program -PathType Leaf)) { return }
+    $resume = 'Guesthouse Clipboard Resume'
+    try {
+        $action = New-ScheduledTaskAction -Execute $program
+        $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        Register-ScheduledTask -TaskName $resume -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $resume
+        for ($i = 0; $i -lt 20; $i++) {
+            if (Get-Process -Name 'guesthouse-clipboard' -IncludeUserName -ErrorAction SilentlyContinue |
+                Where-Object { $_.UserName -eq $User }) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    } catch {
+        Say "The clipboard comes back at the next sign-in: $($_.Exception.Message)"
+    } finally {
+        Unregister-ScheduledTask -TaskName $resume -Confirm:$false -ErrorAction SilentlyContinue
     }
 }
 

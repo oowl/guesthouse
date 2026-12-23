@@ -49,8 +49,9 @@ own_libraries() {
 
 # pvg-dkms: the sources in /usr/src/pvg-VERSION, as DKMS wants them.
 d=$work/dkms
-mkdir -p "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/etc/modprobe.d"
-cp -R "$in/driver" "$in/uapi" "$d/usr/src/pvg-$version/"
+mkdir -p "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/usr/lib/udev/rules.d" "$d/etc/modprobe.d"
+cp -R "$in/driver" "$in/uapi" "$in/bus" "$t/dkms/Kbuild" "$d/usr/src/pvg-$version/"
+mv "$d/usr/src/pvg-$version/bus/72-guesthouse-bus.rules" "$d/usr/lib/udev/rules.d/"
 fill "$t/dkms/dkms.conf" "" > "$d/usr/src/pvg-$version/dkms.conf"
 cp "$t/dkms/modules-load.conf" "$d/usr/lib/modules-load.d/pvg.conf"
 cp "$t/dkms/modprobe.conf" "$d/etc/modprobe.d/pvg.conf"
@@ -124,6 +125,19 @@ sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/l
 	"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
 	> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
+# The VA-API driver, hardware video for browsers and players. It is in this
+# package and not one of its own: it hands out video frames as dma-bufs, which
+# only the Vulkan driver built with it is sure to take in, and it asks the
+# kernel driver alone whether it may. libva looks for a driver by the card's
+# name, pvg. USE_STUB_VA=0: without libva's headers the build fails.
+va=$q/usr/lib64/dri
+make -C "$in/vdec" clean
+make -C "$in/vdec" USE_STUB_VA=0 kosm_drv_video.so
+nm -D --defined-only "$in/vdec/kosm_drv_video.so" | grep -q ' __vaDriverInit_1_' ||
+	{ echo "vm-rpms: kosm_drv_video.so has no entry for libva"; exit 1; }
+mkdir -p "$va"
+install -m 755 "$in/vdec/kosm_drv_video.so" "$va/"
+ln -s kosm_drv_video.so "$va/pvg_drv_video.so"
 # Kosmodrom's window in the app menu, guesthouse-kosm-panel, which vm-panel.sh
 # built for this system (or PVG_KOSM_PANEL handed in), with its root helper,
 # polkit action, desktop entry and icon.
@@ -273,7 +287,7 @@ spec() {
 			echo "%global __requires_exclude ^($ours)"
 			;;
 		kosm-mesa)
-			echo '%global __provides_exclude_from ^/opt/kosm-mesa/.*$'
+			echo '%global __provides_exclude_from ^(/opt/kosm-mesa|/usr/lib64/dri)/.*$'
 			echo '%global __requires_exclude_from ^/opt/kosm-mesa/x86_64/.*$'
 			echo "%global __requires_exclude ^($kosm_ours)"
 			;;

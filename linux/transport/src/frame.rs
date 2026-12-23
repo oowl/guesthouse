@@ -13,6 +13,18 @@ const EVENT_CHANNEL_OPENED: u16 = 0xF001;
 const EVENT_CHANNEL_CLOSED: u16 = 0xF002;
 const EVENT_RESET: u16 = 0xF003;
 
+/// A flag of [`FrameKind::ChannelOpened`] and [`FrameKind::Reset`] from a peer that restarts its
+/// guest without connecting anew, and so has to know when nothing here can reach guest memory any
+/// more. With an open it asks whether resets are answered ([`EVENT_ANSWERS_RESETS`]), and with a
+/// reset, whose transaction then is a number of the peer's, for the answer ([`EVENT_AT_REST`]).
+/// QEMU sets it on neither and gets neither event. A daemon that doesn't know it says nothing.
+pub const FLAG_ANSWER_RESETS: u16 = 0x200;
+/// From the daemon, on the channel that opened with [`FLAG_ANSWER_RESETS`]: it knows the flag.
+pub const EVENT_ANSWERS_RESETS: u16 = 0xF014;
+/// From the daemon, on the channel of a reset with [`FLAG_ANSWER_RESETS`] and with its transaction:
+/// the card has finished all the guest gave it before, and no guest page is mapped any more.
+pub const EVENT_AT_REST: u16 = 0xF015;
+
 /// What a frame carries. The first three are VMBus packet types and the rest are QEMU's own
 /// lifecycle events, numbered above the packet range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

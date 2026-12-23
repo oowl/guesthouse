@@ -122,7 +122,8 @@ BOOL umd_async_order_present(UMD_DEVICE *dev);
 BOOL umd_async_blt(UMD_DEVICE *dev);
 BOOL umd_async_wait_idle(UMD_DEVICE *dev);
 // umd_blt.c
-void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src);
+BOOL umd_blt_prepare(UMD_DEVICE *dev, UMD_RESOURCE *src, BOOL *fill_cpu);
+void umd_blt_presented(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_overlay(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT sub);
 void umd_blt_window(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_convert_primary(UMD_DEVICE *dev, UMD_RESOURCE *src);
@@ -170,5 +171,6 @@ void umd_fill_compute(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 void umd_inner_clear_failures(void);
 HRESULT umd_inner_checked(HRESULT hr, void **made);
 BOOL umd_inner_work_lost(UMD_DEVICE *dev);
+UINT umd_inner_draws_left_out(void);
 
 #endif

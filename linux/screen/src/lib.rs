@@ -9,6 +9,7 @@ pub mod bus;
 pub mod frames;
 pub mod gpu_reset;
 pub mod icons;
+pub mod preview_picture;
 pub mod probe;
 pub mod screen_id;
 pub mod session;

@@ -201,7 +201,10 @@ impl Agent {
             return false;
         };
         let mut words = started.lines().map(str::to_owned);
-        let Some(host) = words.next() else { return false };
+        // A signed agent runs its bundle's own, whatever a file names.
+        let named = words.next().map(PathBuf::from);
+        let own = if self.shared.config.signed { self.shared.config.pvg_host.clone() } else { named };
+        let Some(host) = own else { return false };
         let args: Vec<String> = words.collect();
         let socket = args.iter().position(|arg| arg == "--socket").and_then(|at| args.get(at + 1));
         let Some(keeper) = socket.map(|socket| Path::new(socket).with_extension(KEEPER_EXTENSION)) else {
@@ -316,6 +319,12 @@ impl Agent {
             agent.host_ended(&id, run, &dir);
         });
     }
+}
+
+/// The program of the graphics process started in `run_dir`, if it is still there.
+pub(super) fn started_program(run_dir: &Path) -> Option<String> {
+    let started = fs::read_to_string(run_dir.join(HOST_ARGS_FILE)).ok()?;
+    started.lines().next().filter(|program| Path::new(program).is_file()).map(str::to_owned)
 }
 
 /// Gives a process that should be leaving a moment, then asks, then kills.

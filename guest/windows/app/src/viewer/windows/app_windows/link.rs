@@ -4,7 +4,7 @@ use super::form::{begin_invoke, desktop_line};
 use super::json::{Value, num, parse_object, text};
 use super::native::*;
 use super::state::*;
-use crate::viewer::{proof, proof_holds};
+use crate::viewer::answer_to_caller;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -724,8 +724,9 @@ impl Lines {
     }
 }
 
-/// The helper's end of a connection it took, as helper-proof.cs answered: what the caller said after
-/// its proof, once each end has shown the other it has the key; None otherwise.
+/// Shows the caller that this has the key and has it show the same, by the proof in [`crate::viewer`]:
+/// the words after the caller's proof, or None for a caller that hasn't the key, which gets no answer.
+/// `mine` is this connection's nonce.
 pub fn answer_caller(
     stream: &mut TcpStream,
     lines: &mut Lines,
@@ -734,15 +735,9 @@ pub fn answer_caller(
 ) -> Option<Vec<String>> {
     stream.write_all(format!("{mine}\n").as_bytes()).ok()?;
     let line = lines.read_line(PROOF_MAX_BYTES, Some(Duration::from_millis(PROOF_WAIT_MS)))?;
-    let words: Vec<&str> = line.split(' ').collect();
-    if words.len() < 2
-        || words[0].encode_utf16().count() != 32
-        || !proof_holds(key, &format!("caller {mine} {}", words[0]), words[1])
-    {
-        return None;
-    }
-    stream.write_all(format!("{}\n", proof(key, &format!("helper {} {mine}", words[0]))).as_bytes()).ok()?;
-    Some(words[2..].iter().map(|word| (*word).to_owned()).collect())
+    let (answer, more) = answer_to_caller(key, mine, &line)?;
+    stream.write_all(format!("{answer}\n").as_bytes()).ok()?;
+    Some(more)
 }
 
 fn serve(shared: &Arc<Shared>, client: TcpStream, from: SocketAddr) {

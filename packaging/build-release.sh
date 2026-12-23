@@ -84,8 +84,11 @@ OPENSSH_URL=${OPENSSH_URL:-https://github.com/PowerShell/Win32-OpenSSH/releases/
 OPENSSH_SHA256=788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9
 # Where the app looks for it in the program folder, in app-core's paths.rs.
 OPENSSH_FILE=openssh/OpenSSH-Win64.msi
-# Pinned virtio-win ISO URL for byte-range fetching individual Windows guest drivers.
-VIRTIO_WIN_URL=${VIRTIO_WIN_URL:-https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso}
+# The virtio-win release whose ISO the Windows drivers below come from, and where Fedora keeps it. The places in
+# the ISO are this release's, so VIRTIO_WIN_URL can only name another copy of the same one.
+VIRTIO_WIN_RELEASE=0.1.302-1
+VIRTIO_WIN_ARCHIVE=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio
+: "${VIRTIO_WIN_URL:=$VIRTIO_WIN_ARCHIVE/virtio-win-$VIRTIO_WIN_RELEASE/virtio-win-${VIRTIO_WIN_RELEASE%-*}.iso}"
 # virtio-win's network (NetKVM) and disk (viostor) drivers, from NetKVM/w11/amd64/ and viostor/w11/amd64/
 # of the same ISO. A Windows machine moves its network card and its disk to virtio once Windows has them,
 # as both are much faster than the e1000e and the NVMe that QEMU imitates.
@@ -553,7 +556,9 @@ stage_app() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
     # shellcheck disable=SC2046 # empty, or the flag and its value
     (cd "$REPO" && cargo build --release --locked -p guesthouse-app-core \
-        -p guesthouse-clock-helper -p guesthouse-daemon $(daemon_features))
+        -p guesthouse-clock-helper -p guesthouse-daemon \
+        -p guesthouse-vmm -p guesthouse-kosm-bus-host -p guesthouse-virgl-worker \
+        $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
     ! grep -q -a GUESTHOUSE_INTEL_LAB_FAKE_CARD "$target_folder/release/guesthouse-daemon" ||
@@ -561,9 +566,12 @@ stage_app() {
     mkdir -p "$OUT/stage"
     stage_intel_probe
     for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm guesthouse-partitions \
-        guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper; do
+        guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper \
+        guesthouse-vmm guesthouse-kosm-helper guesthouse-virgl-worker; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
+    # guesthouse-kosm-helper looks for it beside itself.
+    sh "$REPO/mac/fsd/build.sh" --out "$OUT/stage/guesthouse-fsd" || die "the shared folders' file service didn't build."
     if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then
         [ -f "$GUESTHOUSE_MCP_DIR/ruxn-mcp" ] || die "GUESTHOUSE_MCP_DIR has no ruxn-mcp binary: $GUESTHOUSE_MCP_DIR"
         cp "$GUESTHOUSE_MCP_DIR/ruxn-mcp" "$OUT/stage/ruxn-mcp"
@@ -749,40 +757,37 @@ fetch_openssh() {
     say "OpenSSH for Windows is $OUT/stage/$OPENSSH_FILE"
 }
 
-# The same for virtio-win's drivers: FOLDER, its pinned files, what they are, and what a build without them
-# does instead. A build without them still works.
+# BYTES of virtio-win's ISO from OFFSET on, as FILE.
+fetch_iso_part() {
+    curl -fsSL --max-filesize "$2" -r "$1-$(($1 + $2 - 1))" -o "$3" "$VIRTIO_WIN_URL"
+}
+
+# Puts drivers from virtio-win's ISO in FOLDER of the stage. PINNED has a line for each file, its name, where
+# in the ISO it starts, its size and its SHA-256, so that half a megabyte is downloaded and not the whole
+# ISO, and it is kept for the next build. It's all of them or none: a build that can't get one says that
+# WHAT is missing and what happens INSTEAD, and still works.
 fetch_from_virtio_win() {
-    dest_dir="$OUT/stage/$1"
-    cache_dir="$OUT/downloads/$1"
-    entries=$2
-    label=$3
-    fallback_note=$4
-    rm -rf "${dest_dir:?}"
-    mkdir -p "$cache_dir"
-    for entry in $entries; do
-        IFS=: read -r fname byte_off byte_len expected_sha <<EOF
-$entry
-EOF
-        cached="$cache_dir/$fname"
-        if has_sha256 "$cached" "$expected_sha"; then
-            continue
-        fi
-        rm -f "$cached" "$cached.tmp"
-        range_end=$((byte_off + byte_len - 1))
-        if ! curl -fsSL --max-filesize "$byte_len" -r "${byte_off}-${range_end}" -o "$cached.tmp" "$VIRTIO_WIN_URL"; then
-            rm -f "$cached.tmp"
-            say "$label unavailable; $fallback_note"
+    folder=$1 pinned=$2 what=$3 instead=$4
+    downloads=$OUT/downloads/$folder
+    rm -rf "$OUT/stage/${folder:?}"
+    mkdir -p "$downloads"
+    for file in $pinned; do
+        name=${file%%:*}
+        sha256=${file##*:}
+        place=${file#*:}
+        place=${place%:*}
+        has_sha256 "$downloads/$name" "$sha256" && continue
+        if ! fetch_iso_part "${place%:*}" "${place#*:}" "$downloads/$name.part"; then
+            rm -f "$downloads/$name.part"
+            say "$what unavailable; $instead"
             return 0
         fi
-        mv "$cached.tmp" "$cached"
-        has_sha256 "$cached" "$expected_sha" || die "SHA-256 mismatch for $fname from $VIRTIO_WIN_URL"
+        mv -f "$downloads/$name.part" "$downloads/$name"
+        has_sha256 "$downloads/$name" "$sha256" || die "SHA-256 mismatch for $name from $VIRTIO_WIN_URL"
     done
-    mkdir -p "$dest_dir"
-    for entry in $entries; do
-        fname=${entry%%:*}
-        cp "$cache_dir/$fname" "$dest_dir/"
-    done
-    say "staged $label in $dest_dir"
+    mkdir -p "$OUT/stage/$folder"
+    for file in $pinned; do cp "$downloads/${file%%:*}" "$OUT/stage/$folder/"; done
+    say "staged $what in $OUT/stage/$folder"
 }
 
 release_parts() {

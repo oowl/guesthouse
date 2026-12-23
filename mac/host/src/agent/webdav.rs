@@ -3,7 +3,7 @@
 //! Each guest connection reaches the socket by name, so replacing a server
 //! needs neither a QEMU restart nor a new drive mapping.
 
-use super::lock;
+use super::{PID_FILE, lock};
 use crate::launch::{self, Launch, ShareWay, WEBDAV_SOCKET};
 use crate::process::{self, Pid};
 use std::fs;
@@ -39,6 +39,7 @@ pub(super) fn named(dir: &Path) -> Option<Pid> {
 
 /// The server survives an agent restart in its own process group. Its PID
 /// and start time let the next agent stop it when the adopted QEMU exits.
+/// With no agent left it ends with the VMM by itself.
 pub(super) fn stop_leftover(dir: &Path) {
     if let Some(pid) = named(dir) {
         process::terminate(&pid);
@@ -98,7 +99,7 @@ pub(super) fn start(launch: &Launch) -> Result<Option<Server>, String> {
         .map_err(|error| format!("cannot write {LOG}: {error}"))?;
     let mut command = crate::environment::Child::Tool.command(program);
     command
-        .args(["--socket", WEBDAV_SOCKET])
+        .args(["--socket", WEBDAV_SOCKET, "--vmm-pid-file", PID_FILE])
         .envs(launch::share_env(share, key, &dir))
         .current_dir(&dir)
         .stdin(Stdio::null())

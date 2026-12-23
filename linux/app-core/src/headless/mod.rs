@@ -4,14 +4,16 @@
 mod app;
 mod apps_page;
 mod args;
+mod backend;
 mod change;
 mod copies;
 mod disks;
+mod drive;
 mod host_ram;
 mod idle;
 mod make;
 mod mcp_forwarded;
-mod mcp_frames;
+pub(crate) mod mcp_frames;
 mod mcp_guest;
 mod mcp_pair;
 mod mcp_pointer;
@@ -131,9 +133,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              [--remote-desktop on|off] [--ssh on|off]
                              [--set-up-for RECIPE [--yes]] [--lean on|off]
                              [--skip-scanning on|off] [--windows-server-index INDEX]
+                             [--backend native|qemu]
                              --windows-server-index opts into experimental GPU-PV for a specific
                              x64 Windows Server 2025 Desktop Experience image (Standard or Datacenter).
                              Use media that installs without a product key. GPU support is unverified.
+                             --backend native has guesthouse-vmm run it, with a raw disk, and not QEMU.
+                             It is experimental. Windows installs on QEMU and moves by itself at the end.
+                             It runs no Ubuntu machines yet
   new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]
@@ -159,8 +165,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
                              dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, allow-mcp, virtio-net, on-close, pause-on-sleep,
-                             idle-action, idle-minutes
+                             throwaway, vendor-id, allow-mcp, virtio-net, virtio-disk, backend,
+                             on-close, pause-on-sleep, idle-action, idle-minutes, system-drive
                              ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
@@ -169,11 +175,21 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              the machine when its window or the app closes: default, keep, pause or
                              shutdown. pause-on-sleep on pauses it while this PC sleeps, if the app
                              is open. idle-action is what happens to a Windows machine nobody has
-                             used for idle-minutes (5 to 1440): off, pause or shutdown
+                             used for idle-minutes (5 to 1440): off, pause or shutdown. system-drive
+                             has a Windows machine that is off start from a whole drive of this PC,
+                             by its name in /dev/disk/by-id or a path to it, or none for its image
+                             virtio-disk off has a Windows machine's next start move its disk from
+                             virtio to NVMe, which a change of its backend needs
+                             backend is native or qemu: the machine's disks are written again in the
+                             format that one takes, and the ones there are stay
+  old-disk MACHINE [go-back|forget] [--yes]
+                             what a machine keeps from before its last change of backend: say it, go
+                             back to it, or forget it. Its disks stay, for you to delete
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]
-                             extra virtual disks (qcow2) of a machine that is off
+                             extra virtual disks of a machine that is off, qcow2 ones on QEMU and
+                             raw ones on the native backend
 
   setup [--driver PATH] [--card PCI]
                              the first-run setup for GPU machines
@@ -263,6 +279,9 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::DeleteSnapshot { name, snapshot, yes } => {
             snapshots::delete(context, &find(context, name)?, snapshot, yes, out)?
         }
+        Command::OldDisk { name, change, yes } => {
+            backend::old(context, &find(context, name)?, change, yes, out)?
+        }
         Command::Duplicate { name, copy, throwaway, delete, wait } => {
             let source = find(context, name)?;
             copies::duplicate(context, &source, copies::Copy { name: copy, throwaway, delete }, wait, out)?
@@ -296,8 +315,9 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
     crate::duplicate::sweep_abandoned(context);
     let gone = crate::throwaway::delete_finished(context);
     if !json {
-        for id in gone {
-            writeln!(out, "{id} had run and stopped, and was deleted, as it was made to be.")?;
+        for gone in gone {
+            writeln!(out, "{} had run and stopped, and was deleted, as it was made to be.", gone.id)?;
+            gone.left.map_or(Ok(()), |left| writeln!(out, "{left}"))?;
         }
     }
     let (machines, unreadable) = load_all(context);

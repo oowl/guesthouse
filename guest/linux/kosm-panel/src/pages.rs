@@ -234,12 +234,17 @@ fn x86(panel: &Panel, p: &Palette, parts: &mut Parts, cx: &mut Context<Panel>) {
         );
     }
     if seen.rule == Rule::Own {
-        notes.push(format!(
-            "{} is a file of its own, not kosm-mesa's; it is left as it is. To have the rule, add \
-             \"Env\": \"VK_DRIVER_FILES={}\" to its Config.",
-            fex::CONFIG,
-            fex::ICD
-        ));
+        if seen.x86_driver {
+            notes.push(format!(
+                "{} is a file of its own, not kosm-mesa's; it is left as it is. To have the rule, add \
+                 \"Env\": \"VK_DRIVER_FILES={}\" to its Config.",
+                fex::CONFIG,
+                fex::ICD
+            ));
+        } else {
+            notes
+                .push(format!("{} is a file of its own, not kosm-mesa's; it is left as it is.", fex::CONFIG));
+        }
     }
     if !notes.is_empty() {
         parts.push(notice_banner(NoticeKind::Info, None, &notes.join(" "), p));

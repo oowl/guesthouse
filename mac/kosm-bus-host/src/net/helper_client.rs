@@ -4,7 +4,7 @@
 //!
 //! Performs zero `smoltcp` initialization, zero `AF_INET`/`AF_INET6` sockets, and zero
 //! `/etc/resolv.conf` reads; once `HELLO` completes, the VMM can enter raw `(deny default)`
-//! Seatbelt while continuing to kick doorbell pipes, receive coalesced MSI-X vectors over
+//! Seatbelt while continuing to kick doorbells, receive coalesced MSI-X vectors over
 //! `irq_pipe`, and send `RESET` / `PING` RPCs over the pre-connected Unix socket.
 
 use super::helper_proto::{
@@ -12,7 +12,8 @@ use super::helper_proto::{
     reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe,
 };
 use crate::HostCallbacks;
-use crate::shm::{Kqueue, PipePair, set_cloexec, set_nonblock, verify_peer_uid};
+use crate::os_poll::Poller;
+use crate::shm::{PipePair, set_cloexec, set_nonblock, verify_peer_uid};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE,
 };
@@ -221,7 +222,7 @@ impl NetHelperClient {
     }
 }
 
-/// Spawns the single quiescent `"kosm-net-irq"` thread blocking in `kevent` on `irq_rd` and
+/// Spawns the single quiescent `"kosm-net-irq"` thread waiting on `irq_rd` and
 /// `stop_pipe`, coalescing 1-byte vector ticks and invoking `callbacks.raise_msix(vec)` only
 /// for valid Kosm-Net RX/TX MSI-X vectors.
 pub(super) fn spawn_irq_thread(
@@ -230,10 +231,21 @@ pub(super) fn spawn_irq_thread(
     num_queues: u16,
     callbacks: Arc<HostCallbacks>,
 ) -> io::Result<JoinHandle<()>> {
+    let run = prepare_irq_loop(irq_rd, stop_pipe, num_queues, callbacks)?;
+    thread::Builder::new().name("kosm-net-irq".to_owned()).spawn(run)
+}
+
+/// Prepare the poller before the VMM enters its sandbox.
+pub(super) fn prepare_irq_loop(
+    irq_rd: OwnedFd,
+    stop_pipe: Arc<PipePair>,
+    num_queues: u16,
+    callbacks: Arc<HostCallbacks>,
+) -> io::Result<impl FnOnce() + Send + 'static> {
     set_cloexec(irq_rd.as_raw_fd())?;
     set_nonblock(irq_rd.as_raw_fd())?;
 
-    let kq = Kqueue::new()?;
+    let kq = Poller::new()?;
     kq.add_read(stop_pipe.read_fd(), TAG_IRQ_STOP)?;
     kq.add_read(irq_rd.as_raw_fd(), TAG_IRQ_PIPE)?;
 
@@ -241,15 +253,14 @@ pub(super) fn spawn_irq_thread(
     let tx_base = u32::from(KOSM_BUS_MSIX_NET_TX_BASE);
     let nq = u32::from(num_queues);
 
-    thread::Builder::new().name("kosm-net-irq".to_owned()).spawn(move || {
-        // SAFETY: zeroed `kevent` output slots are valid for `kevent`.
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
+    Ok(move || {
+        let mut events = [crate::os_poll::Event::default(); 4];
         let mut buf = [0u8; 64];
 
-        while let Ok(n) = kq.wait(&mut events) {
+        while let Ok(n) = kq.wait(&mut events, None) {
             let mut should_stop = false;
             for ev in &events[..n] {
-                match ev.udata as usize {
+                match ev.tag {
                     TAG_IRQ_STOP => {
                         stop_pipe.drain();
                         should_stop = true;
@@ -331,20 +342,20 @@ mod tests {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ctrl.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as libc::socklen_t;
+        msg.msg_controllen = cmsg_space as _;
         // SAFETY: writing `SCM_RIGHTS` control message and invoking `sendmsg`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = cmsg_len;
+            (*cmsg).cmsg_len = cmsg_len as _;
             std::ptr::copy_nonoverlapping(
                 fds.as_ptr().cast::<u8>(),
                 libc::CMSG_DATA(cmsg),
                 fd_bytes as usize,
             );
-            let n = libc::sendmsg(sock_fd, &msg, 0);
+            let n = libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS);
             if n == payload.len() as isize { Ok(()) } else { Err(io::Error::last_os_error()) }
         }
     }

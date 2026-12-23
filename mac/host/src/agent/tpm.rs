@@ -97,7 +97,9 @@ impl Agent {
             socket: None,
             leaves: vec![run_dir.join(security::TPM_SOCKET)],
             in_run_dir: true,
-            own_group: false,
+            // launchd ends what is left in the agent's group when the agent ends, and the machine
+            // would run on without its TPM.
+            own_group: true,
             grace: Grace::TERM,
             ends: Ends::Collected,
             slot: None,
@@ -145,6 +147,24 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swtpm_is_not_in_the_agents_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(crate::agent::pause::tests::config(dir.path().join("Machines")));
+        let run_dir = dir.path().join("Run/m");
+        fs::create_dir_all(&run_dir).unwrap();
+        let swtpm = Helper {
+            program: Arc::new(|| Some("/bin/sleep".into())),
+            args: vec!["30".into()],
+            ..agent.swtpm(&run_dir)
+        };
+        let pid = agent.start_helper(&swtpm).unwrap().pid;
+        // SAFETY: getpgid only looks a process up.
+        let group = unsafe { libc::getpgid(pid) };
+        agent.stop_tpm(&run_dir);
+        assert_eq!(group, pid);
+    }
 
     #[test]
     fn swtpm_jail_argv_assembly_matches_helper_contract_and_signed_fails_closed() {

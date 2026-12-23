@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Shared macOS Kosm-Bus v1.0 host core (`staticlib` + `rlib`).
+//! Shared macOS and Linux Kosm-Bus v1.0 host core (`staticlib` + `rlib`).
 //!
 //! Usable identically from QEMU (`hw/misc/kosm-bus.c`) via the C FFI in
 //! `include/kosm_bus_host.h` and natively from `guesthouse-vmm` in Rust.
@@ -8,35 +8,41 @@
 
 pub mod ffi;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod audio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod fs;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod input;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod mmio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod os_fd;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod os_poll;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod shm;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stream;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod usb;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod vdec_bridge;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod worker;
 
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Mutex;
 
 use guesthouse_kosm_bus_proto::{
@@ -44,7 +50,7 @@ use guesthouse_kosm_bus_proto::{
     KOSM_NET_DEFAULT_QUEUES,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_NUM_QUEUES, KOSM_BUS_BAR4_ADMIN_OFFSET, KOSM_BUS_BAR4_ADMIN_SIZE, KOSM_BUS_BAR4_AUDIO_OFFSET,
     KOSM_BUS_BAR4_AUDIO_SIZE, KOSM_BUS_BAR4_FS_OFFSET, KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_BAR4_INPUT_OFFSET,
@@ -56,30 +62,34 @@ use guesthouse_kosm_bus_proto::{
     doorbell_offset,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::audio::AudioService;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::fs::FsService;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::input::InputService;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::mmio::{MmioServices, MmioState, MmioWriteAction};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::net::NetService;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::shm::{ShmRegion, c_path};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::stream::StreamService;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use audio::helper::{AudioHelperConfig, AudioHelperServer, AudioHelperStop, BoundAudioHelper};
-#[cfg(target_os = "macos")]
-pub use fs::supervisor::{FsdSupervisor, FsdSupervisorConfig};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use fs::supervisor::{BoundFsdSupervisor, FsdSupervisor, FsdSupervisorConfig};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use net::helper::{BoundNetHelper, NetHelperConfig, NetHelperServer, NetHelperStopHandle};
 #[cfg(target_os = "macos")]
+pub use usb::IokitUsbBackend;
+#[cfg(target_os = "linux")]
+pub use usb::UsbFsBackend;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use usb::{
-    BoundUsbHelper, IokitUsbBackend, UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig,
+    BoundUsbHelper, UsbControlReply, UsbDeviceSpeed, UsbEvent, UsbHelperClient, UsbHelperConfig,
     UsbHelperServer, UsbHelperStop, UsbHostBackend, UsbTransferReply,
 };
 
@@ -243,7 +253,7 @@ pub struct SliceInfo {
     pub slice_id: u32,
 }
 
-/// Doorbell write-end FD descriptor returned by [`KosmBusHost::doorbells`].
+/// Borrowed queue wake descriptor (Linux eventfd or macOS pipe write end) returned by [`KosmBusHost::doorbells`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DoorbellInfo {
     pub fd: c_int,
@@ -253,7 +263,7 @@ pub struct DoorbellInfo {
 }
 
 /// Host-side Kosm-Bus v1.0 PCIe hub core.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct KosmBusHost {
     mmio: Arc<Mutex<MmioState>>,
     callbacks: Arc<HostCallbacks>,
@@ -267,13 +277,13 @@ pub struct KosmBusHost {
     doorbells: Vec<DoorbellInfo>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub struct KosmBusHost {
     slices: Vec<SliceInfo>,
     doorbells: Vec<DoorbellInfo>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn validate_run_dir(run_dir: &Path) -> io::Result<()> {
     let c_p = c_path(run_dir)?;
     // SAFETY: `c_p` is NUL-terminated; O_DIRECTORY|O_NOFOLLOW rejects symlinks and non-dirs.
@@ -302,8 +312,8 @@ pub(crate) fn validate_run_dir(run_dir: &Path) -> io::Result<()> {
             format!("kosm-bus run_dir {} owned by uid {}, expected {}", run_dir.display(), st.st_uid, my_uid),
         ));
     }
-    let mode = u32::from(st.st_mode) & 0o7777;
-    if (mode & u32::from(libc::S_ISVTX)) != 0 || (mode & 0o002) != 0 {
+    let mode = st.st_mode & 0o7777;
+    if (mode & libc::S_ISVTX) != 0 || (mode & 0o002) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("kosm-bus run_dir {} has unsafe shared permissions {:04o}", run_dir.display(), mode),
@@ -319,7 +329,7 @@ pub(crate) fn validate_run_dir(run_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl KosmBusHost {
     /// Creates and starts all configured Kosm-Bus host services rooted in `cfg.run_dir`.
     pub fn create(cfg: HostConfig) -> io::Result<Self> {
@@ -329,6 +339,19 @@ impl KosmBusHost {
     /// Creates and starts all configured Kosm-Bus host services, delegating Kosm-Net and/or
     /// Kosm-Audio to out-of-process helpers over `SCM_RIGHTS` when their sockets are provided.
     pub fn create_with_helpers(
+        cfg: HostConfig,
+        net_helper_socket: Option<&Path>,
+        audio_helper_socket: Option<&Path>,
+    ) -> io::Result<Self> {
+        let host = Self::create_deferred_with_helpers(cfg, net_helper_socket, audio_helper_socket)?;
+        host.start_workers()?;
+        Ok(host)
+    }
+
+    /// Prepare all mappings, doorbells, listeners and helper handshakes without starting
+    /// any host threads. The caller can register [`Self::slices`] and [`Self::doorbells`]
+    /// and enter its sandbox before calling [`Self::start_workers`].
+    pub fn create_deferred_with_helpers(
         cfg: HostConfig,
         net_helper_socket: Option<&Path>,
         audio_helper_socket: Option<&Path>,
@@ -361,7 +384,7 @@ impl KosmBusHost {
         )));
 
         let input = if input_enabled {
-            Some(InputService::start(&cfg.run_dir, Arc::clone(&callbacks))?)
+            Some(InputService::prepare(&cfg.run_dir, Arc::clone(&callbacks))?)
         } else {
             None
         };
@@ -376,44 +399,35 @@ impl KosmBusHost {
                     let _ = guard.bump_service_epoch(KOSM_BUS_SVC_FS);
                 }
             });
-            Some(FsService::start_with_epoch_hook(
-                &cfg.run_dir,
-                fs_cfg,
-                Arc::clone(&callbacks),
-                Some(on_fs_epoch_bump),
-            )?)
+            Some(FsService::prepare(fs_cfg, Arc::clone(&callbacks), Some(on_fs_epoch_bump))?)
         } else {
             None
         };
 
         let stream = if stream_enabled {
-            Some(StreamService::start(&cfg.run_dir, Arc::clone(&callbacks))?)
+            Some(StreamService::prepare(&cfg.run_dir, Arc::clone(&callbacks))?)
         } else {
             None
         };
 
         let net = if net_enabled {
-            let net_cfg = cfg.net.unwrap_or_default();
-            let svc = match net_helper_socket {
-                Some(sock) => {
-                    NetService::start_with_helper(&cfg.run_dir, &net_cfg, sock, Arc::clone(&callbacks))?
-                }
-                None => NetService::start(&cfg.run_dir, &net_cfg, Arc::clone(&callbacks))?,
-            };
-            Some(svc)
+            Some(NetService::prepare(
+                &cfg.run_dir,
+                &cfg.net.unwrap_or_default(),
+                net_helper_socket,
+                Arc::clone(&callbacks),
+            )?)
         } else {
             None
         };
 
         let audio = if audio_enabled {
-            let audio_cfg = cfg.audio.unwrap_or_default();
-            let svc = match audio_helper_socket {
-                Some(sock) => {
-                    AudioService::start_with_helper(&cfg.run_dir, &audio_cfg, sock, Arc::clone(&callbacks))?
-                }
-                None => AudioService::start(&cfg.run_dir, &audio_cfg, Arc::clone(&callbacks))?,
-            };
-            Some(svc)
+            Some(AudioService::prepare(
+                &cfg.run_dir,
+                &cfg.audio.unwrap_or_default(),
+                audio_helper_socket,
+                Arc::clone(&callbacks),
+            )?)
         } else {
             None
         };
@@ -538,6 +552,27 @@ impl KosmBusHost {
         }
 
         Ok(Self { mmio, callbacks, input, fs, stream, net, audio, _admin_shm: admin_shm, slices, doorbells })
+    }
+
+    /// Start each prepared worker once. Repeated calls after success are harmless.
+    /// On a spawn error, drop the host to stop any workers already started.
+    pub fn start_workers(&self) -> io::Result<()> {
+        if let Some(input) = &self.input {
+            input.start_workers()?;
+        }
+        if let Some(fs) = &self.fs {
+            fs.start_workers()?;
+        }
+        if let Some(stream) = &self.stream {
+            stream.start_workers()?;
+        }
+        if let Some(net) = &self.net {
+            net.start_workers()?;
+        }
+        if let Some(audio) = &self.audio {
+            audio.start_workers()?;
+        }
+        Ok(())
     }
 
     /// Resets MMIO registers, Service Directory state, and per-service ring epochs.
@@ -666,7 +701,7 @@ impl KosmBusHost {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for KosmBusHost {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.mmio.lock() {
@@ -681,10 +716,33 @@ impl Drop for KosmBusHost {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl KosmBusHost {
     pub fn create(_cfg: HostConfig) -> io::Result<Self> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "guesthouse-kosm-bus-host is only supported on macOS"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "guesthouse-kosm-bus-host is only supported on macOS and Linux",
+        ))
+    }
+
+    pub fn create_with_helpers(
+        cfg: HostConfig,
+        _net_helper_socket: Option<&std::path::Path>,
+        _audio_helper_socket: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        Self::create(cfg)
+    }
+
+    pub fn create_deferred_with_helpers(
+        cfg: HostConfig,
+        net_helper_socket: Option<&std::path::Path>,
+        audio_helper_socket: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        Self::create_with_helpers(cfg, net_helper_socket, audio_helper_socket)
+    }
+
+    pub fn start_workers(&self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported Kosm-Bus host platform"))
     }
 
     pub fn reset(&self) {}
@@ -697,6 +755,33 @@ impl KosmBusHost {
     pub fn audio_mixer(&self, _set: bool, _level: u8, _muted: bool) -> Option<(u8, bool)> {
         None
     }
+    pub fn has_input_service(&self) -> bool {
+        false
+    }
+    pub fn input_guest_ready(&self) -> bool {
+        false
+    }
+    pub fn input_active_pointer(&self) -> u32 {
+        0
+    }
+    pub fn push_input_batch(
+        &self,
+        _events: &[guesthouse_kosm_bus_proto::KosmInputEvent],
+    ) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "kosm-input host service is not active"))
+    }
+    pub fn push_whole_input(
+        &self,
+        _events: &[guesthouse_kosm_bus_proto::KosmInputEvent],
+    ) -> io::Result<bool> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "kosm-input host service is not active"))
+    }
+    pub fn push_input_events(
+        &self,
+        _events: &[guesthouse_kosm_bus_proto::KosmInputEvent],
+    ) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "kosm-input host service is not active"))
+    }
     pub fn slices(&self) -> &[SliceInfo] {
         &self.slices
     }
@@ -705,5 +790,5 @@ impl KosmBusHost {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;

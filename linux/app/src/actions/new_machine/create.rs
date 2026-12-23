@@ -20,6 +20,7 @@ use guesthouse_app_core::settings::max_vram_gib_for;
 use guesthouse_app_core::setup::amd_driver::{read_amd_installer, unpack_amd};
 use guesthouse_app_core::setup::driver::Extraction;
 use guesthouse_app_core::setup::intel_driver::{read_intel_installer, unpack_intel};
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_app_core::{Failure, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -133,6 +134,7 @@ pub fn make(app: &mut App) {
             let entry = dialog.chosen_recipe().cloned();
             let monitor = dialog.monitor.clone();
             let lean = windows && dialog.lean;
+            let backend = dialog.on_native().then_some(VmmBackend::Native);
             let skipped = match &entry {
                 Some(entry) if windows && dialog.skip_scanning => entry.recipe.scan_exclusions.clone(),
                 _ => Vec::new(),
@@ -140,7 +142,7 @@ pub fn make(app: &mut App) {
             Box::new(move |context| {
                 let new = NewMachine { refresh_hz: monitor_hz(context, monitor.as_ref()), ..new };
                 let extras = extras(context, kind, &new, entry, card.as_ref());
-                let extras = Extras { lean, scan_exclusions: skipped, ..extras };
+                let extras = Extras { lean, scan_exclusions: skipped, backend, ..extras };
                 let made = create_with(context, &new, &extras)?;
                 let action = if made.installing { "install" } else { "start" };
                 Ok((made, Some(action)))

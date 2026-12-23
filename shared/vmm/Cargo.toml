@@ -1,0 +1,62 @@
+[package]
+name = "guesthouse-vmm"
+description = "Native Rust virtual machine monitor (Apple Hypervisor.framework on macOS, KVM on Linux)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "guesthouse_vmm"
+
+[[bin]]
+name = "guesthouse-vmm"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+guesthouse-jail = { path = "../jail" }
+guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
+guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+guesthouse-frame-socket = { path = "../../linux/frame-socket" }
+guesthouse-gpu-worker-proto = { path = "../gpu-worker-proto" }
+# The protocol's numbers, and in the tests the server itself: `guesthouse-partitions` is built on it.
+guesthouse-nbd-server = { path = "../nbd-server" }
+guesthouse-transport = { path = "../../linux/transport" }
+io-uring = "0.7"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+kvm-ioctls = "0.25"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-hvf-sys = { path = "../../mac/hvf-sys" }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "medium-ethernet",
+    "iface-max-addr-count-4",
+    "proto-ipv4",
+    "proto-ipv6",
+    "proto-dhcpv4",
+    "proto-dns",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dhcpv4",
+    "socket-dns",
+    "socket-raw",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
+
+# Single-threaded Linux Landlock confinement integration tests (libtest spawns a worker thread).
+[[test]]
+name = "sandbox_linux"
+harness = false

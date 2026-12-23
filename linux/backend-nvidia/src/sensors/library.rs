@@ -71,8 +71,22 @@ struct ProcessInfo {
 }
 
 // The layouts the API's header gives these, which a mistake here would read past.
-const _: () = assert!(mem::size_of::<UtilizationSample>() == 32);
-const _: () = assert!(mem::size_of::<ProcessInfo>() == 24);
+const _: () = {
+    use std::mem::{align_of, offset_of};
+
+    assert!(size_of::<MemoryInfo>() == 24 && align_of::<MemoryInfo>() == 8);
+    assert!(offset_of!(MemoryInfo, total) == 0 && offset_of!(MemoryInfo, free) == 8);
+    assert!(offset_of!(MemoryInfo, used) == 16);
+    assert!(size_of::<Utilization>() == 8 && align_of::<Utilization>() == 4);
+    assert!(offset_of!(Utilization, gpu) == 0 && offset_of!(Utilization, memory) == 4);
+    assert!(size_of::<UtilizationSample>() == 32 && align_of::<UtilizationSample>() == 8);
+    assert!(offset_of!(UtilizationSample, pid) == 0 && offset_of!(UtilizationSample, time_stamp) == 8);
+    assert!(offset_of!(UtilizationSample, sm) == 16 && offset_of!(UtilizationSample, memory) == 20);
+    assert!(offset_of!(UtilizationSample, encoder) == 24 && offset_of!(UtilizationSample, decoder) == 28);
+    assert!(size_of::<ProcessInfo>() == 24 && align_of::<ProcessInfo>() == 8);
+    assert!(offset_of!(ProcessInfo, pid) == 0 && offset_of!(ProcessInfo, used_memory) == 8);
+    assert!(offset_of!(ProcessInfo, gpu_instance) == 16 && offset_of!(ProcessInfo, compute_instance) == 20);
+};
 
 type Init = unsafe extern "C" fn() -> c_int;
 type HandleByBus = unsafe extern "C" fn(*const c_char, *mut Device) -> c_int;
@@ -184,7 +198,12 @@ impl Library {
     fn memory(&self) -> Option<MemoryInfo> {
         let mut info = MemoryInfo::default();
         // SAFETY: as above.
-        (unsafe { self.memory?(self.device, &mut info) } == SUCCESS).then_some(info)
+        let status = unsafe { self.memory?(self.device, &mut info) };
+        (status == SUCCESS
+            && info.total != 0
+            && info.total != VALUE_NOT_AVAILABLE
+            && info.used != VALUE_NOT_AVAILABLE)
+            .then_some(info)
     }
 }
 
@@ -272,7 +291,9 @@ impl SensorSource for Library {
             performance_state: self.word(self.performance_state),
             power_milliwatts: self.word(self.power),
             graphics_megahertz: self.word_of(self.clock, CLOCK_GRAPHICS),
-            memory_megahertz: self.word_of(self.clock, CLOCK_MEMORY),
+            memory_megahertz: self
+                .word_of(self.clock, CLOCK_MEMORY)
+                .filter(|&clock| clock != 0 && clock != u32::MAX),
         }
     }
 
@@ -284,7 +305,9 @@ impl SensorSource for Library {
             memory_total_bytes: memory.as_ref().map(|memory| memory.total),
             power_limit_milliwatts: self.word(self.power_limit),
             graphics_most_megahertz: self.word_of(self.most_clock, CLOCK_GRAPHICS),
-            memory_most_megahertz: self.word_of(self.most_clock, CLOCK_MEMORY),
+            memory_most_megahertz: self
+                .word_of(self.most_clock, CLOCK_MEMORY)
+                .filter(|&clock| clock != 0 && clock != u32::MAX),
         }
     }
 }

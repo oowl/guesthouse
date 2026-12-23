@@ -10,13 +10,14 @@
 //! sectors, each two rows of 16 bytes, the blocks stacked in columns `2^h` high.
 
 use super::mcp_frames::RawFrame;
+use crate::own_socket::{self, Full};
 use crate::vm_args::FRAMES_PREFIX;
 use guesthouse_mcp_core::encode::PixelFormat;
 use rustix::fs::{SeekFrom, seek};
 use rustix::io::{pread, pwrite};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, ErrorKind, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
@@ -84,9 +85,9 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 impl ForwardedScreen {
     /// `None` for a machine that offers no such frames: any but a Linux guest on the card.
     pub fn connect(run_folder: &Path) -> Option<Self> {
-        let page = run_folder.join(format!("{FRAMES_PREFIX}.display"));
-        let shared = OpenOptions::new().read(true).write(true).open(page).ok()?;
-        let socket = UnixStream::connect(run_folder.join(format!("{FRAMES_PREFIX}.sock"))).ok()?;
+        let shared = own_socket::open_file(&run_folder.join(format!("{FRAMES_PREFIX}.display"))).ok()?;
+        let socket = run_folder.join(format!("{FRAMES_PREFIX}.sock"));
+        let (socket, _) = own_socket::connect(&socket, Full::Wait).ok()?;
         socket.set_nonblocking(true).ok()?;
         Some(Self { socket, shared, buffers: Vec::new(), alive: true })
     }

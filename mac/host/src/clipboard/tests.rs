@@ -607,3 +607,40 @@ fn the_cap_is_kept_on_the_macs_side_before_anything_moves() {
     drop(clipboard);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn the_port_answers_only_with_a_hello() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("clip.sock");
+    let wait = Duration::from_millis(200);
+    assert!(!answers(&path, wait), "nobody is there");
+    let listener = UnixListener::bind(&path).unwrap();
+    // The machine has the port, and no helper opens it.
+    assert!(!answers(&path, wait));
+    let guest = thread::spawn(move || {
+        let _unheard = listener.accept().unwrap();
+        let (mut port, _) = listener.accept().unwrap();
+        port.write_all(b"{\"text\":\"x\"}\n{\"hello\":2,\"kinds\":[]}\n").unwrap();
+    });
+    assert!(answers(&path, Duration::from_secs(5)));
+    guest.join().unwrap();
+}
+
+#[test]
+fn a_guest_that_writes_a_byte_at_a_time_does_not_hold_the_port_check_up() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("clip.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let guest = thread::spawn(move || {
+        let (mut port, _) = listener.accept().unwrap();
+        while port.write_all(b"x").is_ok() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let began = Instant::now();
+    assert!(!answers(&path, Duration::from_millis(300)));
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    guest.join().unwrap();
+}

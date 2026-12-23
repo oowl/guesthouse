@@ -15,6 +15,7 @@ pub mod stall;
 pub mod surface_formats;
 pub mod unlisted;
 pub mod views_fallback;
+pub mod vmm_frames;
 
 use guest_cursor::CursorPicture;
 use guesthouse_app_core::machine::Machine;
@@ -168,14 +169,24 @@ pub fn encode_thumbnail_bgra(
     }
     let out_w = target_w.min(width).max(1);
     let out_h = (height * out_w / width).max(1);
+    // Each pixel is the mean of all those it stands for. Picking one of them makes grain of fine detail.
     let mut rgba = Vec::with_capacity(out_w * out_h * BYTES_PER_PIXEL);
     for y in 0..out_h {
-        let row = y * height / out_h * stride;
+        let rows = y * height / out_h..(y + 1) * height / out_h;
         for x in 0..out_w {
-            let at = row + x * width / out_w * BYTES_PER_PIXEL;
-            rgba.push(bgra[at + 2]);
-            rgba.push(bgra[at + 1]);
-            rgba.push(bgra[at]);
+            let columns = x * width / out_w..(x + 1) * width / out_w;
+            let mut sums = [0; 3];
+            for row in rows.clone() {
+                let pixels =
+                    &bgra[row * stride..][columns.start * BYTES_PER_PIXEL..columns.end * BYTES_PER_PIXEL];
+                for pixel in pixels.as_chunks::<BYTES_PER_PIXEL>().0 {
+                    sums[0] += u32::from(pixel[2]);
+                    sums[1] += u32::from(pixel[1]);
+                    sums[2] += u32::from(pixel[0]);
+                }
+            }
+            let count = (rows.len() * columns.len()) as u32;
+            rgba.extend(sums.map(|sum| ((sum + count / 2) / count) as u8));
             rgba.push(255);
         }
     }
@@ -244,5 +255,19 @@ mod tests {
         let pixels = vec![128u8; stride * 36];
         let png_bytes = encode_thumbnail_bgra(64, 36, stride, &pixels, 32).unwrap();
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn fine_detail_in_a_thumbnail_is_evened_out() {
+        // One white pixel in every nine, at a place that picking single pixels would hit in some and miss
+        // in others.
+        let (width, height) = (300, 90);
+        let pixel = |at: usize| if at % width % 3 == 1 && at / width % 3 == 1 { [255; 4] } else { [0; 4] };
+        let bgra: Vec<u8> = (0..width * height).flat_map(pixel).collect();
+        let png = encode_thumbnail_bgra(width, height, width * BYTES_PER_PIXEL, &bgra, 50).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut rgba = vec![0; 50 * 15 * BYTES_PER_PIXEL];
+        reader.next_frame(&mut rgba).unwrap();
+        assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [28, 28, 28, 255]), "{:?}", &rgba[..16]);
     }
 }

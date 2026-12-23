@@ -179,11 +179,11 @@ struct Settings {
     on_close: OnClose,
     #[serde(default)]
     remote_port: Option<u16>,
-    /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
-    /// x86 programs then run without ordering of their own. Off without the key; the app's
-    /// Processor & Memory card sets it (`set_tso`).
+    /// A Linux machine's processors in x86's memory ordering, which FEX's x86 programs then run
+    /// without ordering of their own. Without the key nobody chose, and it is off (`tso_on`). The
+    /// app's Processor & Memory card and `guesthouse-vm set` write it (`set_tso`).
     #[serde(default)]
-    tso: bool,
+    tso: Option<bool>,
     /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
     /// On by default for Linux NAT; set `"large_mtu": false` in `machine.json` to opt out.
     #[serde(default = "default_on")]
@@ -256,6 +256,12 @@ struct Settings {
     require_confinement: bool,
 }
 
+impl Settings {
+    fn tso_on(&self) -> bool {
+        self.kind == crate::launch::LINUX && self.tso.unwrap_or(false)
+    }
+}
+
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct Machine {
     /// The machine's folder name, which names it to the agent and in its run folder.
@@ -299,6 +305,9 @@ pub struct Machine {
     pub host_swap_mb: Option<u64>,
     /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
     pub tso: bool,
+    /// What was chosen for it, `None` for auto. `tso` is what comes of that.
+    #[serde(skip)]
+    pub(crate) tso_choice: Option<bool>,
     /// Whether a Linux machine's main system disk uses `virtio-blk-pci` with a dedicated IOThread.
     pub system_disk_virtio: bool,
     pub pause_on_sleep: bool,
@@ -432,6 +441,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let settings: Settings =
         serde_json::from_str(&text).map_err(|error| format!("{MACHINE_FILE} is not valid: {error}"))?;
     let id = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let tso = settings.tso_on();
     let launch = launch_for(folder, &id, &settings);
     // A machine the agent starts gets its screen and input names made up; one run by hand
     // keeps what its file says.
@@ -445,7 +455,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
     let host_swap_mb =
         if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
-    let tso = settings.kind == crate::launch::LINUX && settings.tso;
+    let tso_choice = settings.tso.filter(|_| settings.kind == crate::launch::LINUX);
     let system_disk_virtio = settings.kind == crate::launch::LINUX && settings.system_disk_virtio;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let virtiofs_folder = shared_folder
@@ -513,6 +523,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         memory_give_back,
         host_swap_mb,
         tso,
+        tso_choice,
         system_disk_virtio,
         pause_on_sleep: settings.pause_on_sleep,
         on_close: settings.on_close,
@@ -774,8 +785,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         // The QEMU's, when the machine starts (agent).
         sound: false,
         sound_on: settings.sound,
-        // Asked for here; the agent leaves it off when its QEMU does not know it.
-        tso: settings.kind == crate::launch::LINUX && settings.tso,
+        tso: settings.tso_on(),
         large_mtu: settings.kind == crate::launch::LINUX
             && settings.network.mode == crate::network::NetworkMode::Nat
             && settings.large_mtu,
@@ -804,6 +814,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         disc: settings.disc.as_deref().map(|path| resolve(folder, path)),
         manual_linux: settings.kind == crate::launch::LINUX && settings.manual_linux,
         installer: settings.installer.as_deref().map(|path| resolve(folder, path)),
+        disk_first: false,
         answer_disc: settings.answer_disc.as_deref().map(|path| resolve(folder, path)),
         installer_boot: installer_boot(folder, settings),
         modes,

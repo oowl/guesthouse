@@ -149,12 +149,17 @@ if [ -n "$pvg_rpm_release" ]; then
 	module=$(find "/lib/modules/$kernel" -name 'pvg.ko*' | head -1)
 	[ -n "$module" ] || { echo "build-here: the module is not installed for $kernel" >&2; exit 1; }
 	modinfo -F vermagic "$module"
+	for m in kosm_bus kosm_stream kosm_audio; do
+		find "/lib/modules/$kernel" -name "$m.ko*" | grep -q . || { echo "build-here: no module $m" >&2; exit 1; }
+	done
 	$sudo dnf -q -y remove pvg-dkms
 else
 	$sudo dpkg -i "$HOME/pkg-out/pvg-dkms_${version}_all.deb"
 	$sudo dkms install -m pvg -v "$version" -k "$kernel" ||
 		{ cat "/var/lib/dkms/pvg/$version/build/make.log" >&2; exit 1; }
-	modinfo -F vermagic "/lib/modules/$kernel/updates/dkms/pvg.ko"*
+	for m in pvg kosm_bus kosm_stream kosm_audio; do
+		modinfo -F vermagic "/lib/modules/$kernel/updates/dkms/$m.ko"*
+	done
 	$sudo dpkg -r pvg-dkms
 fi
 if dkms status -m pvg | grep -q .; then

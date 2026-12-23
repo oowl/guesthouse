@@ -53,6 +53,11 @@ fn which_machines_can_be_paused() {
     assert_eq!(refusal(&context, &windows(GpuMaker::Amd)), None);
     assert_eq!(refusal(&context, &windows(GpuMaker::Nvidia)), None);
     assert_eq!(refusal(&context, &windows(GpuMaker::Intel)), refused(GpuMaker::Intel));
+    let native = |machine| Machine { vmm_backend: crate::vmm_backend::VmmBackend::Native, ..machine };
+    for maker in TESTED_ON {
+        assert_eq!(refusal(&context, &native(windows(maker))), None, "{maker:?} on the native backend");
+    }
+    assert_eq!(refusal(&context, &native(plain())), None, "it has no card");
     // A Windows machine from before makers were saved is on NVIDIA's card.
     let before = Machine { kind: Kind::Windows, ..plain() };
     assert_eq!(refusal(&context, &before), None);

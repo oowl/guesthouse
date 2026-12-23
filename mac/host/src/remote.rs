@@ -286,6 +286,7 @@ mod native_vmm_tests {
             installer: None,
             disc: None,
             manual_linux: false,
+            disk_first: false,
             answer_disc: None,
             installer_boot: None,
             modes: vec![],

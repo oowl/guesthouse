@@ -128,10 +128,10 @@ mod tests {
         let key = UNINSTALL_KEY.rsplit('\\').next().unwrap();
         let guest_tools = include_str!("../../../../guest/windows/guest-tools.ps1");
         assert!(guest_tools.contains(&format!(r"Uninstall\{key}'")));
-        assert!(guest_tools.contains(&format!("$program = Join-Path $env:ProgramFiles '{FOLDER}'")));
+        assert!(guest_tools.contains(&format!("Join-Path $env:ProgramFiles '{FOLDER}'")));
         let uninstall = include_str!("../../../../guest/windows/uninstall.ps1");
         assert!(uninstall.contains(&format!(r"Uninstall\{key}'")));
-        assert!(uninstall.contains(&format!("(Join-Path $env:ProgramFiles '{FOLDER}')")));
+        assert!(uninstall.contains(&format!("Join-Path $env:ProgramFiles '{FOLDER}'")));
         for other in ["Guesthouse", "GuesthouseGraphics"] {
             assert!(!key.eq_ignore_ascii_case(other), "{key}");
         }

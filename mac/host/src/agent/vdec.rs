@@ -7,8 +7,9 @@
 //! machine starts again; the machine runs on either way.
 
 use super::helper::{Ends, Failed, Grace, Helper, Tracked};
-use super::{Agent, Slot};
+use super::{Agent, PID_FILE, Slot};
 use crate::launch::{self, Launch};
+use crate::process;
 use crate::tools::{self, Places, Tool};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,17 +47,22 @@ impl Agent {
     /// The decoder of machine `id` with run folder `run_dir`.
     fn decoder(&self, id: &str, run_dir: &Path) -> Helper {
         let (configured, signed) = (self.shared.config.vdec.clone(), self.shared.config.signed);
+        let mut args = vec![
+            "--socket".into(),
+            run_dir.join(VDEC_SOCKET_FILE).into(),
+            "--vdec-service".into(),
+            vdec_service_name(id).into(),
+        ];
+        // It ends with the machine by itself, as there may be no agent left to stop it.
+        if let Some(vmm) = process::read_file(&run_dir.join(PID_FILE)) {
+            args.push(format!("--vmm-pid={}", vmm.pid).into());
+        }
         Helper {
             name: "guesthouse-vdec",
             machine: id.to_owned(),
             run_dir: run_dir.to_path_buf(),
             program: Arc::new(move || resolve_vdec(configured.as_deref(), signed)),
-            args: vec![
-                "--socket".into(),
-                run_dir.join(VDEC_SOCKET_FILE).into(),
-                "--vdec-service".into(),
-                vdec_service_name(id).into(),
-            ],
+            args,
             log: VDEC_LOG_FILE,
             pid_file: VDEC_PID_FILE,
             // QEMU listens; the decoder connects.

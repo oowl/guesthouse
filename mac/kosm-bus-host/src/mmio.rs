@@ -290,7 +290,10 @@ impl MmioState {
         let vtimer_offset = self.callbacks.clock_offset();
         self.vtimer_offset_latched = vtimer_offset;
         // SAFETY: `mach_absolute_time` is a lock-free macOS kernel counter query.
+        #[cfg(target_os = "macos")]
         let host_counter = unsafe { mach_absolute_time() };
+        #[cfg(target_os = "linux")]
+        let host_counter = crate::shm::monotonic_ns();
         let host_wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -618,17 +621,20 @@ fn encode_svc_desc(d: &KosmSvcDesc) -> [u8; 64] {
     b
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct MachTimebaseInfo {
     numer: u32,
     denom: u32,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
 }
 
+#[cfg(target_os = "macos")]
 fn host_counter_frequency() -> u64 {
     let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
     // SAFETY: `tb` is a valid mutable `MachTimebaseInfo` matching Darwin `mach_timebase_info_data_t`.
@@ -638,4 +644,9 @@ fn host_counter_frequency() -> u64 {
     } else {
         24_000_000
     }
+}
+
+#[cfg(target_os = "linux")]
+fn host_counter_frequency() -> u64 {
+    1_000_000_000
 }

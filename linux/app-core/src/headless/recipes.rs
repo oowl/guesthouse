@@ -13,6 +13,7 @@ use crate::recipe::{
     Chosen, Guest, GuestKind, Source, Usual, find, fit, list, read_chosen, what_it_will_run,
 };
 use crate::settings::max_vram_gib_for;
+use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
 use std::io::Write;
 
@@ -110,6 +111,7 @@ pub(super) fn show_all(context: &Context, out: &mut dyn Write) -> Result<()> {
 
 /// Runs the steps of the machine's recipe again, in the guest, which has to be running.
 pub(super) fn run_again(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+    needs_image(machine, "A recipe can't be run in Windows")?;
     let name = &machine.name;
     let Some(chosen) = read_chosen(context, machine) else {
         return Err(Failure(format!("{name} has no recipe.")));
@@ -135,6 +137,7 @@ pub(super) fn lean_again(
     wait: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
+    needs_image(machine, "Windows can't be made lean")?;
     let name = &machine.name;
     if !crate::lean::is_lean(context, machine) {
         return Err(Failure(format!("{name} was not made lean.")));
@@ -155,6 +158,7 @@ pub(super) fn lean_again(
 
 /// Has Defender scan again the folders the machine left out, in the guest, which has to be running.
 pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+    needs_image(machine, "What Defender scans can't be changed")?;
     let name = &machine.name;
     if crate::scan_exclusions::read_exclusions(context, machine).is_empty() {
         return Err(Failure(format!("Defender already scans every folder in {name}.")));

@@ -178,7 +178,8 @@ fn look(task: &Task) -> Option<Vec<String>> {
 pub(super) fn after_start(task: &mut Task) {
     // A throwaway starts from its clean state each time, so what Windows puts back in a run is gone at
     // the next start, and looking each run would only take out the same app again and again.
-    let windows = task.machine.kind == crate::machine::Kind::Windows;
+    // What was made lean is the image's Windows, and never one on a drive of this PC.
+    let windows = task.machine.kind == crate::machine::Kind::Windows && !task.machine.starts_from_drive();
     if !windows || !is_lean(task.context, &task.machine) || task.machine.installing || task.machine.throwaway
     {
         return;

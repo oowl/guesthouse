@@ -65,6 +65,11 @@ static void bs_put_bits(struct bs_writer *w, int nbits, uint32_t val) {
 		bs_put_bit(w, (val >> i) & 1u);
 }
 
+static void bs_put_byte(struct bs_writer *w, uint8_t byte) {
+	if (w->bit_pos == 0) bs_put_raw_bytes(w, &byte, 1);
+	else bs_put_bits(w, 8, byte);
+}
+
 static void bs_put_ue(struct bs_writer *w, uint32_t val) {
 	uint32_t code = val + 1u;
 	int bits = 0;
@@ -90,39 +95,57 @@ static void bs_emit_nal(struct bs_writer *dst, const uint8_t *nal_hdr, size_t hd
 	static const uint8_t sc[4] = { 0, 0, 0, 1 };
 	bs_put_raw_bytes(dst, sc, 4);
 	bs_put_raw_bytes(dst, nal_hdr, hdr_len);
+	/* One more byte for every two at most. */
+	if (!bs_reserve(dst, rbsp_len + rbsp_len / 2 + 1)) return;
+	uint8_t *out = dst->buf + dst->len;
 	int zeros = 0;
 	for (size_t i = 0; i < rbsp_len; i++) {
 		uint8_t b = rbsp[i];
 		if (zeros >= 2 && b <= 3) {
-			uint8_t epb = 3;
-			bs_put_raw_bytes(dst, &epb, 1);
+			*out++ = 3;
 			zeros = 0;
 		}
-		bs_put_raw_bytes(dst, &b, 1);
+		*out++ = b;
 		zeros = (b == 0) ? zeros + 1 : 0;
 	}
-}
-
-/* Appends a slice NAL unit, avoiding duplicate Annex-B start codes if already present. */
-static void bs_emit_slice(struct bs_writer *dst, const uint8_t *data, size_t len) {
-	if (!data || !len) return;
-	bool has_sc = (len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) ||
-		      (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1);
-	if (!has_sc) {
-		static const uint8_t sc[4] = { 0, 0, 0, 1 };
-		bs_put_raw_bytes(dst, sc, 4);
-	}
-	bs_put_raw_bytes(dst, data, len);
+	dst->len = (size_t)(out - dst->buf);
 }
 
 /* =========================================================================
  * H.264 & HEVC Annex-B parameter-set synthesizers from VA-API buffers
  * ========================================================================= */
 
-static void synth_h264_sps_pps(struct bs_writer *au, VAProfile profile,
+/* The scans the lists travel in: H.264's zig-zag, whatever the picture. VA-API
+ * has its lists in raster order. */
+static const uint8_t kZigzag4x4[16] = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
+static const uint8_t kZigzag8x8[64] = {
+	0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
+	41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
+	30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+/* One list as differences from 8 (or from the 16x16 and 32x32 DC). */
+static void bs_put_scaling_deltas(struct bs_writer *w, const uint8_t *list, const uint8_t *scan,
+				  unsigned count, int32_t last) {
+	for (unsigned i = 0; i < count; i++) {
+		int32_t next = list[scan[i]];
+		int32_t delta = next - last;
+		if (delta > 127) delta -= 256;
+		if (delta < -128) delta += 256;
+		bs_put_se(w, delta);
+		last = next;
+	}
+}
+
+static bool bytes_are(const uint8_t *p, size_t n, uint8_t value) {
+	for (size_t i = 0; i < n; i++)
+		if (p[i] != value) return false;
+	return true;
+}
+
+static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAProfile profile,
 			       const VAPictureParameterBufferH264 *p,
-			       const VASliceParameterBufferH264 *sl) {
-	(void)sl;
+			       const VAIQMatrixBufferH264 *iq, uint32_t pps_id) {
 	uint8_t profile_idc = 100; /* High */
 	uint8_t constraint = 0;
 	if (profile == VAProfileH264ConstrainedBaseline) {
@@ -138,7 +161,9 @@ static void synth_h264_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_init(&rbsp);
 	bs_put_bits(&rbsp, 8, profile_idc);
 	bs_put_bits(&rbsp, 8, constraint);
-	bs_put_bits(&rbsp, 8, 51); /* level_idc 5.1 (covers up to 4K60) */
+	/* 5.1 covers up to 4096x2304, 6.2 every size there is. */
+	uint32_t mbs = (p->picture_width_in_mbs_minus1 + 1u) * (p->picture_height_in_mbs_minus1 + 1u);
+	bs_put_bits(&rbsp, 8, mbs > 36864u ? 62 : 51);
 	bs_put_ue(&rbsp, 0);       /* seq_parameter_set_id */
 	if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244) {
 		bs_put_ue(&rbsp, p->seq_fields.bits.chroma_format_idc ? p->seq_fields.bits.chroma_format_idc : 1);
@@ -175,16 +200,17 @@ static void synth_h264_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_bit(&rbsp, 0); /* vui_parameters_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t sps_hdr = 0x67; /* nal_ref_idc=3, type=7 */
-	bs_emit_nal(au, &sps_hdr, 1, rbsp.buf, rbsp.len);
+	bs_emit_nal(sps, &sps_hdr, 1, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
-	/* --- PPS (NAL type 8) --- */
+	/* --- PPS (NAL type 8), under the id the slices name --- */
 	bs_init(&rbsp);
-	bs_put_ue(&rbsp, 0); /* pic_parameter_set_id */
+	bs_put_ue(&rbsp, pps_id);
 	bs_put_ue(&rbsp, 0); /* seq_parameter_set_id */
 	bs_put_bit(&rbsp, p->pic_fields.bits.entropy_coding_mode_flag);
 	bs_put_bit(&rbsp, p->pic_fields.bits.pic_order_present_flag);
-	bs_put_ue(&rbsp, p->num_slice_groups_minus1);
+	bs_put_ue(&rbsp, 0); /* num_slice_groups_minus1 */
+	/* One each: a slice that relied on more is rewritten (kosm_vdec_slice.h). */
 	bs_put_ue(&rbsp, 0); /* num_ref_idx_l0_default_active_minus1 */
 	bs_put_ue(&rbsp, 0); /* num_ref_idx_l1_default_active_minus1 */
 	bs_put_bit(&rbsp, p->pic_fields.bits.weighted_pred_flag);
@@ -195,20 +221,32 @@ static void synth_h264_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_bit(&rbsp, p->pic_fields.bits.deblocking_filter_control_present_flag);
 	bs_put_bit(&rbsp, p->pic_fields.bits.constrained_intra_pred_flag);
 	bs_put_bit(&rbsp, p->pic_fields.bits.redundant_pic_cnt_present_flag);
+	const bool transform_8x8 = p->pic_fields.bits.transform_8x8_mode_flag;
+	const bool matrix = iq && !(bytes_are(&iq->ScalingList4x4[0][0], sizeof(iq->ScalingList4x4), 16) &&
+				    bytes_are(&iq->ScalingList8x8[0][0], sizeof(iq->ScalingList8x8), 16));
 	if (profile_idc == 100 &&
-	    (p->pic_fields.bits.transform_8x8_mode_flag ||
-	     p->second_chroma_qp_index_offset != p->chroma_qp_index_offset)) {
-		bs_put_bit(&rbsp, p->pic_fields.bits.transform_8x8_mode_flag);
-		bs_put_bit(&rbsp, 0); /* pic_scaling_matrix_present_flag */
+	    (transform_8x8 || matrix || p->second_chroma_qp_index_offset != p->chroma_qp_index_offset)) {
+		bs_put_bit(&rbsp, transform_8x8);
+		bs_put_bit(&rbsp, matrix); /* pic_scaling_matrix_present_flag */
+		if (matrix) {
+			for (unsigned i = 0; i < 6; i++) {
+				bs_put_bit(&rbsp, 1);
+				bs_put_scaling_deltas(&rbsp, iq->ScalingList4x4[i], kZigzag4x4, 16, 8);
+			}
+			for (unsigned i = 0; transform_8x8 && i < 2; i++) {
+				bs_put_bit(&rbsp, 1);
+				bs_put_scaling_deltas(&rbsp, iq->ScalingList8x8[i], kZigzag8x8, 64, 8);
+			}
+		}
 		bs_put_se(&rbsp, p->second_chroma_qp_index_offset);
 	}
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t pps_hdr = 0x68; /* nal_ref_idc=3, type=8 */
-	bs_emit_nal(au, &pps_hdr, 1, rbsp.buf, rbsp.len);
+	bs_emit_nal(pps, &pps_hdr, 1, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 }
 
-static void synth_hevc_ptl(struct bs_writer *rbsp, uint32_t profile_idc) {
+static void synth_hevc_ptl(struct bs_writer *rbsp, uint32_t profile_idc, uint32_t level_idc) {
 	bs_put_bits(rbsp, 2, 0); /* general_profile_space */
 	bs_put_bit(rbsp, 0);     /* general_tier_flag */
 	bs_put_bits(rbsp, 5, profile_idc);
@@ -219,11 +257,49 @@ static void synth_hevc_ptl(struct bs_writer *rbsp, uint32_t profile_idc) {
 	bs_put_bit(rbsp, 1);     /* general_frame_only_constraint_flag */
 	bs_put_bits(rbsp, 32, 0);
 	bs_put_bits(rbsp, 12, 0); /* 44 reserved zero bits */
-	bs_put_bits(rbsp, 8, 153); /* general_level_idc = Level 5.1 (153 = 5.1 * 30) */
+	bs_put_bits(rbsp, 8, level_idc);
 }
 
-static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
-				   const VAPictureParameterBufferHEVC *p) {
+/* The order HEVC's lists travel in, up and to the right along the diagonals of
+ * a square, as places in raster order, which VA-API has its lists in. */
+static void hevc_diagonal_scan(uint8_t *scan, unsigned side) {
+	unsigned at = 0;
+	for (unsigned diagonal = 0; diagonal < 2 * side - 1; diagonal++)
+		for (unsigned x = 0; x <= diagonal; x++)
+			if (x < side && diagonal - x < side) scan[at++] = (uint8_t)((diagonal - x) * side + x);
+}
+
+/* scaling_list_data(), every list written out. */
+static void synth_hevc_scaling_lists(struct bs_writer *w, const VAIQMatrixBufferHEVC *iq) {
+	uint8_t scan4x4[16], scan8x8[64];
+	hevc_diagonal_scan(scan4x4, 4);
+	hevc_diagonal_scan(scan8x8, 8);
+	for (unsigned size = 0; size < 4; size++) {
+		for (unsigned i = 0; i < (size == 3 ? 2u : 6u); i++) {
+			const uint8_t *list = size == 0	  ? iq->ScalingList4x4[i]
+					      : size == 1 ? iq->ScalingList8x8[i]
+					      : size == 2 ? iq->ScalingList16x16[i]
+							  : iq->ScalingList32x32[i];
+			int32_t last = 8;
+			bs_put_bit(w, 1); /* scaling_list_pred_mode_flag: not predicted */
+			if (size > 1) {
+				last = size == 2 ? iq->ScalingListDC16x16[i] : iq->ScalingListDC32x32[i];
+				bs_put_se(w, last - 8);
+			}
+			bs_put_scaling_deltas(w, list, size ? scan8x8 : scan4x4, size ? 64 : 16, last);
+		}
+	}
+}
+
+/* sets gets VPS and SPS, pps the PPS under the id the slices name. */
+static void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps, VAProfile profile,
+				   const VAPictureParameterBufferHEVC *p,
+				   const VAIQMatrixBufferHEVC *iq, uint32_t pps_id) {
+	/* Level 5.1 covers up to 4096x2176, 6.2 every size there is. */
+	uint32_t level_idc = (uint32_t)p->pic_width_in_luma_samples * p->pic_height_in_luma_samples > 8912896u
+				     ? 186u
+				     : 153u;
+	bool lists = p->pic_fields.bits.scaling_list_enabled_flag;
 	uint32_t profile_idc = (profile == VAProfileHEVCMain10 || p->bit_depth_luma_minus8 > 0) ? 2u : 1u;
 	struct bs_writer rbsp;
 
@@ -235,7 +311,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_bits(&rbsp, 3, 0);     /* vps_max_sub_layers_minus1 */
 	bs_put_bit(&rbsp, 1);         /* vps_temporal_id_nesting_flag */
 	bs_put_bits(&rbsp, 16, 0xffffu);
-	synth_hevc_ptl(&rbsp, profile_idc);
+	synth_hevc_ptl(&rbsp, profile_idc, level_idc);
 	bs_put_bit(&rbsp, 0); /* vps_sub_layer_ordering_info_present_flag */
 	bs_put_ue(&rbsp, p->sps_max_dec_pic_buffering_minus1);
 	bs_put_ue(&rbsp, p->pic_fields.bits.NoPicReorderingFlag ? 0 : p->sps_max_dec_pic_buffering_minus1);
@@ -246,7 +322,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_bit(&rbsp, 0);
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t vps_hdr[2] = { (uint8_t)(32u << 1), 0x01 };
-	bs_emit_nal(au, vps_hdr, 2, rbsp.buf, rbsp.len);
+	bs_emit_nal(sets, vps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
 	/* --- SPS (NAL type 33: hdr 0x42 0x01) --- */
@@ -254,7 +330,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_bits(&rbsp, 4, 0); /* sps_video_parameter_set_id */
 	bs_put_bits(&rbsp, 3, 0); /* sps_max_sub_layers_minus1 */
 	bs_put_bit(&rbsp, 1);     /* sps_temporal_id_nesting_flag */
-	synth_hevc_ptl(&rbsp, profile_idc);
+	synth_hevc_ptl(&rbsp, profile_idc, level_idc);
 	bs_put_ue(&rbsp, 0);      /* sps_seq_parameter_set_id */
 	uint32_t chroma = p->pic_fields.bits.chroma_format_idc ? p->pic_fields.bits.chroma_format_idc : 1u;
 	bs_put_ue(&rbsp, chroma);
@@ -275,7 +351,8 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_ue(&rbsp, p->log2_diff_max_min_transform_block_size);
 	bs_put_ue(&rbsp, p->max_transform_hierarchy_depth_inter);
 	bs_put_ue(&rbsp, p->max_transform_hierarchy_depth_intra);
-	bs_put_bit(&rbsp, 0); /* scaling_list_enabled_flag */
+	bs_put_bit(&rbsp, lists); /* scaling_list_enabled_flag */
+	if (lists) bs_put_bit(&rbsp, 0); /* sps_scaling_list_data_present_flag: in the PPS */
 	bs_put_bit(&rbsp, p->pic_fields.bits.amp_enabled_flag);
 	bs_put_bit(&rbsp, p->slice_parsing_fields.bits.sample_adaptive_offset_enabled_flag);
 	bs_put_bit(&rbsp, p->pic_fields.bits.pcm_enabled_flag);
@@ -286,7 +363,7 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 		bs_put_ue(&rbsp, p->log2_diff_max_min_pcm_luma_coding_block_size);
 		bs_put_bit(&rbsp, p->pic_fields.bits.pcm_loop_filter_disabled_flag);
 	}
-	bs_put_ue(&rbsp, 0); /* num_short_term_ref_pic_sets */
+	bs_put_ue(&rbsp, 0); /* num_short_term_ref_pic_sets (kosm_vdec_slice.h) */
 	bs_put_bit(&rbsp, p->slice_parsing_fields.bits.long_term_ref_pics_present_flag);
 	if (p->slice_parsing_fields.bits.long_term_ref_pics_present_flag)
 		bs_put_ue(&rbsp, 0);
@@ -296,12 +373,12 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 	bs_put_bit(&rbsp, 0); /* sps_extension_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t sps_hdr[2] = { (uint8_t)(33u << 1), 0x01 };
-	bs_emit_nal(au, sps_hdr, 2, rbsp.buf, rbsp.len);
+	bs_emit_nal(sets, sps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
 	/* --- PPS (NAL type 34: hdr 0x44 0x01) --- */
 	bs_init(&rbsp);
-	bs_put_ue(&rbsp, 0); /* pps_pic_parameter_set_id */
+	bs_put_ue(&rbsp, pps_id);
 	bs_put_ue(&rbsp, 0); /* pps_seq_parameter_set_id */
 	bs_put_bit(&rbsp, p->slice_parsing_fields.bits.dependent_slice_segments_enabled_flag);
 	bs_put_bit(&rbsp, p->slice_parsing_fields.bits.output_flag_present_flag);
@@ -328,9 +405,10 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 		bs_put_ue(&rbsp, p->num_tile_columns_minus1);
 		bs_put_ue(&rbsp, p->num_tile_rows_minus1);
 		bs_put_bit(&rbsp, 0); /* uniform_spacing_flag */
-		for (unsigned i = 0; i <= p->num_tile_columns_minus1 && i < 19; i++)
+		/* The last column and row are what is left. */
+		for (unsigned i = 0; i < p->num_tile_columns_minus1 && i < 19; i++)
 			bs_put_ue(&rbsp, p->column_width_minus1[i]);
-		for (unsigned i = 0; i <= p->num_tile_rows_minus1 && i < 21; i++)
+		for (unsigned i = 0; i < p->num_tile_rows_minus1 && i < 21; i++)
 			bs_put_ue(&rbsp, p->row_height_minus1[i]);
 		bs_put_bit(&rbsp, p->pic_fields.bits.loop_filter_across_tiles_enabled_flag);
 	}
@@ -348,14 +426,15 @@ static void synth_hevc_vps_sps_pps(struct bs_writer *au, VAProfile profile,
 			bs_put_se(&rbsp, p->pps_tc_offset_div2);
 		}
 	}
-	bs_put_bit(&rbsp, 0); /* pps_scaling_list_data_present_flag */
+	bs_put_bit(&rbsp, lists && iq); /* pps_scaling_list_data_present_flag */
+	if (lists && iq) synth_hevc_scaling_lists(&rbsp, iq);
 	bs_put_bit(&rbsp, p->slice_parsing_fields.bits.lists_modification_present_flag);
 	bs_put_ue(&rbsp, p->log2_parallel_merge_level_minus2);
 	bs_put_bit(&rbsp, p->slice_parsing_fields.bits.slice_segment_header_extension_present_flag);
 	bs_put_bit(&rbsp, 0); /* pps_extension_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t pps_hdr[2] = { (uint8_t)(34u << 1), 0x01 };
-	bs_emit_nal(au, pps_hdr, 2, rbsp.buf, rbsp.len);
+	bs_emit_nal(pps, pps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 }
 

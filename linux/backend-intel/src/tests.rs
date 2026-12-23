@@ -12,6 +12,7 @@ fn summary_with(failed: &[&str]) -> xe::selftest::Summary {
         skipped: 0,
         failed_steps: failed.iter().map(|step| (*step).to_owned()).collect(),
         cache_keyed: false,
+        copy_passed: false,
         compressed_copy: false,
     }
 }

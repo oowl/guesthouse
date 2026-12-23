@@ -17,6 +17,11 @@
 //   fencemany    3,000 executes of a counting dispatch, a fence signalled
 //                after each, no wait between; then one wait: the count is
 //                3,000 x 64 and the fence 3,000
+//   listnomem    a list that asks for more root and draw arguments than a
+//                command allocator's heap ever gives: Close returns
+//                E_OUTOFMEMORY, the list recorded before it into the same
+//                allocator still counts right, and so does one recorded
+//                after it; the device stays
 
 #include "d3d12more.h"
 #include "sm6/sm6_shaders.h"
@@ -82,6 +87,19 @@ static void execute(ID3D12CommandQueue *q, ID3D12GraphicsCommandList *cl)
 	ID3D12CommandList *list = (ID3D12CommandList *)cl;
 
 	ID3D12CommandQueue_ExecuteCommandLists(q, 1, &list);
+}
+
+// Runs a list that is closed already, and waits.
+static int run_closed(struct ctx *c, ID3D12GraphicsCommandList *cl)
+{
+	static UINT64 value;
+	static ID3D12Fence *f;
+
+	if (!f)
+		CHECK("fence", ID3D12Device_CreateFence(c->dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&f));
+	execute(c->queue, cl);
+	CHECK("Signal", ID3D12CommandQueue_Signal(c->queue, f, ++value));
+	return util_wait(f, value, c->event);
 }
 
 static double ms_since(LARGE_INTEGER start)
@@ -373,8 +391,69 @@ static int fence_many(struct ctx *c)
 	return reached != MANY_EXECUTES || count != MANY_EXECUTES * 64;
 }
 
+#define NOMEM_COMMANDS	22500000u	// 12 bytes each for a dispatch, past the 256 MB at once
+
+static int list_no_memory(struct ctx *c)
+{
+	const UINT count = 1;
+	D3D12_INDIRECT_ARGUMENT_DESC arg = { .Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH };
+	D3D12_COMMAND_SIGNATURE_DESC sd = { 12, 1, &arg, 0 };
+	ID3D12Resource *counter, *args, *counted;
+	ID3D12RootSignature *rs;
+	ID3D12PipelineState *pso;
+	ID3D12DescriptorHeap *heap;
+	ID3D12CommandAllocator *alloc, *unused;
+	ID3D12GraphicsCommandList *first, *second;
+	ID3D12CommandSignature *sig;
+	UINT before = 0, after = 0;
+	HRESULT failed;
+
+	CHECK("CreateCommandSignature", ID3D12Device_CreateCommandSignature(c->dev, &sd, NULL, &IID_ID3D12CommandSignature,
+									    (void **)&sig));
+	if (util_buffer(c, &util_default_heap, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &counter) ||
+	    // as large as the commands, or the runtime refuses the call; never read
+	    util_buffer(c, &util_default_heap, NOMEM_COMMANDS * 12ull, 0, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, &args) ||
+	    upload(c, &count, sizeof(count), &counted) ||
+	    compute_pipeline(c, sm6_cs_count, sizeof(sm6_cs_count), &rs, &pso) || uav_heap(c, counter, 64, &heap) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &first) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &unused, &second))
+		return 1;
+	bind(first, rs, pso, heap, 0);
+	ID3D12GraphicsCommandList_Dispatch(first, 2, 1, 1);
+	CHECK("Close, first list", ID3D12GraphicsCommandList_Close(first));
+	CHECK("Close, unused", ID3D12GraphicsCommandList_Close(second));
+
+	CHECK("Reset", ID3D12GraphicsCommandList_Reset(second, alloc, NULL));
+	bind(second, rs, pso, heap, 0);
+	ID3D12GraphicsCommandList_Dispatch(second, 4, 1, 1);
+	ID3D12GraphicsCommandList_ExecuteIndirect(second, sig, NOMEM_COMMANDS, args, 0, counted, 0);
+	bind(second, rs, pso, heap, 0);
+	ID3D12GraphicsCommandList_Dispatch(second, 4, 1, 1);
+	failed = ID3D12GraphicsCommandList_Close(second);
+
+	if (run_closed(c, first) || read_counter(c, counter, &before))
+		return 1;
+	// The runtime keeps a list's error, so a new list records into the allocator.
+	ID3D12GraphicsCommandList_Release(second);
+	CHECK("a list after the failure", ID3D12Device_CreateCommandList(c->dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc,
+		NULL, &IID_ID3D12GraphicsCommandList, (void **)&second));
+	bind(second, rs, pso, heap, 0);
+	ID3D12GraphicsCommandList_Dispatch(second, 1, 1, 1);
+	CHECK("Close, recorded after", ID3D12GraphicsCommandList_Close(second));
+	if (run_closed(c, second) || read_counter(c, counter, &after))
+		return 1;
+	printf("listnomem: Close 0x%08lx (want 0x8007000e); the list before it counted %u (want 128), one after it "
+	       "%u (want 192); device 0x%08lx\n", (unsigned long)failed, before, after,
+	       (unsigned long)ID3D12Device_GetDeviceRemovedReason(c->dev));
+	return failed != E_OUTOFMEMORY || before != 128 || after != 192 ||
+	       ID3D12Device_GetDeviceRemovedReason(c->dev) != S_OK;
+}
+
 int test_fences(struct ctx *c, const char *mode, const char *name)
 {
+	if (!strcmp(name, "listnomem"))
+		return list_no_memory(c);
 	if (!strcmp(name, "fenceorder"))
 		return fence_order(c);
 	if (!strcmp(name, "fencerefused"))

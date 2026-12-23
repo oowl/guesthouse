@@ -164,7 +164,12 @@ void umd_inner_wait(UMD_DEVICE *dev)
 // present waits for the kernel context to reach it while it holds the device,
 // so the completer could never signal the fence it waits behind (run of
 // outprobe, 2026-12-12: PresentCb and the completer's signal both stood still).
-// Unless the completer signals from a second device (umd_async_blt).
+// Unless the completer signals from a second device (umd_async_blt). A frame
+// whose target may be one only the CPU reads (umd_blt_prepare) is waited for
+// in any case: the kernel driver copies it during the present, and Windows
+// waits in that present until it is done. Ended by force there, a process lost its completer first
+// and stayed for good, one thread waiting for a signal nobody was left to
+// give (Unigine Heaven, 2026-12-22).
 //
 // Every present of a swap chain, of either DXGI entry, passes here once:
 // the picture is counted for the monitor (umd_monitor.c) when PresentCb
@@ -173,7 +178,9 @@ void umd_inner_wait(UMD_DEVICE *dev)
 static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *dst, void *dxgi_context, BOOL blt,
 			      UINT flip_interval)
 {
+	struct ruxnwddm_present_info info = { RUXNWDDM_UMD_MAGIC, RUXNWDDM_PRESENT_FILL_CPU };
 	DXGIDDICB_PRESENT cb;
+	BOOL fill_cpu = FALSE, to_window, wait;
 	HRESULT hr;
 
 	if (umd_inner_work_lost(dev))
@@ -181,6 +188,9 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 
 	if (!dev->dxgi || !dev->dxgi->pfnPresentCb)
 		return E_FAIL;
+	// A blt with no destination given: the kernel's.
+	to_window = blt && !dst && !umd_compose_worker();
+	wait = to_window && umd_blt_prepare(dev, src, &fill_cpu);
 	if (dev->inner) {
 		UMD_RESOURCE *shown = (dst && dst->display) ? dst : src;
 
@@ -188,7 +198,7 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 			umd_blt_convert_primary(dev, shown);
 		if (blt && !dev->presents)
 			umd_log("first blt: before inner wait, draws", dev->draws);
-		if ((blt && !umd_async_blt(dev)) || !umd_async_order_present(dev)) {
+		if (wait || (blt && !umd_async_blt(dev)) || !umd_async_order_present(dev)) {
 			umd_inner_wait(dev);
 			umd_sync_release_all(dev);
 		}
@@ -198,6 +208,10 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	cb.hDstAllocation = dst ? dst->allocation : 0;
 	cb.pDXGIContext = dxgi_context;
 	cb.hContext = dev->context;
+	if (fill_cpu) {
+		cb.PrivateDriverDataSize = sizeof(info);
+		cb.pPrivateDriverData = &info;
+	}
 	if (blt && dev->inner && !dev->presents)
 		umd_log("first blt: entering PresentCb, draws", dev->draws);
 	ULONG64 source_token = src ? src->surface_token : 0;
@@ -215,8 +229,10 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	}
 	if (hr == S_OK && src && !dst)
 		umd_compose_presented(source_token);
-	if (hr == S_OK && blt && !dst && dev->inner && src && src->surface_token && !umd_compose_worker())
+	if (hr == S_OK && to_window && dev->inner && src && src->surface_token) {
+		umd_blt_presented(dev, src);
 		umd_blt_window(dev, src);
+	}
 	dev->presents++;
 	if (dev->stats.id && (dev->presents == 1 || dev->presents % 120 == 0))
 		umd11_stats_log(dev, "present");
@@ -286,10 +302,6 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 		src = (UMD_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
 		if (umd_monitor_active(KOSM_FEED_API_D3D11))
 			umd_blt_overlay(dev, src, args->phSurfacesToPresent[0].SubResourceIndex);
-		// A blt with no destination given: the kernel's, copied on the
-		// inner device and ordered behind the frame before PresentCb.
-		if (args->Flags.Blt && !args->hDstResource && dev->inner && !umd_compose_worker())
-			umd_blt_copy(dev, src);
 		copy_to_destination(dev, src, args->phSurfacesToPresent[0].SubResourceIndex,
 				    dst, args->DstSubResourceIndex);
 	}
@@ -318,6 +330,8 @@ static void copy_identity(UMD_RESOURCE *to, const UMD_RESOURCE *from)
 	to->display = from->display;
 	to->surface_token = from->surface_token;
 	to->inner_token = from->inner_token;
+	to->blt_goes = from->blt_goes;
+	to->blt_count = from->blt_count;
 }
 
 // Resource i takes the identity of resource i + 1, the last that of the
@@ -341,6 +355,8 @@ static HRESULT APIENTRY rotate_identities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIE
 		to = from;
 	}
 	copy_identity(to, &first);
+	for (i = 0; i < args->Resources; i++)
+		((UMD_RESOURCE *)args->pResources[i])->rotated = TRUE;
 	if (dev->inner) {
 		for (i = 0; i < args->Resources; i++) {
 			UMD_VIEW *v;

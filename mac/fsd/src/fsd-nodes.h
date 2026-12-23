@@ -283,7 +283,7 @@ static bool path_components_visible(const char *rel)
 static bool fd_current_path(int fd, bool is_root, char path[PATH_MAX])
 {
     char root[PATH_MAX];
-    if (fcntl(fd, F_GETPATH, path)) {
+    if (!fd_path(fd, path)) {
         return false;
     }
     if (is_root) {
@@ -292,7 +292,7 @@ static bool fd_current_path(int fd, bool is_root, char path[PATH_MAX])
     size_t len = strlen(export_path);
     return !strncmp(path, export_path, len) && path[len] == '/' &&
            path_components_visible(path + len + 1) &&
-           !fcntl(nodes->fd, F_GETPATH, root) && !strcmp(root, export_path);
+           fd_path(nodes->fd, root) && !strcmp(root, export_path);
 }
 
 static bool current_path(Node *n, char path[PATH_MAX])
@@ -361,7 +361,7 @@ static int lookup(Node *parent, const char *name, Node **result, struct stat *st
 static int set_project_mode(int fd, unsigned mode)
 {
     uint8_t owner_bits = (mode >> 6) & 7;
-    return fsetxattr(fd, GHFS_MODE, &owner_bits, sizeof(owner_bits), 0, 0);
+    return set_xattr(fd, GHFS_MODE, &owner_bits, sizeof(owner_bits));
 }
 
 static void fill_attributes(Node *n, const struct stat *st, struct fuse_attr *a)
@@ -370,7 +370,7 @@ static void fill_attributes(Node *n, const struct stat *st, struct fuse_attr *a)
      * chooses a mode. Guest chmod never changes the real Mac permissions. */
     unsigned mode = project ? st->st_mode & 0700 : n->dir ? 0777 : 0666;
     uint8_t bits;
-    if (project && n != nodes && fgetxattr(n->fd, GHFS_MODE, &bits, 1, 0, 0) == 1 &&
+    if (project && n != nodes && get_xattr(n->fd, GHFS_MODE, &bits, 1) == 1 &&
         bits <= 7 && (bits & 4) && (!n->dir || (bits & 1))) {
         mode = (unsigned)bits << 6;
     }
@@ -463,7 +463,7 @@ static int snapshot(Node *n, uint64_t *fh)
         const char *name = d->d_name;
         struct stat st;
         bool dot = !strcmp(name, ".") || !strcmp(name, "..");
-        if (d->d_namlen > MAX_NAME_BYTES || (!dot && !visible(name))) {
+        if (entry_namelen(d) > MAX_NAME_BYTES || (!dot && !visible(name))) {
             continue;
         }
         if (!dot && (fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st))) {
@@ -483,7 +483,7 @@ static int snapshot(Node *n, uint64_t *fh)
             s.offsets = grown;
             s.offsets[0] = 0;
         }
-        size_t size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + d->d_namlen);
+        size_t size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + entry_namelen(d));
         if (used + size > bytes) {
             bytes = bytes ? bytes * 2 : 1024;
             if (bytes < used + size) {
@@ -504,8 +504,8 @@ static int snapshot(Node *n, uint64_t *fh)
         entry->ino = dot ? (!strcmp(name, ".") ? n->ino : 0) : st.st_ino;
         entry->off = ++s.count;
         entry->type = dot || S_ISDIR(st.st_mode) ? DT_DIR : DT_REG;
-        entry->namelen = d->d_namlen;
-        memcpy(entry->name, name, d->d_namlen);
+        entry->namelen = entry_namelen(d);
+        memcpy(entry->name, name, entry_namelen(d));
         used += size;
         s.offsets[s.count] = used;
     }
@@ -621,7 +621,7 @@ static int mark_guest_file(int fd)
     }
     char mark[64];
     int len = snprintf(mark, sizeof(mark), "0083;%08llx;Guesthouse;", (unsigned long long)time(NULL));
-    return fsetxattr(fd, GHFS_QUARANTINE, mark, len, 0, 0);
+    return set_xattr(fd, GHFS_QUARANTINE, mark, len);
 }
 
 /* Never truncate on open(2). Reopen the current path without symlinks,
@@ -632,7 +632,7 @@ static int open_writer(Node *n)
     if (!current_path(n, path) || !same_file(n, n->fd)) {
         return -13;
     }
-    int fd = open(path, O_RDWR | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open_exact(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return file_error();
     }

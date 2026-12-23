@@ -1,255 +1,213 @@
-//! The helper's Windows side: one helper a session for each account, the look for the service's pipe,
-//! and the commands, each on a thread of its own, as they come.
-//!
-//! This program is a console one, as the agent's and the service's parts are, so Windows gives the
-//! helper a console of its own when the Run key or the service starts it. The helper has no use for
-//! one, and lets it go first thing: the console's window goes with it, as nothing else is in it. The
-//! scripts it runs each get a console of their own with no window, as they did.
+//! The helper on Windows: one for each account in a session, started at sign-in or by the service, with
+//! the user's ordinary rights and no window. It looks for the service's pipe and does what comes from it.
 
-mod children;
-pub(crate) mod pipe;
-
-use super::{
-    Command, LineCutter, MOST_COMMAND_LINE, MOST_OUTPUT, NOT_UNDERSTOOD, PIPE_VALUE, QUITTING,
-    RENDEZVOUS_KEY, SYSTEM_SID, decode_word, done, hello, parse_command, pipe_path, retry_wait, started,
-    stopped,
-};
-use children::Children;
+use super::{Command, LONGEST_COMMAND, Lines, command, done, hello, pipe_path, wait_after};
+use crate::broker::SYSTEM_SID;
+use crate::controller;
 use pipe::SessionPipe;
-use std::sync::Arc;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree, SetLastError,
-};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use programs::Programs;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    // Win32_System_Console's, which this crate's windows-sys doesn't have on.
-    fn FreeConsole() -> i32;
-}
+pub(crate) mod pipe;
+mod programs;
 
-/// Serves the service until it is told to quit; 0 too on a PC, and when this account's helper runs in
-/// this session already. `args` are those after `session`, of which there are none.
+/// Where the service writes its pipe's name. Only SYSTEM and administrators can write there, so a name
+/// found there is the service's.
+const KEY: &str = r"SOFTWARE\Guesthouse\Session";
+const VALUE: &str = "Pipe";
+/// How long the answer to `quit` may take to go: guest-tools.ps1 waits 5 s for this process to end.
+const LAST_ANSWER: Duration = Duration::from_secs(1);
+
+/// Runs the helper until the service has it quit; its exit code.
 pub fn run(args: &[String]) -> i32 {
-    // SAFETY: lets go of the console this process was given, if any; nothing here has used it.
-    unsafe { FreeConsole() };
     if !args.is_empty() {
         return 64;
     }
-    if crate::controller::here() == Some(false) {
+    // A PC, and no machine of Guesthouse's. Where Windows doesn't say, the service will.
+    if controller::here() == Some(false) {
         return 0;
     }
-    let Some(sid) = own_sid() else { return 1 };
-    // One a session for this account; another, as from Run and the service both, ends here.
-    let _one = match one_a_session(&sid) {
-        Ok(Some(mutex)) => mutex,
+    let Some(account) = own_account() else { return 1 };
+    // Held until this process ends. Windows and the service may both have started one.
+    let _one = match one_a_session(&account) {
+        Ok(Some(handle)) => handle,
         Ok(None) => return 0,
         Err(()) => return 1,
     };
-    let children = Arc::new(Children::new());
-    let mut first = true;
-    let mut tries = 0;
+    let programs = Arc::new(Programs::new());
+    let (mut been_connected, mut tries) = (false, 0u32);
     loop {
-        let Some(pipe) = pipe_name().and_then(|name| SessionPipe::open(&pipe_path(&name)?, SYSTEM_SID))
-        else {
-            tries += 1;
-            std::thread::sleep(retry_wait(tries));
-            continue;
-        };
-        tries = 0;
-        let pipe = Arc::new(pipe);
-        serve(&pipe, first, &children);
-        pipe.close();
-        // The service went, as when it is updated; whatever runs goes on, and the next service is
-        // told this isn't a sign-in.
-        first = false;
-    }
-}
-
-/// The mutex `Local\GuesthouseSession-SID`, owned, when this made it; nothing when another helper of
-/// this account's has it in this session.
-pub(crate) fn one_a_session(sid: &str) -> Result<Option<HANDLE>, ()> {
-    let name: Vec<u16> = format!(r"Local\GuesthouseSession-{sid}").encode_utf16().chain([0]).collect();
-    // SAFETY: clears the calling thread's last error, which says below whether the mutex was there.
-    unsafe { SetLastError(0) };
-    // SAFETY: the name ends with a nul; default security.
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
-    // SAFETY: reads the calling thread's last error.
-    let error = unsafe { GetLastError() };
-    if mutex.is_null() {
-        return Err(());
-    }
-    if error == ERROR_ALREADY_EXISTS {
-        // SAFETY: the handle was opened above and is closed once.
-        unsafe { CloseHandle(mutex) };
-        return Ok(None);
-    }
-    Ok(Some(mutex))
-}
-
-#[test]
-fn the_osmose_mutex_excludes_a_second_launch_until_exit() {
-    let name = format!("Osmose-Test-{}", std::process::id());
-    let first = one_a_session(&name).unwrap().unwrap();
-    assert!(one_a_session(&name).unwrap().is_none());
-    // SAFETY: this test owns the only open handle.
-    unsafe { CloseHandle(first) };
-    let next = one_a_session(&name).unwrap().unwrap();
-    // SAFETY: this test owns the new handle.
-    unsafe { CloseHandle(next) };
-}
-
-/// Where the service said its pipe is, or nothing while it hasn't.
-fn pipe_name() -> Option<String> {
-    let key: Vec<u16> = RENDEZVOUS_KEY.encode_utf16().chain([0]).collect();
-    let value: Vec<u16> = PIPE_VALUE.encode_utf16().chain([0]).collect();
-    let mut size = 0u32;
-    // SAFETY: the names end with a nul; this call only asks the size.
-    let asked = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    if asked != ERROR_SUCCESS {
-        return None;
-    }
-    let mut buffer = vec![0u16; size as usize / 2 + 1];
-    let mut size = (buffer.len() * 2) as u32;
-    // SAFETY: the buffer holds as many bytes as size says.
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buffer.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if read != ERROR_SUCCESS {
-        return None;
-    }
-    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
-    Some(String::from_utf16_lossy(&buffer[..end]))
-}
-
-/// The account this runs as, as `S-1-5-...`.
-fn own_sid() -> Option<String> {
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the process's own pseudo-handle; token is written by the call.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return None;
-    }
-    let mut needed = 0u32;
-    // SAFETY: asks the size only.
-    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
-    // In u64s, for TOKEN_USER's alignment.
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
-    // SAFETY: the buffer holds `needed` bytes at least.
-    let got = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            (buffer.len() * 8) as u32,
-            &mut needed,
-        )
-    };
-    let sid = (got != 0).then(|| {
-        // SAFETY: Windows wrote a TOKEN_USER at the buffer's start, whose SID is inside the buffer.
-        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-        sid_text(user.User.Sid)
-    });
-    // SAFETY: the token was opened above and is closed once.
-    unsafe { CloseHandle(token) };
-    sid.flatten()
-}
-
-/// A SID as text.
-pub(super) fn sid_text(sid: PSID) -> Option<String> {
-    let mut text: *mut u16 = std::ptr::null_mut();
-    // SAFETY: the SID is a valid one; text is written by the call, and freed below.
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
-        return None;
-    }
-    let mut length = 0;
-    // SAFETY: Windows wrote a string that ends with a nul.
-    while unsafe { *text.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: as above, `length` units long.
-    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
-    // SAFETY: Windows allocated it with LocalAlloc.
-    unsafe { LocalFree(text.cast()) };
-    Some(sid)
-}
-
-/// Says hello, then has each command answered on a thread of its own, until the service goes.
-fn serve(pipe: &Arc<SessionPipe>, first: bool, children: &Arc<Children>) {
-    if !pipe.send(&hello(first)) {
-        return;
-    }
-    let mut lines = LineCutter::new(MOST_COMMAND_LINE);
-    let mut buffer = vec![0u8; 4096];
-    let answer = |line: Vec<u8>| {
-        let line = String::from_utf8_lossy(&line).into_owned();
-        let pipe = Arc::clone(pipe);
-        let children = Arc::clone(children);
-        std::thread::spawn(move || answer(&pipe, &children, &line));
-    };
-    loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => lines.push(&buffer[..count]).into_iter().for_each(answer),
-            Err(_) => return,
-        }
-    }
-    // The service's end went, and what it sent last is a line even without its end.
-    if let Some(line) = lines.finish() {
-        answer(line);
-    }
-}
-
-/// Does what a command says and answers it, as `done ID CODE OUTPUT`. What fails says why as its
-/// output, and with the code -1 but for a stop's, which is 0.
-fn answer(pipe: &SessionPipe, children: &Children, line: &str) {
-    let Some((id, command)) = parse_command(line) else { return };
-    let (code, output) = match command {
-        Command::Run { wait, arguments, input } => {
-            let ran = decode_word(arguments)
-                .and_then(|arguments| Ok((arguments, decode_word(input)?)))
-                .and_then(|(arguments, input)| children.run(&arguments, &input, wait, MOST_OUTPUT));
-            ran.unwrap_or_else(|why| (-1, why))
-        }
-        Command::Start { name, arguments, input } => {
-            let begun = decode_word(arguments)
-                .and_then(|arguments| Ok((arguments, decode_word(input)?)))
-                .and_then(|(arguments, input)| children.start(name, &arguments, &input));
-            match begun {
-                Ok(process) => (process as i32, started(process as i32).to_owned()),
-                Err(why) => (-1, why),
+        if let Some(pipe) = find_pipe()
+            && pipe.send(hello(been_connected))
+        {
+            (been_connected, tries) = (true, 0);
+            if serve(&Arc::new(pipe), &programs) == Ended::Quit {
+                programs.end_all();
+                return 0;
             }
         }
-        Command::Stop { name, grace } => match children.stop(name, grace) {
-            Ok(ran) => (0, stopped(ran).to_owned()),
-            Err(why) => (0, why),
-        },
-        Command::Quit => {
-            pipe.send(&done(id, 0, QUITTING));
-            children.close();
-            std::process::exit(0);
-        }
-        Command::Other => (-1, NOT_UNDERSTOOD.to_owned()),
-    };
-    pipe.send(&done(id, code, &output));
+        tries = tries.saturating_add(1);
+        thread::sleep(wait_after(tries));
+    }
 }
+
+/// Holds the name that one process in this session can have for `sid`: the handle to keep open for as
+/// long as this one runs, or None when another has it. An error when Windows didn't make it.
+pub(crate) fn one_a_session(sid: &str) -> Result<Option<HANDLE>, ()> {
+    let name = wide(&format!(r"Local\GuesthouseSession-{sid}"));
+    // SAFETY: the name ends with a nul. The last error is read before another call can set it, and a
+    // handle that isn't given back is closed here, once.
+    unsafe {
+        let mutex = CreateMutexW(null(), 0, name.as_ptr());
+        let is_there = GetLastError() == ERROR_ALREADY_EXISTS;
+        if mutex.is_null() {
+            return Err(());
+        }
+        if is_there {
+            CloseHandle(mutex);
+            return Ok(None);
+        }
+        Ok(Some(mutex))
+    }
+}
+
+/// The SID of the account this runs as.
+fn own_account() -> Option<String> {
+    // In u64s, as the struct at its start holds a pointer. The longest SID is 68 bytes.
+    let mut user = [0u64; 32];
+    let mut length = 0;
+    // SAFETY: the token is closed when it goes. The buffer is as long as said, and the SID in it is read
+    // while it lives.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let buffer = user.as_mut_ptr();
+        let size = size_of_val(&user) as u32;
+        if GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.cast(), size, &mut length) == 0 {
+            return None;
+        }
+        pipe::sid_text((*buffer.cast::<TOKEN_USER>()).User.Sid)
+    }
+}
+
+/// The service's pipe, where it is there and is the service's. Its name is new at each start of the
+/// service.
+fn find_pipe() -> Option<SessionPipe> {
+    SessionPipe::open(&pipe_path(&pipe_name()?)?, SYSTEM_SID)
+}
+
+fn pipe_name() -> Option<String> {
+    let mut name = [0u16; 128];
+    let mut size = size_of_val(&name) as u32;
+    // SAFETY: the texts end with a nul, and the buffer is as long as said. Windows ends the value with a
+    // nul too, and gives an error for one that doesn't fit.
+    let error = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(KEY).as_ptr(),
+            wide(VALUE).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            name.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let end = name.iter().position(|&unit| unit == 0)?;
+    (error == 0).then(|| String::from_utf16_lossy(&name[..end]))
+}
+
+#[derive(PartialEq, Eq)]
+enum Ended {
+    /// The service went, or said what can't be read on from. It may come back.
+    Gone,
+    Quit,
+}
+
+/// Does what the service sends until it goes. What was started then goes on, and is known by its name
+/// on the next connection.
+fn serve(pipe: &Arc<SessionPipe>, programs: &Arc<Programs>) -> Ended {
+    let mut lines = Lines::default();
+    let mut buffer = vec![0; 64 * 1024];
+    while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+        lines.add(&buffer[..count]);
+        loop {
+            match lines.next(LONGEST_COMMAND) {
+                Ok(Some(line)) => {
+                    if act(&line, pipe, programs) {
+                        return Ended::Quit;
+                    }
+                }
+                Ok(None) => break,
+                Err(()) => {
+                    pipe.close();
+                    return Ended::Gone;
+                }
+            }
+        }
+    }
+    // Commands still at work have the pipe too. Their answers have nowhere to go now.
+    pipe.close();
+    Ended::Gone
+}
+
+/// Does what a line asks, on a thread of its own as it may take time. Whether it was `quit`: that is
+/// only answered here, and left to the caller to do.
+fn act(line: &str, pipe: &Arc<SessionPipe>, programs: &Arc<Programs>) -> bool {
+    let Some((id, command)) = command(line) else { return false };
+    let answer = {
+        let (id, pipe) = (id.to_owned(), pipe.clone());
+        move |code: i32, output: &str| {
+            pipe.send(&done(&id, code, output));
+        }
+    };
+    match command {
+        Command::Run { most, program } => {
+            let programs = programs.clone();
+            aside(move || {
+                let (code, output) = programs.run(&program, most);
+                answer(code, &output);
+            });
+        }
+        Command::Start { name, program } => programs.start(&name, program, answer),
+        Command::Stop { name, grace } => programs.stop(&name, grace, answer),
+        Command::Wrong(why) => {
+            aside(move || answer(-1, why));
+        }
+        Command::Quit => {
+            // On a thread too: a service that reads no more must not keep this from ending.
+            let (sent, is_sent) = mpsc::channel();
+            aside(move || {
+                answer(0, "quitting");
+                let _ = sent.send(());
+            });
+            let _ = is_sent.recv_timeout(LAST_ANSWER);
+            return true;
+        }
+    }
+    false
+}
+
+/// Does it on a thread of its own. Where Windows gives none it isn't done, and the service hears
+/// nothing, as from a helper that has gone.
+fn aside(work: impl FnOnce() + Send + 'static) -> bool {
+    thread::Builder::new().spawn(work).is_ok()
+}
+
+/// The text as Windows takes it, with a nul at its end.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests;

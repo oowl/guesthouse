@@ -39,6 +39,7 @@ typedef unsigned(WINAPI *WORK_LOST)(void);
 static TAKE_FAILURES take_failures;
 static CREATING creating;
 static WORK_LOST work_lost;
+static WORK_LOST draws_left_out;
 static SURFACE_TOKEN surface_token;
 
 BOOL umd_inner_wanted(void)
@@ -125,6 +126,7 @@ static BOOL CALLBACK load(PINIT_ONCE once, PVOID param, PVOID *context)
 	take_failures = (TAKE_FAILURES)(void *)GetProcAddress(winemetal, "RuxnTakeFailures");
 	creating = (CREATING)(void *)GetProcAddress(winemetal, "RuxnCreating");
 	work_lost = (WORK_LOST)(void *)GetProcAddress(winemetal, "RuxnWorkLost");
+	draws_left_out = (WORK_LOST)(void *)GetProcAddress(winemetal, "RuxnDrawsLeftOut");
 	surface_token = (SURFACE_TOKEN)(void *)GetProcAddress(winemetal, "RuxnSurfaceToken");
 	return TRUE;
 }
@@ -277,6 +279,12 @@ BOOL umd_inner_work_lost(UMD_DEVICE *dev)
 	if (dev->core && dev->core->pfnSetErrorCb)
 		dev->core->pfnSetErrorCb(dev->core_layer, D3DDDIERR_DEVICEREMOVED);
 	return TRUE;
+}
+
+// Draws of this process so far whose pipeline could not be made.
+UINT umd_inner_draws_left_out(void)
+{
+	return draws_left_out ? draws_left_out() : 0;
 }
 
 // What the runtime may be told of a failed create or map. It takes only

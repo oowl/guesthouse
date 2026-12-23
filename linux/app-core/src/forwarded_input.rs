@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::own_socket::{self, Full};
 use crate::text::base64_encode;
 
 use guesthouse_frames_core::input::{
@@ -42,7 +43,7 @@ pub struct ForwardedInput {
 
 impl ForwardedInput {
     pub fn connect(path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(path)?;
+        let (stream, _) = own_socket::connect(path, Full::Wait)?;
         Ok(Self { stream, alive: true })
     }
 

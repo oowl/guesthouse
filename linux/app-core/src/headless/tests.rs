@@ -337,6 +337,7 @@ fn the_log_command_says_where_the_log_is_and_shows_its_end() {
 
 mod apps_page_tests;
 mod copies_tests;
+mod drive_tests;
 mod host_ram_tests;
 mod idle_tests;
 mod launcher_tests;

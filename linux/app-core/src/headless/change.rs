@@ -2,7 +2,7 @@
 //! machine can't have changed, and here the same is refused in words.
 
 use super::args::Forwarding;
-use super::run_task;
+use super::{backend, drive, run_task};
 use crate::context::Context;
 use crate::disk_image::backing::chain_to_record;
 use crate::display::{Driver, DriverPackage, forget_note, read_state};
@@ -11,6 +11,7 @@ use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_
 use crate::gpu_maker::GpuMaker;
 use crate::limits::{cores_range, ram_field};
 use crate::machine::{Kind, Machine, SCREENS, macos_rates, read_refresh};
+use crate::made_for_native::is_made_for_native;
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 35] = [
+const SETTINGS: [&str; 38] = [
     "cores",
     "ram",
     PROFILE,
@@ -38,6 +39,7 @@ const SETTINGS: [&str; 35] = [
     "network",
     "passt",
     VIRTIO_NET,
+    VIRTIO_DISK,
     "bridge",
     "only-through",
     "dns",
@@ -59,15 +61,18 @@ const SETTINGS: [&str; 35] = [
     "throwaway",
     "vendor-id",
     "backing-files",
+    drive::SETTING,
     "allow-mcp",
     "on-close",
     "pause-on-sleep",
     "idle-action",
     "idle-minutes",
+    backend::SETTING,
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const VIRTIO_NET: &str = "virtio-net";
-const START_SNAPSHOTS: &str = "start-snapshots";
+pub(super) const VIRTIO_DISK: &str = "virtio-disk";
+pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
 const PROFILE: &str = "profile";
 const VIRTIO_NET_IS_PLAIN: &str =
     "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
@@ -210,6 +215,7 @@ pub(super) fn set(
     value: &str,
     out: &mut dyn Write,
 ) -> Result<()> {
+    drive::refuse_setting(&machine, key)?;
     match key {
         "cores" => {
             cores_are_its_own(&machine)?;
@@ -433,6 +439,27 @@ pub(super) fn set(
             }
             machine.virtio_net = on_or_off(key, value)?;
         }
+        VIRTIO_DISK => {
+            only_for_windows(&machine, key)?;
+            must_be_off(context, &machine)?;
+            if machine.installing || machine.throwaway {
+                return Err(Failure::new(
+                    "The disk of a throwaway, or of one still to install, stays where it is.",
+                ));
+            }
+            let says = if on_or_off(key, value)? {
+                crate::actions::allow_virtio(context, &machine)?;
+                "A start moves its disk to virtio once Windows is ready for it."
+            } else {
+                crate::actions::leave_virtio(context, &machine)?;
+                if machine.virtio_disk {
+                    "Its next start moves its disk to NVMe, and no start moves it to virtio again."
+                } else {
+                    "Its disk is not on virtio, and no start moves it there."
+                }
+            };
+            return Ok(writeln!(out, "{says}")?);
+        }
         "bridge" => {
             not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
@@ -456,6 +483,10 @@ pub(super) fn set(
             set_dns(context, &mut machine, address)?;
             return said(out, key, value);
         }
+        backend::SETTING => {
+            must_be_off(context, &machine)?;
+            return backend::set(context, &machine, value, out);
+        }
         "vendor-id" => {
             only_for_windows(&machine, key)?;
             return try_vendor_again(context, &machine, value, out);
@@ -477,6 +508,10 @@ pub(super) fn set(
             not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
             machine.share_read_only = on_or_off(key, value)?;
+        }
+        drive::SETTING => {
+            only_for_windows(&machine, key)?;
+            return drive::set(context, &mut machine, value, out);
         }
         "backing-files" => {
             must_be_off(context, &machine)?;
@@ -543,7 +578,7 @@ pub(super) fn forward(
     }
 }
 
-fn line(out: &mut dyn Write, key: &str, value: &dyn Display) -> Result<()> {
+pub(super) fn line(out: &mut dyn Write, key: &str, value: &dyn Display) -> Result<()> {
     Ok(writeln!(out, "{key:<9} {value}")?)
 }
 
@@ -560,6 +595,7 @@ fn driver_text(context: &Context, machine: &Machine) -> String {
         Driver::Installed => "in Windows".to_owned(),
         Driver::Failed if state.reason.is_empty() => "taken out, as it failed".to_owned(),
         Driver::Failed => format!("taken out, as it failed: {}", state.reason),
+        Driver::Absent if machine.starts_from_drive() => "none seen in the drive's Windows yet".to_owned(),
         Driver::Absent if DriverPackage::find(context).is_some() => "goes in at the next start".to_owned(),
         Driver::Absent => "none in this build".to_owned(),
     }
@@ -605,12 +641,17 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
             line(out, "ram-ceiling", &format!("{} GiB", plan.ceiling_gib))?;
         }
     }
+    let then = if is_made_for_native(context, machine) { ", and native once it is installed" } else { "" };
+    line(out, backend::SETTING, &format!("{}{then}", machine.vmm_backend.as_str()))?;
+    if let Some(old) = crate::old_disk::old_disk(context, machine) {
+        line(out, "old-disk", &old.kept.disk)?;
+    }
     let has = profile::matching(machine, &profile::pc(context, machine));
     line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;
     if machine.kind != Kind::Linux {
         let kept = match machine.start_snapshots {
             _ if machine.throwaway => "none, as it's a throwaway".to_owned(),
-            _ if false => "none, as it starts from a drive".to_owned(),
+            _ if machine.starts_from_drive() => drive::NOT_USED.to_owned(),
             0 => "off".to_owned(),
             1 => "before every start, keeping the last one".to_owned(),
             kept => format!("before every start, keeping the last {kept}"),
@@ -621,7 +662,12 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         line(out, "screen", &machine.screen)?;
         line(out, "refresh", &format!("{} Hz", machine.screen_refresh_hz()))?;
     }
+    drive::show(context, machine, out)?;
     if machine.kind == Kind::Windows {
+        // What a start does to an image's Windows, and never to one on a drive of this PC.
+        let done_to_windows = |value: &str| {
+            if machine.starts_from_drive() { drive::NOT_USED.to_owned() } else { value.to_owned() }
+        };
         let cap =
             if machine.vram_gib == 0 { "no cap".to_owned() } else { format!("{} GiB", machine.vram_gib) };
         line(out, "vram", &cap)?;
@@ -629,30 +675,38 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         line(out, "refresh", &format!("{} Hz", machine.refresh_hz))?;
         line(out, "sound", &switch(machine.sound))?;
         line(out, "microphone", &switch(machine.sound && machine.microphone))?;
-        line(out, "window-speed", &switch(machine.window_speed()))?;
+        line(out, "window-speed", &done_to_windows(switch(machine.window_speed())))?;
         let auto =
             if machine.throwaway { "none, as it's a throwaway" } else { switch(machine.auto_snapshot_on()) };
-        line(out, "auto-snapshot", &auto)?;
+        line(out, "auto-snapshot", &done_to_windows(auto))?;
+        let disk = match (machine.virtio_disk, crate::actions::virtio_disk_is_leaving(context, machine)) {
+            (true, true) => "on, and off from its next start",
+            (on, _) => switch(on),
+        };
+        line(out, VIRTIO_DISK, &done_to_windows(disk))?;
         if machine.windows_maker() == Some(GpuMaker::Nvidia) {
-            line(out, "dlss", &switch(machine.nvapi_wrapper()))?;
+            line(out, "dlss", &done_to_windows(switch(machine.nvapi_wrapper())))?;
             line(out, STREAM_CLOCKS, &switch(machine.stream_clocks()))?;
         }
         if machine.has_gpu() {
             line(out, "display-driver", &driver_text(context, machine))?;
-            line(out, "vendor-id", &vendor_text(context, machine))?;
+            line(out, "vendor-id", &done_to_windows(&vendor_text(context, machine)))?;
         }
         let access = read_access(context, machine);
         for service in Service::ALL {
-            line(out, service.key(), &access.get(service).map_or("not set", switch))?;
+            line(out, service.key(), &done_to_windows(access.get(service).map_or("not set", switch)))?;
         }
-        line(out, crate::app_windows::SETTING, &switch(crate::app_windows::is_on(context, machine)))?;
-        line(out, crate::remote_view::SETTING, &switch(crate::remote_view::allowed(context, machine)))?;
-        let lean = switch(crate::lean::is_lean(context, machine));
-        match crate::lean::state_text(context, machine) {
-            Some(done) if lean == "on" => line(out, "lean", &format!("on. {done}"))?,
-            _ => line(out, "lean", &lean)?,
-        }
-        line(out, "defender", &crate::scan_exclusions::show_text(context, machine))?;
+        let app_windows = switch(crate::app_windows::is_on(context, machine));
+        line(out, crate::app_windows::SETTING, &done_to_windows(app_windows))?;
+        let remote_view = switch(crate::remote_view::allowed(context, machine));
+        line(out, crate::remote_view::SETTING, &done_to_windows(remote_view))?;
+        let lean = match crate::lean::state_text(context, machine) {
+            _ if !crate::lean::is_lean(context, machine) => "off".to_owned(),
+            Some(done) => format!("on. {done}"),
+            None => "on".to_owned(),
+        };
+        line(out, "lean", &done_to_windows(&lean))?;
+        line(out, "defender", &done_to_windows(&crate::scan_exclusions::show_text(context, machine)))?;
     }
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
     line(out, "allow-mcp", &switch(machine.allow_mcp))?;

@@ -109,10 +109,7 @@ pub(super) fn rig_with(
     }
     let machine = make(&context, "work", "Office PC", kind);
     make_token(&context, &machine).unwrap();
-    // The helper answers to the key its last start gave it, as one a viewer started would.
-    let key = "00112233445566778899aabbccddeeff".to_string();
-    crate::helper_key::HelperKey::of(&context, None, crate::app_windows::HELPER).keep(&key).unwrap();
-    let helper = FakeHelper::start(&key);
+    let helper = FakeHelper::left_running(&context);
     context.app_windows = quick();
     let unheard = (!listening).then(UnheardPort::take);
     let port = unheard.as_ref().map_or(helper.port, |unheard| unheard.port);
@@ -121,6 +118,13 @@ pub(super) fn rig_with(
     }
     let qemu = up.then(|| start_process(&context, &machine, port));
     Rig { context, agent, helper, machine, port, _qemu: qemu, _unheard: unheard }
+}
+
+/// Whether a script the agent got ends the app windows helper, and does no more: the rig's stand-in for
+/// each script file is the same word, which is there once then.
+pub(super) fn is_a_helper_stop(asked: &str) -> bool {
+    let told = asked.strip_suffix("script").unwrap_or_default();
+    told.lines().eq(["$helperName = 'app-windows'", "$helperSeconds = 10"])
 }
 
 /// The machine's QEMU, as the system would show it, and the test process as the QEMU the link
@@ -179,11 +183,8 @@ fn a_helper_that_was_started_for_the_look_is_ended_after() {
     assert!(result.is_err(), "the pretend start leaves the port empty");
     let requests = rig.agent.requests.lock().unwrap().clone();
     assert!(requests[0].2.contains("$helperName = 'app-windows'"), "{}", requests[0].2);
-    let last = requests.last().unwrap();
-    assert_eq!(
-        last.2, "$helperName = 'app-windows'\n$helperSeconds = 10\nscript",
-        "what it started is ended after the look"
-    );
+    let (_, _, last) = &requests[requests.len() - 1];
+    assert!(is_a_helper_stop(last), "the look ends what it started: {last}");
 }
 
 #[test]

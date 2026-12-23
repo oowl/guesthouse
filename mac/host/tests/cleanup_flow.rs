@@ -344,6 +344,209 @@ fn an_agent_leaves_a_machine_that_is_being_started_alone() {
     }
 }
 
+impl Support {
+    fn write(&self, throwaway: bool) {
+        let file = self.machine().join("machine.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        json["throwaway"] = throwaway.into();
+        fs::write(file, json.to_string()).unwrap();
+    }
+
+    /// A copy that deletes itself once stopped, as Duplicate makes it.
+    fn mark(&self) {
+        fs::write(self.machine().join("delete-when-stopped"), b"").unwrap();
+        self.write(true);
+    }
+}
+
+/// A graphics process that takes a second, so that there is a time between the two runs.
+fn slow_graphics(support: &Support) {
+    let real = support.0.join("graphics/real");
+    fs::rename(support::graphics_process(&support.0), &real).unwrap();
+    let body = format!("#!/bin/sh\nsleep 1\nexec '{}' \"$@\"\n", real.display());
+    support.script("graphics/guesthouse-pvg-host", &body);
+}
+
+fn guest_restarts(support: &Support) {
+    let control = guesthouse_core::vmm::NativeControl::new(support.run().join("vmm.sock"));
+    guesthouse_core::vmm::VmmControl::reset(&control).unwrap();
+}
+
+#[test]
+fn a_copy_that_is_forced_off_while_its_guest_restarts_goes() {
+    let support = Support::new();
+    support.mark();
+    let agent = support.agent();
+    start(&agent);
+    slow_graphics(&support);
+    let first = support.named("host.pid");
+    guest_restarts(&support);
+    let next = || process::read_file(&support.run().join("host.pid")).is_some_and(|pid| pid != first);
+    wait_for("the next graphics process", next);
+    assert!(op(&agent, "force_off").ok);
+    wait_for("the machine to be off", || state_of_all(&agent).is_none_or(|state| state == "off"));
+    wait_for("the copy to go", || !support.machine().exists());
+}
+
+/// As `state_of`, of a machine that may be gone.
+fn state_of_all(agent: &Agent) -> Option<String> {
+    let list: Response = serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"list"}"#)).unwrap();
+    list.machines.unwrap().into_iter().find(|state| state.machine == VM).map(|state| state.state)
+}
+
+/// Longer than a start that somebody asked for waits. The user's own Restart comes back too.
+#[test]
+fn a_restart_during_a_long_snapshot_comes_back() {
+    let cases = [("Snapshots/lock", 7, false), ("", 12, false), ("Snapshots/lock", 8, true)];
+    let cases = cases.map(|(held, seconds, by_user)| {
+        thread::spawn(move || {
+            let support = Support::new();
+            if !by_user {
+                support.mark();
+            }
+            let agent = support.agent();
+            start(&agent);
+            let first = support.named("machine.pid");
+            fs::create_dir_all(support.machine().join("Snapshots")).unwrap();
+            fs::write(support.machine().join("Snapshots/lock"), b"").unwrap();
+            let lock = File::open(support.machine().join(held)).unwrap();
+            wait_for("the start to let go", || lock.try_lock().is_ok());
+            if by_user {
+                assert!(op(&agent, "restart").ok);
+            } else {
+                guest_restarts(&support);
+            }
+            thread::sleep(Duration::from_secs(seconds));
+            assert_eq!(state_of_all(&agent).as_deref(), Some("starting"), "{held} {by_user}");
+            drop(lock);
+            wait_for("the machine to come back", || state_of_all(&agent).as_deref() == Some("running"));
+            assert_ne!(support.named("machine.pid"), first);
+            assert!(op(&agent, "force_off").ok);
+            if by_user {
+                wait_for("the machine to be off", || state_of(&agent) == "off");
+            } else {
+                wait_for("the copy to go", || !support.machine().exists());
+            }
+        })
+    });
+    let ended = cases.map(|case| case.join());
+    assert!(ended.iter().all(Result::is_ok));
+}
+
+/// An older version turned Throwaway off and left the mark. The guest restarts and does not come back.
+#[test]
+fn a_failed_restart_does_not_delete_a_machine_that_is_no_throwaway() {
+    let cases = ["no graphics", "graphics", "vmm", "again and again"].map(|broken| {
+        thread::spawn(move || {
+            let support = Support::new();
+            support.mark();
+            support.write(false);
+            let agent = support.agent();
+            start(&agent);
+            let fails = "#!/bin/sh\nexit 1\n";
+            let graphics = "graphics/guesthouse-pvg-host";
+            // A link to the stand-in, or a file that runs: not to be written over.
+            let replace = |name: &str| {
+                fs::remove_file(support.0.join(name)).unwrap();
+                support.script(name, fails);
+            };
+            match broken {
+                "no graphics" => fs::remove_file(support.0.join(graphics)).unwrap(),
+                "graphics" => replace(graphics),
+                "vmm" => replace("vmm/guesthouse-vmm"),
+                _ => {
+                    for _ in 0..5 {
+                        let before = support.named("machine.pid");
+                        guest_restarts(&support);
+                        wait_for("the machine to come back", || {
+                            let now = process::read_file(&support.run().join("machine.pid"));
+                            now.is_some_and(|now| now != before) && state_of(&agent) == "running"
+                        });
+                    }
+                }
+            }
+            guest_restarts(&support);
+            wait_for("the restart to fail", || state_of_all(&agent).as_deref() != Some("starting"));
+            wait_for("the restart to fail", || state_of_all(&agent).is_none_or(|state| state == "failed"));
+            thread::sleep(Duration::from_secs(1));
+            assert!(support.machine().join("disk.img").exists(), "{broken}");
+        })
+    });
+    let ended = cases.map(|case| case.join());
+    assert!(ended.iter().all(Result::is_ok));
+}
+
+/// The graphics process takes a moment, and then there is one or there is none.
+#[test]
+fn a_force_off_calls_a_start_off() {
+    for fails in [false, true] {
+        let support = Support::new();
+        let agent = support.agent();
+        let graphics = support::graphics_process(&support.0);
+        // The link's target is the stand-in itself: it gets another name, and is not written over.
+        let real = support.0.join("graphics/real");
+        fs::rename(&graphics, &real).unwrap();
+        let then = if fails { "exit 1".into() } else { format!("exec '{}' \"$@\"", real.display()) };
+        support.script("graphics/guesthouse-pvg-host", &format!("#!/bin/sh\nsleep 1\n{then}\n"));
+        assert!(op(&agent, "start").ok);
+        wait_for("the graphics process to start", || support.run().join("host.pid").exists());
+        assert!(op(&agent, "force_off").ok);
+        wait_for("the start to be off", || state_of(&agent) == "off");
+        assert!(!support.run().join("fake-vmm.args").exists(), "it was started after all");
+        assert!(!support.run().join("host.pid").exists());
+    }
+}
+
+#[test]
+fn a_start_does_not_wait_for_a_snapshot_without_end() {
+    let support = Support::new();
+    let snapshots = support.machine().join("Snapshots");
+    fs::create_dir_all(&snapshots).unwrap();
+    let lock = File::create(snapshots.join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (done, answer) = std::sync::mpsc::channel();
+    let agent = support.agent();
+    let asked = agent.clone();
+    thread::spawn(move || done.send(op(&asked, "start").error));
+    let error = answer.recv_timeout(WAIT).expect("the start waits for ever");
+    assert_eq!(error.as_deref(), Some("A snapshot of vm is still being taken or put back."));
+    drop(lock);
+    start(&agent);
+    assert!(op(&agent, "force_off").ok);
+    wait_for("the run to end", || state_of(&agent) == "off");
+}
+
+#[test]
+fn a_start_in_the_background_tells_of_a_vmm_that_ends_at_once() {
+    let support = Support::new();
+    // It gets as far as its own pid file, which says that it has all its helpers.
+    support::vmm_binary(&support.0);
+    let body = "#!/bin/sh\necho $$ > vmm.pid\nsleep 0.3\nrm vmm.pid\necho 'vmm: no memory' >&2\nexit 1\n";
+    let bad = support.script("vmm/bad-vmm", body);
+    let output = start_in_background(&support, &bad);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(said.contains("Could not start vm: vmm: no memory"), "{said}");
+}
+
+/// `guesthouse-vm start --no-wait` with the VMM `vmm` and no agent.
+fn start_in_background(support: &Support, vmm: &Path) -> std::process::Output {
+    // A copy in a folder of its own: it takes the programs beside it first, and the build folder can
+    // have real ones.
+    let cli = support.0.join("guesthouse-vm");
+    fs::copy(env!("CARGO_BIN_EXE_guesthouse-vm"), &cli).unwrap();
+    Command::new(cli)
+        .args(["start", VM, "--no-wait"])
+        .env("HOME", &support.0)
+        .env("GUESTHOUSE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_REQUIRE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_VMM_BIN", vmm)
+        .env("GUESTHOUSE_PVG_HOST", support::graphics_process(&support.0))
+        .env("GUESTHOUSE_VDEC", support.script("guesthouse-vdec", SLOW_DECODER))
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn a_start_in_the_background_lasts_until_the_vmm_has_its_helpers() {
     let support = Support::new();

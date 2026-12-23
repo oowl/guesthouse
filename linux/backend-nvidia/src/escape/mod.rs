@@ -120,7 +120,10 @@ pub fn answer<R: Rm>(device: &mut Device<R>, facts: EscapeFacts<'_>, data: &mut 
         FUNCTION_PHYSICAL_OF_LOGICAL => logical_gpus::physical_of(device.gpu_id()?, data),
         FUNCTION_CHECK_DISPLAY => {}
         FUNCTION_RUNTIME_GPU_RANGE => gpu_range::answer(data),
-        FUNCTION_VIDEO_MEMORY => video_memory::answer((facts.books.memory)(), data),
+        FUNCTION_VIDEO_MEMORY => match device.unified_share().zip(device.unified_free()) {
+            Some((share, free)) => video_memory::unified(share, free, data),
+            None => video_memory::answer((facts.books.memory)(), data),
+        },
         FUNCTION_LIST_NODES => node_list::answer(facts.nodes, data),
         FUNCTION_TIMER_PAGE => timer_page::answer(data),
         _ => put(data, HEADER_SIZE_FIELD, HEADER_SIZE),

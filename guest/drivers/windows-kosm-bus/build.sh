@@ -37,6 +37,14 @@ run_syntax_check() {
 	"$cc" -std=c11 -Wall -Wextra -Werror -I"$src/include" \
 		"$src/test/abi_test.c" -o "$tmp_abi"
 	"$tmp_abi"
+	# The driver's own code with the kernel calls the feed makes; the rest of it is left out.
+	echo "feed-test: test/audio_feed_test.c"
+	case $(uname) in Darwin) strip=-Wl,-dead_strip ;; *) strip=-Wl,--gc-sections ;; esac
+	"$cc" -std=c11 -Wall -Wextra -Werror -Wno-unused-function -fshort-wchar -O1 \
+		-ffunction-sections -fdata-sections "$strip" \
+		-I"$src/include" -I"$src/test/wdk_stub" \
+		"$src/test/audio_feed_test.c" -o "$tmp_abi"
+	"$tmp_abi"
 	rm -f "$tmp_abi"
 	trap - EXIT INT TERM
 	echo "syntax-check: ALL 5 drivers and C11 ABI test PASSED"

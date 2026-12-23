@@ -3,10 +3,14 @@
 //! validation, CSPRNG seeding, and NAT socket budget helpers shared across
 //! Kosm-Net (`kosm-bus-host`) and VirtIO-Net (`guesthouse-vmm`).
 
+#[cfg(target_os = "linux")]
+use super::address_watch::AddressWatch;
 use guesthouse_kosm_bus_proto::{
     KOSM_NET_DEFAULT_DNS_IPV4, KOSM_NET_DEFAULT_GUEST_IPV4, KOSM_NET_DEFAULT_GW_IPV4,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Standard DNS wire header size (RFC 1035 Section 4.1.1).
@@ -45,6 +49,7 @@ const MAX_DNS_PTR_HOPS: usize = 16;
 const DNS_RR_TYPE_OPT: u16 = 41;
 
 /// Returns a cryptographically random 64-bit integer seeded from the OS CSPRNG.
+#[cfg(target_os = "macos")]
 pub fn random_u64() -> u64 {
     let mut bytes = [0u8; 8];
     // SAFETY: `bytes` is a valid 8-byte writable stack buffer.
@@ -52,6 +57,11 @@ pub fn random_u64() -> u64 {
         libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len());
     }
     u64::from_ne_bytes(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub fn random_u64() -> u64 {
+    crate::shm::csprng_u64().expect("getrandom for Kosm-Net")
 }
 
 /// Process-FD-aware NAT socket budget shared by TCP, UDP, DNS, and ICMP proxies.
@@ -64,23 +74,33 @@ pub struct NatBudget {
     pub max_icmp: usize,
 }
 
+pub(super) fn current_nofile_limit() -> usize {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `rl` is a valid mutable `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+        usize::try_from(rl.rlim_cur).unwrap_or(usize::MAX)
+    } else {
+        256
+    }
+}
+
 impl NatBudget {
     /// Derives a safe NAT socket budget from the current process `RLIMIT_NOFILE`,
     /// leaving FD headroom for disks, IPC sockets, pipes, and control threads.
     pub fn for_current_rlimit(desired_total: usize) -> Self {
-        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: `rl` is a valid mutable `libc::rlimit`.
-        let rlim_cur = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
-            rl.rlim_cur as usize
-        } else {
-            256
-        };
+        Self::with_limit(current_nofile_limit(), desired_total)
+    }
 
-        // Reserve at least 128 FDs for non-network subsystems when soft limit allows,
-        // or half the soft limit if the process runs under a tiny RLIMIT_NOFILE.
-        let safe_cap = if rlim_cur >= 256 { rlim_cur.saturating_sub(128) } else { rlim_cur / 2 };
-        let total = desired_total.min(safe_cap).clamp(16, 512);
-        Self::from_total(total)
+    /// Build the Kosm-Net budget from a previously captured soft `RLIMIT_NOFILE`.
+    pub fn for_rlimit(nofile: usize) -> Self {
+        Self::with_limit(nofile, 512)
+    }
+
+    fn with_limit(nofile: usize, desired_total: usize) -> Self {
+        // Reserve at least 128 FDs for non-network subsystems when the soft limit
+        // allows, or half the soft limit for small limits.
+        let safe_cap = if nofile >= 256 { nofile - 128 } else { nofile / 2 };
+        Self::from_total(desired_total.min(safe_cap).min(512))
     }
 
     /// Constructs proportional per-protocol caps bounded by `total_sockets`.
@@ -282,40 +302,67 @@ pub fn is_static_blocked_ip(ip: IpAddr, host_loopback: bool) -> bool {
 // Dynamic Egress Policy (Static Rules + Cached Host Interface IPs)
 // ---------------------------------------------------------------------------
 
+/// Addresses and directed broadcasts from a single interface enumeration.
+#[derive(Clone, Default)]
+pub(super) struct HostIpSnapshot {
+    pub(super) v4: Vec<Ipv4Addr>,
+    pub(super) v6: Vec<Ipv6Addr>,
+    pub(super) bcast_v4: Vec<Ipv4Addr>,
+    /// See [`subnet_router_anycast_v6`]. Empty on macOS.
+    pub(super) anycast_v6: Vec<Ipv6Addr>,
+}
+
 /// Unified outbound egress validator shared between Kosm-Net and VirtIO-Net.
 ///
-/// Caches all local macOS interface IPv4/IPv6 addresses and IPv4 subnet directed
-/// broadcasts via `libc::getifaddrs()`, refreshing periodically (default every 5 s),
-/// so a guest with `host_loopback == false` cannot reach host services bound to
-/// `0.0.0.0` / `[::]` through `en0`, `utun*`, `bridge*`, or `awdl0`.
+/// Blocks access to host services bound to `0.0.0.0` / `[::]` through any host
+/// interface when `host_loopback == false`. Confined Linux helpers can't open a netlink socket to
+/// ask for them again, and have an `AddressWatch` from before.
 pub struct EgressPolicy {
     host_loopback: bool,
-    discovered_v4: Vec<Ipv4Addr>,
-    discovered_v6: Vec<Ipv6Addr>,
-    discovered_bcast_v4: Vec<Ipv4Addr>,
+    /// Nothing is let out at all, whatever the address.
+    closed: bool,
+    discovered: HostIpSnapshot,
     extra_v4: Vec<Ipv4Addr>,
     extra_v6: Vec<Ipv6Addr>,
     extra_bcast_v4: Vec<Ipv4Addr>,
-    last_refresh: Instant,
-    refresh_interval: Duration,
+    last_refresh: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    watch: Option<Arc<AddressWatch>>,
+    /// The addresses changed and could not be read, so nothing is let out until they can.
+    unread: bool,
 }
 
 impl EgressPolicy {
     /// Creates a new policy and performs an initial `getifaddrs()` snapshot.
     pub fn new(host_loopback: bool) -> Self {
-        let mut policy = Self {
+        Self::from_snapshot(host_loopback, snapshot_host_ips(), true)
+    }
+
+    pub(super) fn from_snapshot(host_loopback: bool, discovered: HostIpSnapshot, refresh: bool) -> Self {
+        Self {
             host_loopback,
-            discovered_v4: Vec::new(),
-            discovered_v6: Vec::new(),
-            discovered_bcast_v4: Vec::new(),
+            closed: false,
+            discovered,
             extra_v4: Vec::new(),
             extra_v6: Vec::new(),
             extra_bcast_v4: Vec::new(),
-            last_refresh: Instant::now(),
-            refresh_interval: DEFAULT_HOST_IP_REFRESH,
-        };
-        policy.refresh_host_ips();
-        policy
+            last_refresh: refresh.then(Instant::now),
+            #[cfg(target_os = "linux")]
+            watch: None,
+            unread: false,
+        }
+    }
+
+    /// The same policy, with the addresses the host has at the time of each check. The snapshot may
+    /// be from long before.
+    #[cfg(target_os = "linux")]
+    pub(super) fn watching(self, watch: Arc<AddressWatch>) -> Self {
+        Self { watch: Some(watch), unread: true, ..self }
+    }
+
+    /// The same policy with every destination blocked, for a guest only the host's forwards reach.
+    pub(super) fn closed(self) -> Self {
+        Self { closed: true, ..self }
     }
 
     #[inline]
@@ -352,32 +399,38 @@ impl EgressPolicy {
     /// Returns all currently cached host interface IPs (discovered + injected).
     pub fn host_interface_ips(&self) -> Vec<IpAddr> {
         let mut out = Vec::with_capacity(
-            self.discovered_v4.len() + self.discovered_v6.len() + self.extra_v4.len() + self.extra_v6.len(),
+            self.discovered.v4.len() + self.discovered.v6.len() + self.extra_v4.len() + self.extra_v6.len(),
         );
-        for &ip in self.discovered_v4.iter().chain(self.extra_v4.iter()) {
+        for &ip in self.discovered.v4.iter().chain(self.extra_v4.iter()) {
             out.push(IpAddr::V4(ip));
         }
-        for &ip in self.discovered_v6.iter().chain(self.extra_v6.iter()) {
+        for &ip in self.discovered.v6.iter().chain(self.extra_v6.iter()) {
             out.push(IpAddr::V6(ip));
         }
         out
     }
 
-    /// Refreshes the cached host interface IPs if `refresh_interval` has elapsed.
+    /// Refreshes the cached interfaces periodically when discovery is available.
     #[inline]
     pub fn maybe_refresh(&mut self) {
-        if self.last_refresh.elapsed() >= self.refresh_interval {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &self.watch {
+            if watch.changed() || self.unread {
+                let read = watch.addresses();
+                self.unread = read.is_err();
+                self.discovered = read.unwrap_or_default();
+            }
+            return;
+        }
+        if self.last_refresh.is_some_and(|last| last.elapsed() >= DEFAULT_HOST_IP_REFRESH) {
             self.refresh_host_ips();
         }
     }
 
-    /// Immediately snapshots all local macOS interface addresses via `libc::getifaddrs()`.
+    /// Immediately snapshots all local interface addresses via `libc::getifaddrs()`.
     pub fn refresh_host_ips(&mut self) {
-        self.last_refresh = Instant::now();
-        let (v4, v6, bcast_v4) = enumerate_host_interface_ips();
-        self.discovered_v4 = v4;
-        self.discovered_v6 = v6;
-        self.discovered_bcast_v4 = bcast_v4;
+        self.discovered = snapshot_host_ips();
+        self.last_refresh = self.last_refresh.map(|_| Instant::now());
     }
 
     /// Returns `true` if an outbound IPv4 destination must be blocked (refreshing host IPs if due).
@@ -400,14 +453,14 @@ impl EgressPolicy {
 
     /// Non-refreshing IPv4 egress check against static rules and cached host IPs/broadcasts.
     pub fn is_blocked_v4_cached(&self, ip: Ipv4Addr) -> bool {
-        if is_static_blocked_v4(ip, self.host_loopback) {
+        if self.closed || self.unread || is_static_blocked_v4(ip, self.host_loopback) {
             return true;
         }
         // Directed subnet broadcasts on any host interface are always blocked.
-        if self.discovered_bcast_v4.contains(&ip) || self.extra_bcast_v4.contains(&ip) {
+        if self.discovered.bcast_v4.contains(&ip) || self.extra_bcast_v4.contains(&ip) {
             return true;
         }
-        if !self.host_loopback && (self.discovered_v4.contains(&ip) || self.extra_v4.contains(&ip)) {
+        if !self.host_loopback && (self.discovered.v4.contains(&ip) || self.extra_v4.contains(&ip)) {
             return true;
         }
         false
@@ -416,6 +469,9 @@ impl EgressPolicy {
     /// Non-refreshing IPv6 egress check against static rules, recursive IPv4-mapped rules,
     /// and cached host IPs.
     pub fn is_blocked_v6_cached(&self, ip: Ipv6Addr) -> bool {
+        if self.closed || self.unread {
+            return true;
+        }
         let s = ip.segments();
         // IPv4-mapped (::ffff:0:0/96): recursively check full IPv4 policy (including host IPs!).
         if s[0..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff {
@@ -424,10 +480,9 @@ impl EgressPolicy {
         if is_static_blocked_v6(ip, self.host_loopback) {
             return true;
         }
-        if !self.host_loopback && (self.discovered_v6.contains(&ip) || self.extra_v6.contains(&ip)) {
-            return true;
-        }
-        false
+        let found = &self.discovered;
+        !self.host_loopback
+            && (found.v6.contains(&ip) || found.anycast_v6.contains(&ip) || self.extra_v6.contains(&ip))
     }
 
     /// Non-refreshing IPv4/IPv6 egress check.
@@ -440,13 +495,27 @@ impl EgressPolicy {
     }
 }
 
-fn directed_broadcast_v4(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+pub(super) fn directed_broadcast_v4(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
     let mask_bits = u32::from(netmask);
     // Skip /32 point-to-point, /31 RFC 3021, and /0 default masks.
     if mask_bits == 0 || mask_bits >= 0xffff_fffe {
         return None;
     }
     Some(Ipv4Addr::from(u32::from(ip) | !mask_bits))
+}
+
+/// The address that means any router of a subnet (RFC 4291, 2.6.1), which is the host's too on each
+/// subnet it has an address in, once Linux forwards IPv6. It is in no list of the host's addresses, and
+/// nothing tells of the forwarding being turned on, so it counts as the host's all the time. A prefix
+/// that leaves it no room has none (RFC 6164), as in the kernel.
+#[cfg(target_os = "linux")]
+pub(super) fn subnet_router_anycast_v6(ip: Ipv6Addr, prefix: u32) -> Option<Ipv6Addr> {
+    const LONGEST_PREFIX: u32 = 126;
+    if !(1..=LONGEST_PREFIX).contains(&prefix) {
+        return None;
+    }
+    let anycast = Ipv6Addr::from(ip.to_bits() & (u128::MAX << (u128::BITS - prefix)));
+    (!anycast.is_unspecified()).then_some(anycast)
 }
 
 struct IfAddrsGuard(*mut libc::ifaddrs);
@@ -460,17 +529,19 @@ impl Drop for IfAddrsGuard {
     }
 }
 
-fn enumerate_host_interface_ips() -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>, Vec<Ipv4Addr>) {
+pub(super) fn snapshot_host_ips() -> HostIpSnapshot {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `head` is a valid out-pointer for `getifaddrs`.
     if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return HostIpSnapshot::default();
     }
     let _guard = IfAddrsGuard(head);
 
     let mut v4_list = Vec::new();
     let mut v6_list = Vec::new();
     let mut bcast_v4_list = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+    let mut anycast_v6 = Vec::new();
 
     let mut cur = head;
     while !cur.is_null() {
@@ -501,12 +572,16 @@ fn enumerate_host_interface_ips() -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>, Vec<Ipv4Addr
                             }
                         }
                     }
-                    if (ifa.ifa_flags & (libc::IFF_BROADCAST as u32)) != 0 && !ifa.ifa_dstaddr.is_null() {
+                    #[cfg(target_os = "macos")]
+                    let dst = ifa.ifa_dstaddr;
+                    #[cfg(target_os = "linux")]
+                    let dst = ifa.ifa_ifu;
+                    if (ifa.ifa_flags & (libc::IFF_BROADCAST as u32)) != 0 && !dst.is_null() {
                         // SAFETY: `ifa_dstaddr` holds broadcast address when `IFF_BROADCAST` is set.
-                        let dst_family = i32::from(unsafe { (*ifa.ifa_dstaddr).sa_family });
+                        let dst_family = i32::from(unsafe { (*dst).sa_family });
                         if dst_family == libc::AF_INET {
                             // SAFETY: `ifa_dstaddr` is an `AF_INET` `sockaddr_in`.
-                            let bsin = unsafe { &*(ifa.ifa_dstaddr.cast::<libc::sockaddr_in>()) };
+                            let bsin = unsafe { &*(dst.cast::<libc::sockaddr_in>()) };
                             let bcast = Ipv4Addr::from(bsin.sin_addr.s_addr.to_ne_bytes());
                             if !bcast.is_unspecified() && !bcast_v4_list.contains(&bcast) {
                                 bcast_v4_list.push(bcast);
@@ -521,6 +596,13 @@ fn enumerate_host_interface_ips() -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>, Vec<Ipv4Addr
                     if !v6_list.contains(&ip6) {
                         v6_list.push(ip6);
                     }
+                    #[cfg(target_os = "linux")]
+                    if !ifa.ifa_netmask.is_null() {
+                        // SAFETY: glibc and musl give an `AF_INET6` address a netmask of the same kind.
+                        let mask = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in6>()) };
+                        let prefix = u128::from_be_bytes(mask.sin6_addr.s6_addr).leading_ones();
+                        anycast_v6.extend(subnet_router_anycast_v6(ip6, prefix));
+                    }
                 }
                 _ => {}
             }
@@ -528,7 +610,7 @@ fn enumerate_host_interface_ips() -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>, Vec<Ipv4Addr
         cur = ifa.ifa_next;
     }
 
-    (v4_list, v6_list, bcast_v4_list)
+    HostIpSnapshot { v4: v4_list, v6: v6_list, bcast_v4: bcast_v4_list, anycast_v6 }
 }
 
 // ---------------------------------------------------------------------------
@@ -685,6 +767,20 @@ pub fn validate_dns_response(pkt: &[u8], expected_tx_id: u16) -> bool {
 // Upstream DNS Server Discovery (/etc/resolv.conf)
 // ---------------------------------------------------------------------------
 
+pub(super) fn add_dns_server(servers: &mut Vec<SocketAddr>, ip: IpAddr) {
+    let usable = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] != 0 && !v4.is_link_local() && o[0] < 224
+        }
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unicast_link_local(),
+    };
+    let server = SocketAddr::new(ip, DNS_PORT);
+    if usable && !servers.contains(&server) {
+        servers.push(server);
+    }
+}
+
 /// Parses `/etc/resolv.conf` content into upstream DNS resolver endpoints (port 53).
 ///
 /// Rejects unspecified, multicast, broadcast, and link-local (`169.254.0.0/16`, `fe80::/10`)
@@ -708,22 +804,7 @@ pub fn parse_resolv_conf_servers(contents: &str) -> Vec<SocketAddr> {
             let Ok(ip) = raw_ip.parse::<IpAddr>() else {
                 continue;
             };
-            let usable = match ip {
-                IpAddr::V4(v4) => {
-                    let o = v4.octets();
-                    o[0] != 0 && !(o[0] == 169 && o[1] == 254) && o[0] < 224
-                }
-                IpAddr::V6(v6) => {
-                    let s = v6.segments();
-                    !v6.is_unspecified() && !v6.is_multicast() && (s[0] & 0xffc0) != 0xfe80
-                }
-            };
-            if usable {
-                let sa = SocketAddr::new(ip, DNS_PORT);
-                if !servers.contains(&sa) {
-                    servers.push(sa);
-                }
-            }
+            add_dns_server(&mut servers, ip);
         }
     }
     if servers.is_empty() {
@@ -747,4 +828,38 @@ pub fn discover_upstream_dns_v4() -> SocketAddrV4 {
         }
     }
     SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), DNS_PORT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prebound_interface_addresses_and_nofile_limit() {
+        let v4 = Ipv4Addr::new(192, 168, 42, 17);
+        let v6 = "fd42:abcd::17".parse::<Ipv6Addr>().unwrap();
+        let broadcast = Ipv4Addr::new(192, 168, 42, 255);
+        let snapshot =
+            HostIpSnapshot { v4: vec![v4], v6: vec![v6], bcast_v4: vec![broadcast], anycast_v6: Vec::new() };
+        let mut restricted = EgressPolicy::from_snapshot(false, snapshot.clone(), false);
+        let mut allowed = EgressPolicy::from_snapshot(true, snapshot, false);
+        for ip in [IpAddr::V4(v4), IpAddr::V6(v6), IpAddr::V6(v4.to_ipv6_mapped())] {
+            assert!(restricted.is_blocked_ip(ip));
+            assert!(!allowed.is_blocked_ip(ip));
+        }
+        assert!(allowed.is_blocked_v4(broadcast));
+        assert!(!restricted.is_blocked_v4(Ipv4Addr::new(192, 168, 42, 18)));
+
+        // A closed policy lets nothing out, not even what the open one allows.
+        let snapshot = HostIpSnapshot::default();
+        let mut closed = EgressPolicy::from_snapshot(true, snapshot, false).closed();
+        for ip in ["9.9.9.9", "192.168.42.18", "127.0.0.1", "2620:fe::fe", "::1", "::ffff:9.9.9.9"] {
+            assert!(closed.is_blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
+
+        assert_eq!(NatBudget::for_rlimit(96).total_sockets, 48);
+        assert_eq!(NatBudget::for_rlimit(384), NatBudget::from_total(256));
+        assert_eq!(NatBudget::for_rlimit(usize::MAX).total_sockets, 512);
+        assert_eq!(NatBudget::for_rlimit(current_nofile_limit()), NatBudget::for_current_rlimit(512));
+    }
 }

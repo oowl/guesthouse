@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
-/* Thin macOS vmnet.framework C shim for bridged networking in net-helper. */
+/* macOS network helper bindings for vmnet.framework and the system resolver. */
 
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <resolv.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <vmnet/vmnet.h>
@@ -225,4 +228,37 @@ void gh_vmnet_close(struct gh_vmnet_handle *h) {
     gh_vmnet_stop_and_release_iface(h->iface, h->queue);
     dispatch_release(h->queue);
     free(h);
+}
+
+/* Read the default resolver with a private res_state. Resolve the symbols here
+ * so existing C users of libkosm_bus_host.a need no additional linker flags.
+ * Return IPv6 addresses in network byte order, mapping IPv4 into ::ffff:0:0/96. */
+size_t gh_net_dns_servers(uint8_t (*addresses)[16], size_t capacity) {
+    void *lib = dlopen("/usr/lib/libresolv.9.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        return 0;
+    }
+    __typeof__(&res_ninit) init = dlsym(lib, "res_9_ninit");
+    __typeof__(&res_getservers) get_servers = dlsym(lib, "res_9_getservers");
+    __typeof__(&res_ndestroy) destroy = dlsym(lib, "res_9_ndestroy");
+    struct __res_state state = {0};
+    union res_sockaddr_union servers[MAXNS] = {0};
+    int count = 0;
+    if (init && get_servers && destroy && init(&state) == 0) {
+        count = get_servers(&state, servers, MAXNS);
+        destroy(&state);
+    }
+    dlclose(lib);
+
+    size_t written = 0;
+    for (int i = 0; i < count && i < MAXNS && written < capacity; ++i) {
+        if (servers[i].sin.sin_family == AF_INET) {
+            memset(addresses[written], 0, 10);
+            addresses[written][10] = addresses[written][11] = 0xff;
+            memcpy(addresses[written++] + 12, &servers[i].sin.sin_addr, 4);
+        } else if (servers[i].sin6.sin6_family == AF_INET6 && servers[i].sin6.sin6_scope_id == 0) {
+            memcpy(addresses[written++], &servers[i].sin6.sin6_addr, 16);
+        }
+    }
+    return written;
 }

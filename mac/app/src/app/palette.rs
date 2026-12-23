@@ -36,7 +36,8 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         let shuts_down = m.power_menu.iter().any(|entry| entry.ask == PowerAsk::ShutDown && entry.enabled);
         let power = match m.status {
             MachineStatus::Paused => Some(("continue", "Continue", "")),
-            _ if shuts_down => Some(("toggle", "Shut Down", "")),
+            // While it is stopping, the toggle is Force Off, which has to be chosen by that name.
+            _ if shuts_down && m.status != MachineStatus::Stopping => Some(("toggle", "Shut Down", "")),
             _ if m.can_start => Some(("toggle", "Start", "Cmd+Return")),
             _ => None,
         };

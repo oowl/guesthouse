@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Discovery of the native `guesthouse-vmm` executable and companion `guesthouse-fsd` helper.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -20,8 +19,7 @@ const FSD_BINARY: &str = "guesthouse-fsd";
 /// Search order:
 /// 1. Explicit `env_bin` (`GUESTHOUSE_VMM_BIN`).
 /// 2. Sibling `guesthouse-vmm` next to `qemu` (and its canonical path).
-/// 3. App-bundle `Contents/Helpers/guesthouse-vmm` relative to `current_exe` (or sibling inside
-///    `Helpers/`).
+/// 3. `Contents/Helpers/guesthouse-vmm` in the app bundle `current_exe` belongs to.
 /// 4. `/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vmm` when `allow_app_bundle` is set.
 pub fn find_native_vmm_binary_in(
     env_bin: Option<&Path>,
@@ -44,18 +42,10 @@ pub fn find_native_vmm_binary_in(
             }
         }
     }
-    if let Some(exe) = current_exe {
-        if let Some(helpers) = crate::tools::helpers_beside(exe) {
-            let candidate = helpers.join(NATIVE_VMM_BINARY);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        if exe.parent().and_then(Path::file_name) == Some(OsStr::new("Helpers")) {
-            let candidate = exe.with_file_name(NATIVE_VMM_BINARY);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
+    if let Some(helpers) = current_exe.and_then(crate::tools::helpers_beside) {
+        let candidate = helpers.join(NATIVE_VMM_BINARY);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
     }
     if allow_app_bundle {

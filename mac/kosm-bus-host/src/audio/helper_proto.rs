@@ -5,9 +5,10 @@
 //! `AudioHelperServer` (`guesthouse-kosm-helper audio-helper`) are fixed 24-byte
 //! `#[repr(C)]` frames with zero variable-length allocations.
 
-use crate::shm::{c_path, set_cloexec, set_nosigpipe};
+pub(crate) use crate::os_fd::set_sock_nosigpipe;
+use crate::shm::{c_path, set_cloexec};
 use guesthouse_kosm_bus_proto::KOSM_BUS_BAR4_AUDIO_SIZE;
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -41,20 +42,6 @@ const HELLO_FLAG_ENABLE_CAPTURE: u8 = 1 << 1;
 pub(super) const ASUP_REP_OK: u8 = 1;
 pub(super) const ASUP_REP_MIXER_STATE: u8 = 2;
 pub(super) const ASUP_REP_ERROR: u8 = 3;
-
-const PROC_PIDLISTFDS: c_int = 1;
-const PROX_FDTYPE_PSHM: u32 = 3;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct ProcFdInfo {
-    proc_fd: i32,
-    proc_fdtype: u32,
-}
-
-unsafe extern "C" {
-    fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
-}
 
 /// Decoded payload of an `ASUP_REQ_HELLO` frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,25 +271,6 @@ impl AsupRepMsg {
     }
 }
 
-/// Sets both `SO_NOSIGPIPE` (socket option) and `F_SETNOSIGPIPE` (`fcntl`) on an AF_UNIX socket.
-pub(super) fn set_sock_nosigpipe(fd: RawFd) -> io::Result<()> {
-    let one: c_int = 1;
-    // SAFETY: `fd` is a valid socket descriptor and `&one` points to a `c_int`.
-    if unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&raw const one).cast(),
-            size_of::<c_int>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    set_nosigpipe(fd)
-}
-
 /// Canonicalizes `path`'s parent directory (e.g. `/tmp` -> `/private/tmp`) when the resulting
 /// path fits within `sockaddr_un::sun_path`, so `unlink` on Drop succeeds inside strict Seatbelt
 /// profiles without traversing directory symlinks.
@@ -361,78 +329,7 @@ pub(super) fn reject_symlink_socket_path(path: &Path, label: &str, allow_missing
     Ok(())
 }
 
-/// Verifies that `fd` is a Darwin anonymous POSIX SHM descriptor (`PROX_FDTYPE_PSHM`)
-/// whose size matches `expected_size` bytes.
-pub(super) fn validate_pshm_fd(fd: RawFd, expected_size: u64) -> io::Result<()> {
-    // SAFETY: zeroed `stat` populated by `fstat`.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if st.st_size < 0 || st.st_size as u64 != expected_size {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("received SHM FD size {} != expected {expected_size}", st.st_size),
-        ));
-    }
-
-    let pid = std::process::id() as c_int;
-    // SAFETY: querying required buffer size for this process's FD table.
-    let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if needed <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let count = (needed as usize / size_of::<ProcFdInfo>()) + 32;
-    let mut infos = vec![ProcFdInfo::default(); count];
-    // SAFETY: `infos` has space for `count` `ProcFdInfo` entries.
-    let bytes = unsafe {
-        proc_pidinfo(
-            pid,
-            PROC_PIDLISTFDS,
-            0,
-            infos.as_mut_ptr().cast(),
-            (infos.len() * size_of::<ProcFdInfo>()) as c_int,
-        )
-    };
-    if bytes <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let n = bytes as usize / size_of::<ProcFdInfo>();
-    let fd_type = infos[..n].iter().find(|info| info.proc_fd == fd).map(|info| info.proc_fdtype);
-    if fd_type != Some(PROX_FDTYPE_PSHM) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("received FD type {fd_type:?} is not PROX_FDTYPE_PSHM"),
-        ));
-    }
-    Ok(())
-}
-
-/// Verifies that `fd` is a FIFO/pipe descriptor with the expected read or write access mode.
-pub(super) fn validate_pipe_fd(fd: RawFd, want_write: bool) -> io::Result<()> {
-    // SAFETY: zeroed `stat` populated by `fstat`.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "received FD is not a pipe"));
-    }
-    // SAFETY: `fd` is a valid open descriptor.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let acc = flags & libc::O_ACCMODE;
-    if want_write {
-        if acc == libc::O_RDONLY {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "irq pipe FD is not writable"));
-        }
-    } else if acc == libc::O_WRONLY {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "doorbell pipe FD is not readable"));
-    }
-    Ok(())
-}
+pub(super) use crate::os_fd::validate_pshm_fd;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SendMsgOutcome {
@@ -471,7 +368,7 @@ pub(super) fn send_msg_with_fds(
         assert!(cmsg_space <= size_of::<CmsgBuf>());
 
         msg.msg_control = ctrl.0.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as libc::socklen_t;
+        msg.msg_controllen = cmsg_space as _;
 
         // SAFETY: `msg_control` is 8-byte aligned with at least `cmsg_space` bytes.
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -482,7 +379,7 @@ pub(super) fn send_msg_with_fds(
         unsafe {
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = cmsg_len;
+            (*cmsg).cmsg_len = cmsg_len as _;
             std::ptr::copy_nonoverlapping(
                 fds.as_ptr().cast::<u8>(),
                 libc::CMSG_DATA(cmsg),
@@ -493,7 +390,7 @@ pub(super) fn send_msg_with_fds(
 
     loop {
         // SAFETY: `msg` references live stack `payload` and `ctrl` buffers.
-        let n = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+        let n = unsafe { libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS) };
         if n == payload.len() as isize {
             return Ok(SendMsgOutcome::Sent);
         }
@@ -533,26 +430,7 @@ pub(super) enum RecvMsgOutcome {
 }
 
 #[cfg(test)]
-pub(super) fn open_fd_count() -> usize {
-    let pid = std::process::id() as c_int;
-    // SAFETY: querying required buffer size for this process's FD table.
-    let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    assert!(needed > 0, "proc_pidinfo(PROC_PIDLISTFDS) size query failed: {}", io::Error::last_os_error());
-    let cap = (needed as usize / size_of::<ProcFdInfo>()) + 64;
-    let mut infos = vec![ProcFdInfo::default(); cap];
-    // SAFETY: `infos` has space for `cap` `ProcFdInfo` entries.
-    let bytes = unsafe {
-        proc_pidinfo(
-            pid,
-            PROC_PIDLISTFDS,
-            0,
-            infos.as_mut_ptr().cast(),
-            (infos.len() * size_of::<ProcFdInfo>()) as c_int,
-        )
-    };
-    assert!(bytes > 0, "proc_pidinfo(PROC_PIDLISTFDS) read failed: {}", io::Error::last_os_error());
-    bytes as usize / size_of::<ProcFdInfo>()
-}
+pub(crate) use crate::os_fd::open_fd_count;
 
 /// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs for the helper server.
 ///
@@ -563,7 +441,13 @@ pub(super) fn recv_msg_with_fds(
     dst: &mut [u8],
     max_fds: usize,
 ) -> io::Result<RecvMsgOutcome> {
-    recv_msg_with_fds_buf::<128>(sock_fd, dst, max_fds)
+    #[cfg(target_os = "macos")]
+    const CONTROL_BYTES: usize = 128;
+    // Match the Linux net helper. Even a four-descriptor HELLO needs only
+    // 32 bytes, and the kernel should flag larger bursts with MSG_CTRUNC.
+    #[cfg(target_os = "linux")]
+    const CONTROL_BYTES: usize = 64;
+    recv_msg_with_fds_buf::<CONTROL_BYTES>(sock_fd, dst, max_fds)
 }
 
 /// VMM-side client receive helper sized for up to [`CLIENT_SCM_RIGHTS_MAX_FDS`] (256)
@@ -600,11 +484,11 @@ fn recv_msg_with_fds_buf<const CTRL_BYTES: usize>(
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.0.as_mut_ptr().cast();
-    msg.msg_controllen = ctrl.0.len() as libc::socklen_t;
+    msg.msg_controllen = ctrl.0.len() as _;
 
     let n = loop {
         // SAFETY: `msg` references live `dst` and `ctrl` buffers.
-        let r = unsafe { libc::recvmsg(sock_fd, &mut msg, 0) };
+        let r = unsafe { libc::recvmsg(sock_fd, &mut msg, crate::shm::RECV_FD_FLAGS) };
         if r >= 0 {
             break r as usize;
         }
@@ -618,7 +502,7 @@ fn recv_msg_with_fds_buf<const CTRL_BYTES: usize>(
     };
 
     let ctrl_start = ctrl.0.as_ptr() as usize;
-    let ctrl_end = ctrl_start.saturating_add((msg.msg_controllen as usize).min(ctrl.0.len()));
+    let ctrl_end = ctrl_start.saturating_add(crate::os_fd::control_len(msg.msg_controllen).min(ctrl.0.len()));
     let mut fds = Vec::new();
     // SAFETY: iterating valid control messages filled by kernel inside `ctrl.0`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -630,7 +514,8 @@ fn recv_msg_with_fds_buf<const CTRL_BYTES: usize>(
             break;
         }
         // SAFETY: `cmsg` is a valid aligned pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
-        let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len as usize) };
+        let (level, ty, len) =
+            unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, crate::os_fd::control_len((*cmsg).cmsg_len)) };
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && len >= hdr_len {
             // SAFETY: `CMSG_DATA(cmsg)` points to packed `c_int` descriptors inside `ctrl.0`.
             let data = unsafe { libc::CMSG_DATA(cmsg) };

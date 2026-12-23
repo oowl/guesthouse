@@ -138,6 +138,18 @@ mod tests {
     }
 
     #[test]
+    fn a_real_thread_is_found_by_the_number_it_has_for_itself() {
+        let named = |link: &str| -> Vec<u64> {
+            let link = fs::read_link(link).unwrap();
+            link.iter().filter_map(|part| part.to_str()?.parse().ok()).collect()
+        };
+        // `/proc/thread-self` gives the number in the namespace of this `/proc`, which is the test's own.
+        let itself = named("/proc/thread-self")[1];
+        let threads = host_threads(Path::new("/proc/self/task"));
+        assert_eq!(threads.get(&itself), Some(&itself), "{threads:?}");
+    }
+
+    #[test]
     fn each_vcpu_goes_to_its_cpu_and_one_that_isn_t_found_is_left_out() {
         let threads = BTreeMap::from([(9, 4107), (10, 4108)]);
         let answer = json!({"return": [

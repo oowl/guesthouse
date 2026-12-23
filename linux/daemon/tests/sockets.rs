@@ -9,10 +9,13 @@ use guesthouse_daemon::router::{Channel, Router};
 use guesthouse_daemon::server::Server;
 use guesthouse_messages::wire::{set_u32, set_u64, u32_at, u64_at};
 use guesthouse_messages::{Command, HEADER_SIZE};
-use guesthouse_transport::{FrameFlags, FrameHeader, FrameKind, HEADER_SIZE as FRAME_HEADER_SIZE};
+use guesthouse_transport::{
+    EVENT_ANSWERS_RESETS, EVENT_AT_REST, FLAG_ANSWER_RESETS, FrameFlags, FrameHeader, FrameKind,
+    HEADER_SIZE as FRAME_HEADER_SIZE,
+};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -218,4 +221,78 @@ fn a_channel_that_closes_and_comes_back_ends_nothing() {
     server.step(STEP).unwrap();
     assert!(!server.qemu_is_gone_now());
     fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What the guest would have to wait for if it were let go on in the same memory.
+fn put_a_run_on_the_card(server: &mut TestServer) {
+    let backend = server.router_mut().session_mut().backend_mut();
+    backend.runs_sent = 1;
+    backend.runs_ended = Some(0);
+}
+
+fn has_nothing_to_read(stream: &UnixStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let nothing = (&*stream).read(&mut [0]).is_err_and(|error| error.kind() == ErrorKind::WouldBlock);
+    stream.set_nonblocking(false).unwrap();
+    nothing
+}
+
+#[test]
+fn a_reset_is_answered_on_its_own_channel_once_the_card_has_let_go() {
+    let folder = run_folder("at-rest");
+    let mut server = server(&folder);
+    let mut global = connect(&mut server, &folder, Channel::Global);
+    let mut vgpu = connect(&mut server, &folder, Channel::Vgpu);
+    let asks = FrameFlags(FLAG_ANSWER_RESETS);
+    let event = |number, transaction| FrameHeader {
+        payload_len: 0,
+        kind: FrameKind::Other(number),
+        flags: FrameFlags(0),
+        transaction,
+    };
+    for stream in [&mut global, &mut vgpu] {
+        send(stream, FrameKind::ChannelOpened, asks, 0, &[]);
+        server.step(STEP).unwrap();
+        assert_eq!(receive(stream).0, event(EVENT_ANSWERS_RESETS, 0));
+    }
+    send(&mut vgpu, FrameKind::Inband, FrameFlags(0), 0, &message(Command::CreateContext, 0x34));
+    server.step(STEP).unwrap();
+    put_a_run_on_the_card(&mut server);
+    send(&mut global, FrameKind::Reset, asks, 3, &[]);
+    send(&mut vgpu, FrameKind::Reset, asks, 5, &[]);
+    for _ in 0..4 {
+        server.step(STEP).unwrap();
+    }
+    assert!(has_nothing_to_read(&global) && has_nothing_to_read(&vgpu), "the run is still on the card");
+    assert!(server.router().owes_answers());
+
+    server.router_mut().session_mut().backend_mut().runs_ended = None;
+    server.step(Some(Duration::ZERO)).unwrap();
+    assert_eq!(receive(&mut global).0, event(EVENT_AT_REST, 3));
+    assert_eq!(receive(&mut vgpu).0, event(EVENT_AT_REST, 5));
+    assert!(!server.router().owes_answers());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// QEMU's device sends these frames with no flags, and would take an event it doesn't know for a
+/// broken daemon.
+#[test]
+fn a_peer_that_does_not_ask_hears_nothing_of_resets() {
+    let folder = run_folder("silent-reset");
+    let mut server = server(&folder);
+    let mut vgpu = connect(&mut server, &folder, Channel::Vgpu);
+    let window_maps = FrameFlags(guesthouse_core::OPEN_FLAG_WINDOW_MAPS);
+    for (kind, flags) in [
+        (FrameKind::ChannelOpened, window_maps),
+        (FrameKind::Reset, FrameFlags(0)),
+        (FrameKind::ChannelOpened, window_maps),
+    ] {
+        send(&mut vgpu, kind, flags, 0, &[]);
+        server.step(STEP).unwrap();
+        assert!(!server.router().owes_answers());
+    }
+    send(&mut vgpu, FrameKind::Inband, WANTS_COMPLETION, 9, &message(Command::CreateDevice, HEADER_SIZE));
+    server.step(STEP).unwrap();
+    assert_eq!(receive(&mut vgpu).0.transaction, 9, "the first frame since the start");
+    fs::remove_dir_all(folder).unwrap();
 }

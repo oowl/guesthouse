@@ -1,11 +1,13 @@
 //! QEMU's monitor, as a question and an answer.
 
 use crate::context::Context;
+use crate::own_socket::{self, Full};
+use crate::vmm_control;
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_daemon::slot::Slot;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, IoSlice, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
@@ -46,23 +48,26 @@ pub trait Monitor: Send + Sync {
 /// The longest line QEMU may send. Its answers are far shorter.
 pub const LONGEST_LINE: usize = 1 << 20;
 
-pub struct QmpMonitor;
+#[derive(Default)]
+pub struct QmpMonitor {
+    native_input: vmm_control::InputSessions,
+}
+
+// Keep the original `Arc::new(QmpMonitor)` construction in Context. Each use by value
+// creates a fresh monitor whose connections close when its last owner drops it.
+#[expect(non_upper_case_globals, clippy::declare_interior_mutable_const)]
+pub const QmpMonitor: QmpMonitor = QmpMonitor { native_input: vmm_control::InputSessions::new() };
 
 /// A connection that has said hello, ready for commands.
 fn connect(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
-    handshake(UnixStream::connect(socket).ok()?)
+    handshake(own_socket::connect(socket, Full::Wait).ok()?.0)
 }
 
 /// The same, but a monitor whose queue of connections is full refuses at once instead of being
 /// waited for, so a QEMU that has stopped taking them can't hold up whoever asks.
-fn connect_without_waiting(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
-    rustix::net::connect(&fd, &SocketAddrUnix::new(socket).ok()?).ok()?;
-    let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).ok()?;
-    handshake(stream)
+fn connect_without_waiting(socket: &Path) -> Option<((BufReader<UnixStream>, UnixStream), u32)> {
+    let (stream, pid) = own_socket::connect(socket, Full::Refuse).ok()?;
+    Some((handshake(stream)?, pid))
 }
 
 fn handshake(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> {
@@ -80,10 +85,16 @@ fn handshake(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> 
 /// listening, which keeps its pid if it then runs another program, as the jail's launcher does to
 /// become QEMU. A socket nobody listens on any more refuses.
 pub(crate) fn ask_with_listener(socket: &Path, command: &Command) -> Option<(u32, Value)> {
-    let (mut reader, mut writer) = connect_without_waiting(socket)?;
-    let pid = rustix::net::sockopt::socket_peercred(&writer).ok()?.pid;
-    let answer = converse(&mut reader, &mut writer, command)?;
-    Some((pid.as_raw_nonzero().get().unsigned_abs(), answer))
+    if vmm_control::is_vmm_socket(socket) {
+        return vmm_control::ask_qmp_with_listener(socket, command);
+    }
+    if let Some(((mut reader, mut writer), pid)) = connect_without_waiting(socket) {
+        return Some((pid, converse(&mut reader, &mut writer, command)?));
+    }
+    if let Some(vmm_sock) = vmm_control::existing_sibling_vmm_socket(socket) {
+        return vmm_control::ask_qmp_with_listener(&vmm_sock, command);
+    }
+    None
 }
 
 /// Verify this connection before issuing a memory command. The slot may have been reused
@@ -94,9 +105,9 @@ pub(crate) fn ask_same_vm(
     seen: crate::process_stat::Seen,
     command: &Command,
 ) -> Option<Value> {
-    let (mut reader, mut writer) = connect_without_waiting(&context.run_folder(None).join(MAIN_SOCKET))?;
-    let peer = rustix::net::sockopt::socket_peercred(&writer).ok()?.pid;
-    if peer.as_raw_nonzero().get().unsigned_abs() != seen.pid || !seen.is_alive(context) {
+    let socket = context.run_folder(None).join(MAIN_SOCKET);
+    let ((mut reader, mut writer), pid) = connect_without_waiting(&socket)?;
+    if pid != seen.pid || !seen.is_alive(context) {
         return None;
     }
     converse(&mut reader, &mut writer, command)?.get("return").cloned()
@@ -104,13 +115,28 @@ pub(crate) fn ask_same_vm(
 
 impl Monitor for QmpMonitor {
     fn ask(&self, socket: &Path, command: &Command) -> Option<Value> {
-        let (mut reader, mut writer) = connect(socket)?;
-        converse(&mut reader, &mut writer, command)
+        let ask_native =
+            |path: &Path| vmm_control::ask_qmp(path, command, &self.native_input).map(|(_, reply)| reply);
+        if vmm_control::is_vmm_socket(socket) {
+            return ask_native(socket);
+        }
+        if let Some((mut reader, mut writer)) = connect(socket) {
+            return converse(&mut reader, &mut writer, command);
+        }
+        ask_native(&vmm_control::existing_sibling_vmm_socket(socket)?)
     }
 
     fn ask_handing(&self, socket: &Path, file: BorrowedFd<'_>, commands: &[Command]) -> Vec<Value> {
         let mut answers = Vec::new();
-        let Some((mut reader, mut writer)) = connect(socket) else { return answers };
+        if vmm_control::is_vmm_socket(socket) {
+            return vmm_control::ask_qmp_handing(socket, file, commands);
+        }
+        let Some((mut reader, mut writer)) = connect(socket) else {
+            if let Some(vmm_sock) = vmm_control::existing_sibling_vmm_socket(socket) {
+                return vmm_control::ask_qmp_handing(&vmm_sock, file, commands);
+            }
+            return answers;
+        };
         for (at, command) in commands.iter().enumerate() {
             let sent =
                 if at == 0 { send_with_file(&writer, command, file) } else { send(&mut writer, command) };
@@ -142,16 +168,21 @@ fn send(writer: &mut impl Write, command: &Command) -> Option<()> {
     writer.write_all(request_line(command).as_bytes()).ok()
 }
 
-/// The file goes with the first bytes of the line, which is how QEMU takes it.
 fn send_with_file(writer: &UnixStream, command: &Command, file: BorrowedFd<'_>) -> Option<()> {
-    let line = request_line(command);
+    write_with_file(writer, request_line(command).as_bytes(), file).ok()
+}
+
+/// The file goes with the first bytes of the line, which is how QEMU and `guesthouse-vmm` take it.
+pub(crate) fn write_with_file(writer: &UnixStream, line: &[u8], file: BorrowedFd<'_>) -> io::Result<()> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     let files = [file];
-    ancillary.push(SendAncillaryMessage::ScmRights(&files)).then_some(())?;
-    let sent = sendmsg(writer, &[IoSlice::new(line.as_bytes())], &mut ancillary, SendFlags::empty()).ok()?;
+    if !ancillary.push(SendAncillaryMessage::ScmRights(&files)) {
+        return Err(io::ErrorKind::OutOfMemory.into());
+    }
+    let sent = sendmsg(writer, &[IoSlice::new(line)], &mut ancillary, SendFlags::empty())?;
     let mut rest = writer;
-    rest.write_all(&line.as_bytes()[sent..]).ok()
+    rest.write_all(&line[sent..])
 }
 
 /// Events can come before the answer, so anything else is passed over.
@@ -185,12 +216,6 @@ impl Context {
 
     pub fn ask_watch_monitor(&self, command: &Command) -> Option<Value> {
         self.monitor.ask(&self.run_folder(None).join(WATCH_SOCKET), command)
-    }
-
-    /// QEMU's own word for whether the guest runs, or `None` if the monitor is busy.
-    pub fn run_state(&self, slot: Option<Slot>) -> Option<String> {
-        let answer = self.ask_monitor(slot, &Command::bare("query-status"))?;
-        Some(answer["return"]["status"].as_str()?.to_owned())
     }
 }
 
@@ -248,10 +273,15 @@ pub mod stand_in {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::own_socket::listens;
     use crate::testing::Scratch;
     use std::os::unix::net::UnixListener;
+
+    fn stream_without_waiting(socket: &Path) -> io::Result<UnixStream> {
+        own_socket::connect(socket, Full::Refuse).map(|(stream, _)| stream)
+    }
 
     /// GPUI turns on serde_json's `preserve_order` for every crate built with it, and then a `json!`
     /// value keeps the order its keys were written in. What goes to QEMU is sorted all the same, so
@@ -297,13 +327,13 @@ mod tests {
             stream.write_all(b"{\"event\": \"RESET\"}\n{\"return\": {\"status\": \"running\"}}\n").unwrap();
             request
         });
-        let answer = QmpMonitor.ask(&path, &Command::bare("query-status")).unwrap();
+        let answer = QmpMonitor::default().ask(&path, &Command::bare("query-status")).unwrap();
         assert_eq!(answer["return"]["status"], "running");
         assert_eq!(server.join().unwrap()["execute"], "query-status");
     }
 
     /// Takes one message and any files that came with it, as QEMU's monitor does.
-    fn receive(stream: &UnixStream) -> (String, Vec<std::path::PathBuf>) {
+    pub(crate) fn receive(stream: &UnixStream) -> (String, Vec<std::path::PathBuf>) {
         use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
         use std::os::fd::AsRawFd;
         let mut bytes = [0u8; 4096];
@@ -342,7 +372,7 @@ mod tests {
         });
         let file = std::fs::File::open(&handed).unwrap();
         let commands = [Command::bare("add-fd"), Command::bare("device_add"), Command::bare("remove-fd")];
-        assert_eq!(QmpMonitor.ask_handing(&path, file.as_fd(), &commands).len(), 3);
+        assert_eq!(QmpMonitor::default().ask_handing(&path, file.as_fd(), &commands).len(), 3);
         let said = server.join().unwrap();
         let names: Vec<&str> = ["qmp_capabilities", "add-fd", "device_add", "remove-fd"].to_vec();
         for ((text, _), name) in said.iter().zip(&names) {
@@ -363,9 +393,36 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_too_busy_to_take_a_caller_still_listens_and_a_file_left_behind_does_not() {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, listen, socket_with,
+        };
+        let scratch = Scratch::new();
+        let path = scratch.path("busy.sock");
+        let busy = socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).unwrap();
+        bind(&busy, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        listen(&busy, 0).unwrap();
+        let _waiting = UnixStream::connect(&path).unwrap();
+        assert_eq!(stream_without_waiting(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(listens(&path));
+        drop(busy);
+        // A program that another test is starting has it too, up to its exec.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while listens(&path) {
+            assert!(std::time::Instant::now() < end, "the file alone counts as listening");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.exists());
+        assert!(!listens(&scratch.path("gone.sock")));
+    }
+
+    #[test]
     fn no_vm_is_no_answer() {
         let scratch = Scratch::new();
-        assert_eq!(QmpMonitor.ask(&scratch.path("gone.sock"), &Command::bare("query-status")), None);
+        assert_eq!(
+            QmpMonitor::default().ask(&scratch.path("gone.sock"), &Command::bare("query-status")),
+            None
+        );
     }
 
     #[test]
@@ -374,9 +431,61 @@ mod tests {
         assert!(failed(&Some(json!({"error": {"desc": "locked"}}))));
         assert!(!failed(&Some(json!({"return": {}}))));
     }
-}
 
-/// Connects to a local Unix domain socket without blocking retry loops.
-pub(crate) fn connect_at_once(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    std::os::unix::net::UnixStream::connect(path)
+    #[test]
+    fn qmp_sock_still_wins_over_vmm_sock_when_qmp_is_active() {
+        let scratch = Scratch::new();
+        let run = scratch.path("both");
+        std::fs::create_dir_all(&run).unwrap();
+        let qmp_path = run.join(MAIN_SOCKET);
+        let qmp_listener = UnixListener::bind(&qmp_path).unwrap();
+        let vmm_path = run.join(crate::vmm_control::VMM_CONTROL_SOCKET);
+        let _vmm_listener = UnixListener::bind(&vmm_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = qmp_listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"{\"QMP\": {}}\n").unwrap();
+            let _ = lines.next();
+            stream.write_all(b"{\"return\": {}}\n").unwrap();
+            let _ = lines.next();
+            stream.write_all(b"{\"return\": {\"status\": \"running\"}}\n").unwrap();
+        });
+        let reply = QmpMonitor::default().ask(&qmp_path, &Command::bare("query-status")).unwrap();
+        assert_eq!(reply["return"]["status"], "running");
+        server.join().unwrap();
+    }
+
+    /// The folder is the VM's to write in, and what the app says there is for that VM alone.
+    #[test]
+    fn a_link_in_a_monitor_s_place_leads_no_command_and_no_file_to_another_vm() {
+        use std::os::fd::AsFd;
+        let scratch = Scratch::new();
+        let (theirs, socket) = (scratch.path("theirs.sock"), scratch.path(MAIN_SOCKET));
+        let listener = UnixListener::bind(&theirs).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        for name in [MAIN_SOCKET, vmm_control::VMM_CONTROL_SOCKET] {
+            std::os::unix::fs::symlink(&theirs, scratch.path(name)).unwrap();
+        }
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let command = Command::bare("query-status");
+        let monitor = QmpMonitor::default();
+        assert_eq!(monitor.ask(&socket, &command), None);
+        assert_eq!(ask_with_listener(&socket, &command), None);
+        assert!(monitor.ask_handing(&socket, file.as_fd(), &[Command::bare("add-fd")]).is_empty());
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "nobody called");
+    }
+
+    #[test]
+    fn unsupported_fd_handover_on_vmm_sock_returns_explicit_error() {
+        use std::os::fd::AsFd;
+        let scratch = Scratch::new();
+        let vmm_path = scratch.path(crate::vmm_control::VMM_CONTROL_SOCKET);
+        let _listener = UnixListener::bind(&vmm_path).unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let commands = [Command::bare("add-fd"), Command::bare("blockdev-add")];
+        let answers = QmpMonitor::default().ask_handing(&vmm_path, file.as_fd(), &commands);
+        assert_eq!(answers.len(), 1);
+        assert!(failed(&answers.first().cloned()), "{answers:?}");
+        assert!(answers[0]["error"]["desc"].as_str().unwrap().contains("not supported"), "{answers:?}");
+    }
 }

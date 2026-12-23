@@ -19,17 +19,21 @@ use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_AUDIO_RING_DATA_OFF, KOSM_BUS_BAR4_AUDIO_SIZE,
     KOSM_BUS_MSIX_AUDIO_CAPTURE, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_IRQ_ALWAYS,
 };
+#[cfg(target_os = "macos")]
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 const SUBPROC_VMM_SOCK_ENV: &str = "GH_KAUD_VMM_SB_SOCK";
+#[cfg(target_os = "macos")]
 const SUBPROC_HELPER_DIR_ENV: &str = "GH_KAUD_HLP_SB_DIR";
 
 struct TempHelperDir(PathBuf);
@@ -140,6 +144,7 @@ fn recv_raw_reply(sock_fd: RawFd, timeout: Duration) -> AsupRepMsg {
     AsupRepMsg::from_bytes(&buf)
 }
 
+#[cfg(target_os = "macos")]
 fn enter_seatbelt_profile(profile: &str) {
     type InitWithParams =
         unsafe extern "C" fn(*const c_char, u64, *const *const c_char, *mut *mut c_char) -> c_int;
@@ -156,6 +161,7 @@ fn enter_seatbelt_profile(profile: &str) {
     assert_eq!(rc, 0, "entering Seatbelt failed");
 }
 
+#[cfg(target_os = "macos")]
 fn wait_for_stdout_marker(child_out: &mut std::process::ChildStdout, marker: &[u8]) -> bool {
     let mut acc = Vec::new();
     let mut chunk = [0u8; 256];
@@ -544,6 +550,7 @@ fn helper_security_rejects_bad_fds_symlink_second_client_and_capture_escalation(
     assert_eq!(second.read(&mut probe).unwrap_or(0), 0);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn helper_vmm_operates_inside_deny_default_seatbelt() {
     let dir = TempHelperDir::new("vmm_sb");
@@ -586,6 +593,7 @@ fn helper_vmm_operates_inside_deny_default_seatbelt() {
     drop(viewer);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn helper_vmm_seatbelt_child_helper() {
     let Ok(sock_env) = std::env::var(SUBPROC_VMM_SOCK_ENV) else {
@@ -664,6 +672,7 @@ fn helper_vmm_seatbelt_child_helper() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn bound_audio_helper_runs_inside_seatbelt_without_file_write_create() {
     let dir = TempHelperDir::new("hlp_sb");
@@ -744,6 +753,7 @@ fn bound_audio_helper_runs_inside_seatbelt_without_file_write_create() {
     assert!(!mic_sock.exists(), "jailed helper did not unlink mic.sock");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn bound_helper_seatbelt_child_helper() {
     let Ok(dir_env) = std::env::var(SUBPROC_HELPER_DIR_ENV) else {
@@ -816,7 +826,7 @@ fn send_oversized_audio_fds(
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.0.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as libc::socklen_t;
+    msg.msg_controllen = cmsg_space as _;
 
     // SAFETY: writing `SOL_SOCKET`/`SCM_RIGHTS` header + `count` FDs into `ctrl`.
     unsafe {
@@ -824,9 +834,9 @@ fn send_oversized_audio_fds(
         assert!(!cmsg.is_null());
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = cmsg_len;
+        (*cmsg).cmsg_len = cmsg_len as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes as usize);
-        let sent = libc::sendmsg(sock_fd, &msg, 0);
+        let sent = libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS);
         assert_eq!(sent, payload.len() as isize, "oversized sendmsg failed: {}", io::Error::last_os_error());
     }
 }

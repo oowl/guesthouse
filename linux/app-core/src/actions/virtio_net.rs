@@ -9,6 +9,10 @@
 //! the move can't leave a machine without its network. As for the NVMe move, two files in the machine's
 //! folder keep this if the app stops halfway: one while the trial is due, and one that says why a
 //! machine stays on the e1000e.
+//!
+//! The move is QEMU's alone. `guesthouse-vmm` has the virtio card and no e1000e: it starts no Windows that
+//! hasn't moved (see [`card_problem`](crate::native_vmm::card_problem)), and has no card a machine could go
+//! back to. So a start there moves no machine, and a trial that is due waits for the next start on QEMU.
 
 use super::Task;
 use super::virtio_disk::DRIVER_LICENCE;
@@ -18,6 +22,7 @@ use crate::failure::Result;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use crate::text::base64_encode;
+use crate::vmm_backend::VmmBackend;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,12 +66,16 @@ fn due(context: &Context, machine: &Machine) -> bool {
         && !machine.virtio_net
         && !machine.installing
         && !machine.throwaway
+        && !VmmBackend::starts_native(machine.vmm_backend)
         && !refused_file(context, machine).exists()
 }
 
 /// Whether this start is the machine's first on the virtio card since it moved there.
 fn on_trial(context: &Context, machine: &Machine) -> bool {
-    machine.kind == Kind::Windows && machine.virtio_net && trial_file(context, machine).is_file()
+    machine.kind == Kind::Windows
+        && machine.virtio_net
+        && !VmmBackend::starts_native(machine.vmm_backend)
+        && trial_file(context, machine).is_file()
 }
 
 /// Whether `folder` has every one of the driver's files.

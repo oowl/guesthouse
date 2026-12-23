@@ -17,8 +17,14 @@ struct ruxnwddm_umd_adapter_info {
 	unsigned int magic;
 	unsigned int version;		// the kernel driver's
 	unsigned int protocol;		// RUXNWDDM_UMD_PROTOCOL
-	unsigned int reserved[5];
+	unsigned int kosm_version;	// the Mac helper's protocol, 0 when it is not there
+	unsigned int kosm_features;	// its KOSM_FEATURE_ bits
+	unsigned int reserved[3];
 };
+
+// Mesh stages: KOSM_FEATURE_MESH, from protocol 1.10 on (caps.c checks both).
+#define RUXNWDDM_UMD_KOSM_MESH		(1u << 14)
+#define RUXNWDDM_UMD_KOSM_MESH_VERSION	((1u << 16) | 10u)
 
 // What an allocation holds.
 #define RUXNWDDM_ALLOC_TEXTURE		1	// a 2D picture, rows of pitch bytes
@@ -44,6 +50,17 @@ struct ruxnwddm_umd_adapter_info {
 #define RUXNWDDM_SURFACE_WIDTH(width)	(((width) + 3) & ~3u)
 #define RUXNWDDM_SURFACE_WIDTH_ONE_BYTE(width)	RUXNWDDM_SURFACE_WIDTH(((width) + 3) / 4)
 
+// The private data of a present (DXGIDDICB_PRESENT to DXGKARG_PRESENT).
+// FILL_CPU: the frame in the source's surface is finished, and if Windows
+// blts it into a surface of its own that only the CPU reads, the kernel
+// driver is to write it there (blt_present.c).
+#define RUXNWDDM_PRESENT_FILL_CPU	0x1
+
+struct ruxnwddm_present_info {
+	unsigned int magic;		// RUXNWDDM_UMD_MAGIC
+	unsigned int flags;		// RUXNWDDM_PRESENT_*
+};
+
 struct ruxnwddm_alloc_info {
 	unsigned int magic;
 	unsigned int kind;		// RUXNWDDM_ALLOC_*
@@ -52,7 +69,10 @@ struct ruxnwddm_alloc_info {
 	unsigned int width, height, pitch;
 	unsigned int api_format;	// original DXGI_FORMAT when converted to BGRA8 for display; 0 = same as format
 	unsigned long long size;	// bytes
-	unsigned long long surface_token;	// with RUXNWDDM_ALLOC_SURFACE
+	// With RUXNWDDM_ALLOC_SURFACE, the surface. In a standard allocation
+	// with RUXNWDDM_ALLOC_CPU_READ, a random number by which the kernel
+	// driver finds the allocation itself when it is handed an opening of it.
+	unsigned long long surface_token;
 };
 
 #endif

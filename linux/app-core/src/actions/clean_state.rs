@@ -13,6 +13,7 @@ use super::{STOP_WAIT_SECONDS, Task, force, start};
 use crate::failure::{Failure, Result};
 use crate::guest_driver_store::due;
 use crate::log::write_log;
+use crate::native_limits::check_snapshots;
 use crate::snapshots::{delete_tag, go_back, make_snapshot};
 use crate::throwaway::{keep_notes, restore_notes};
 use crate::vm_host::Stopped;
@@ -40,6 +41,8 @@ pub(super) fn refresh_clean_state(task: &mut Task) -> Result<()> {
     if task.pid().is_some() {
         return Err(Failure::new("Shut the VM down first."));
     }
+    // Without the snapshot there would be no way back from a refresh that fails.
+    check_snapshots(&task.machine).map_err(|refused| Failure(format!("{} {KEPT}", refused.0)))?;
     put_back_cut_short(task)?;
     let tag = make_snapshot(task, SNAPSHOT_NAME, true)?;
     fs::write(mark_file(task), &tag)?;

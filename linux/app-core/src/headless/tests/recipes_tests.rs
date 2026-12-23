@@ -30,6 +30,18 @@ fn windows_words(scratch: &Scratch, name: &str) -> String {
 }
 
 #[test]
+fn windows_made_for_the_native_backend_is_said_to_install_on_qemu() {
+    let scratch = Scratch::new();
+    let context = with_recipes(&scratch);
+    crate::testing::with_native_backend(&scratch, &context);
+    let words = format!("{} --backend native", windows_words(&scratch, "Win"));
+    let (out, result) = said(&context, &words);
+    assert_eq!(result, Ok(()), "{out}");
+    assert!(out.contains("Windows installs on QEMU, and goes to the native backend at the end"), "{out}");
+    assert!(said(&context, "show win").0.contains("qemu, and native once it is installed"));
+}
+
+#[test]
 fn the_recipes_are_listed_with_what_each_is_for_and_the_files_that_are_not_recipes() {
     let scratch = Scratch::new();
     let context = with_recipes(&scratch);

@@ -71,15 +71,16 @@ pub fn found_chain(disk: &Path) -> Result<Vec<BackingFile>> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let (mut image, mut format) = (disk.to_owned(), DISK_FORMAT.to_owned());
     loop {
-        let found = match info(image.as_os_str(), Some(&format)) {
+        // Before qemu-img, which would open the file it names.
+        if format == DISK_FORMAT {
+            refuse_data_file(&image, &header::named(&image)?)?;
+        }
+        let found = match info(image.as_os_str(), &format) {
             Ok(found) => found,
             // A disk that's missing or can't be read is QEMU's to say, as it always has been.
             Err(_) if chain.is_empty() => return Ok(chain),
             Err(reason) => return Err(refusal(&image, &format!("can't be read: {reason}"))),
         };
-        if format == DISK_FORMAT {
-            refuse_data_file(&image, &header::named(&image)?)?;
-        }
         // qemu-img gives the name as QEMU resolves it, against the folder of the file that names it.
         let Some(name) = found["full-backing-filename"].as_str() else { return Ok(chain) };
         if names_no_file(name) {
@@ -155,6 +156,16 @@ pub fn chain_to_record(disk: &Path, files: &[PathBuf]) -> Result<Vec<BackingFile
     found.into_iter().map(real).collect()
 }
 
+/// [`checked_chain`] before qemu-img opens a qcow2 to change or copy it, which it does with all of this
+/// user's rights and no jail. A guest writes every byte of a raw disk, so on a machine that was on the
+/// native backend before, the header can be the guest's own. `not_done` is what a refusal then says, in
+/// place of that the VM did not start.
+pub(crate) fn check_before_use(disk: &str, expected: &[BackingFile], not_done: &str) -> Result<()> {
+    checked_chain(Path::new(disk), expected)
+        .map(drop)
+        .map_err(|refused| Failure(refused.0.replacen("The VM did not start", not_done, 1)))
+}
+
 /// The files the machine's disk is built on, nearest first. Refuses a disk whose header names any
 /// other file than `expected` (its settings) does, or the same files in other formats, so QEMU is
 /// never started on a file only the header names. Each is given as the settings name it, which is
@@ -216,6 +227,15 @@ mod tests {
             None => qemu_img(&["create", "-f", "qcow2", path_text, "1G"]),
         }
         path
+    }
+
+    #[test]
+    fn what_was_not_done_is_what_a_refusal_says() {
+        let scratch = Scratch::new();
+        let base = overlay(&scratch, "base.qcow2", None);
+        let disk = overlay(&scratch, "disk.qcow2", Some((base.to_str().unwrap(), "qcow2")));
+        let refused = check_before_use(disk.to_str().unwrap(), &[], "It did not grow").unwrap_err().0;
+        assert!(refused.starts_with("It did not grow, as its disk is built on"), "{refused}");
     }
 
     #[test]

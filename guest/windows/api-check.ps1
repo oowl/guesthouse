@@ -4,11 +4,12 @@
 # limit, so a hang or a crash in one driver costs only that API's lines. The 64-bit PowerShell runs
 # every API, and the 32-bit one runs Direct3D and OpenCL again, as the 32-bit drivers are a separate set.
 #
-# Usage: api-check.ps1 [-Report C:\ProgramData\Guesthouse\api-check.txt] [-TimeoutSeconds 60]
+# Usage: api-check.ps1 [-Report FILE] [-TimeoutSeconds 60]
 #        api-check.ps1 -SelfCheck     compiles every declaration and checks the struct sizes; calls no API
 # The last line of a finished report is "api-check done".
 param(
-    [string]$Report = 'C:\ProgramData\Guesthouse\api-check.txt',
+    # Beside Guesthouse's logs, unless told where.
+    [string]$Report = "$env:ProgramData\Guesthouse\api-check.txt",
     [int]$TimeoutSeconds = 60,
     [switch]$SelfCheck,
     [string]$Probe,

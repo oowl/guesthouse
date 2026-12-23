@@ -9,6 +9,7 @@
 
 use guesthouse_core::install::steps::{find_firmware, firmware_dirs_of};
 use guesthouse_core::launch::KOSM_ROM_FILE;
+use guesthouse_core::security::find_swtpm;
 use guesthouse_core::tools::{Places, Tool, find_kosm_helper, locate_checked};
 use guesthouse_core::vmm::{find_fsd_binary, find_native_vmm_binary_in};
 use std::path::PathBuf;
@@ -33,9 +34,14 @@ fn the_helpers_and_the_firmware_are_found_inside_the_bundle() {
         assert_eq!(found.path, bundled, "{tool:?}");
         assert_eq!(found.source.name(), "bundled", "{tool:?}");
     }
-    let vmm_bin = find_native_vmm_binary_in(None, None, Some(&main_exe), false);
-    assert_eq!(vmm_bin, Some(helpers.join("guesthouse-vmm")));
-    let vmm_bin = vmm_bin.unwrap();
+    let vmm_bin = helpers.join("guesthouse-vmm");
+    // The app and its agent lie in Contents/MacOS, and guesthouse-vm in Contents/Helpers.
+    for exe in [&main_exe, &helpers.join("guesthouse-vm")] {
+        assert_eq!(find_native_vmm_binary_in(None, None, Some(exe), false).as_ref(), Some(&vmm_bin));
+        // A bundle made without swtpm has none to find.
+        let swtpm = Some(helpers.join("swtpm")).filter(|swtpm| swtpm.is_file());
+        assert_eq!(find_swtpm(Some(exe), true), swtpm);
+    }
     assert_eq!(find_kosm_helper(Some(&vmm_bin), false), Some(helpers.join("guesthouse-kosm-helper")));
     assert_eq!(find_fsd_binary(&vmm_bin, None), Some(helpers.join("guesthouse-fsd")));
     let dirs = firmware_dirs_of(&vmm_bin);

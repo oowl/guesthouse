@@ -1,203 +1,365 @@
-# Takes Guesthouse's own part out of this Windows: what Apps & features runs for "Guesthouse guest
-# tools", and what Guesthouse Tools' uninstaller runs (guest/windows-tools/setup.ps1). The agent's
-# service, the helper Windows starts in each session and its Run value, the tasks and firewall rules
-# Guesthouse made, its folders and its entry there go, but for what the Mac host puts in the same
-# folders, which is its own. Guesthouse's display driver goes too, once what made its display the only
-# one is gone: its device, so Windows goes back to the basic display, its package, and the publisher or
-# certificate its install trusted for it. Windows may need a restart to finish that, which this says.
-# The other drivers stay, as Windows' own devices use them: the serial port's and NVIDIA's, and so do
-# Remote Desktop and SSH as the machine was set up. The app can't reach a Windows without its agent,
-# so a VM of it then only starts as a plain one. Runs as an administrator, and asks Windows for one
-# when it isn't. A test names other folders and keys.
+# Takes everything of Guesthouse's out of this Windows: the agent's service, the helpers, the tasks and
+# firewall rules, the display driver and the folders. Windows' own things and the drivers of the card,
+# Remote Desktop and SSH stay as they are.
+#
+# Settings > Apps runs it from the folder it deletes, as whoever is signed in, and Guesthouse Tools'
+# uninstaller (guest/windows-tools/setup.ps1) runs it with -Quiet. That one looks for the line about a
+# restart at the end of what this says. Every step stands alone: what can't be done is said, and the
+# rest goes on.
+#
+# The host of a Mac keeps two files of its own in the same folder. They stay, and so does what runs them.
+#
+# Windows PowerShell 5.1 runs this. Only ASCII, and nothing newer than 5.1.
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'The functions use them.')]
 param(
+    # Doesn't keep the window open at the end.
     [switch]$Quiet,
-    [string]$Program = (Join-Path $env:ProgramFiles 'Guesthouse'),
-    [string[]]$Data = @((Join-Path $env:ProgramData 'Guesthouse'), 'C:\gpupv'),
-    [string]$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools',
+    # Set when this has asked Windows for an administrator's rights, so that it asks once.
+    [switch]$Asked,
+    # The rest is for tests, which have places of their own.
+    [string]$ProgramFolder = (Join-Path $env:ProgramFiles 'Guesthouse'),
+    [string[]]$DataFolders = @((Join-Path $env:ProgramData 'Guesthouse'), 'C:\gpupv'),
+    [string]$EntryKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools',
     [string]$RunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
     [string]$SessionKey = 'HKLM:\SOFTWARE\Guesthouse\Session',
-    # What the window app keeps for each person: its log and timeline, and that it showed its welcome
-    # and moved its icon out of the overflow.
-    [string[]]$PersonFolders = @(Get-ChildItem -Path (Join-Path $env:SystemDrive 'Users\*\AppData\Local\Guesthouse') -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object FullName),
-    [string[]]$PersonKeys = @(Get-ChildItem -Path 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object { "Registry::$($_.Name)\Software\Guesthouse\GuestApp" }),
-    # Where Windows keeps the drivers' INFs it published, as oemN.inf.
-    [string]$InfFolder = (Join-Path $env:windir 'INF')
+    [string]$PeopleFolder = "$env:SystemDrive\Users",
+    [string]$PeopleKeys = 'Registry::HKEY_USERS',
+    [string]$InfFolder = "$env:windir\INF"
 )
-$principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $again = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
-    if ($Quiet) { $again += ' -Quiet' }
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $again -Verb RunAs
-    return
-}
-# A folder this goes on to take away can't be the one it runs in.
-Set-Location -LiteralPath $env:SystemRoot
-$folders = @($Program) + $Data
-# The Mac host's clipboard helper, which its Run value names, and its start-time task's script
-# (guest/drivers/windows-pvg/clipboard, mac/host/src/driver_update/windows_task.rs).
-$theMacs = 'guesthouse-clipboard.exe', 'guesthouse-start.ps1'
+$ErrorActionPreference = 'Stop'
+$folders = @($ProgramFolder) + $DataFolders
+$macFiles = 'guesthouse-clipboard.exe', 'guesthouse-start.ps1'
+$restartNeeded = 3010
+$state = @{ Restart = $false; DriverGone = $false }
 
-# What this says last when Windows has to restart to finish taking the display driver out, which
-# Guesthouse Tools' uninstaller turns into its exit code for a restart.
-$restartLine = 'Windows has to restart to finish taking the display driver out'
+# ---- Small things ----
 
-# Takes Guesthouse's display driver out of Windows, after its take-over: the take-over's task and the
-# helpers that run it at the console are gone by then, and its size goes here. The device goes first,
-# so Windows goes back to the basic display by itself, then the packages Windows published, found by
-# the catalog each names, which reads the same in every language, then the publisher Guesthouse Tools'
-# setup trusted for a signed build (publisher.txt) and the certificate a host made for a build it signed
-# on this machine. Says what it did; what Windows won't do is said, and the rest goes on.
-function Remove-DisplayDriver([string]$Infs) {
-    foreach ($folder in $Data) { Remove-Item -LiteralPath (Join-Path $folder 'take-over.txt') -Force -ErrorAction SilentlyContinue }
-    $restart = $false
-    $devices = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-            (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction SilentlyContinue).Data -contains 'Root\GuesthouseDisplay'
-        })
-    foreach ($device in $devices) {
-        $said = (pnputil /remove-device $device.InstanceId) -join ' '
-        if ($LASTEXITCODE -eq 3010) { $restart = $true }
-        if ($LASTEXITCODE -in 0, 3010) { "removed the display device $($device.InstanceId)" }
-        else { "Windows would not remove the display device $($device.InstanceId) ($LASTEXITCODE): $said" }
-    }
-    $published = @(Get-ChildItem -Path $Infs -Filter 'oem*.inf' -ErrorAction SilentlyContinue |
-            Where-Object { Select-String -LiteralPath $_.FullName -Pattern '^\s*CatalogFile\s*=\s*GuesthouseDisplay\.cat\s*$' -Quiet })
-    foreach ($inf in $published) {
-        $said = (pnputil /delete-driver $inf.Name /uninstall /force) -join ' '
-        if ($LASTEXITCODE -eq 3010) { $restart = $true }
-        if ($LASTEXITCODE -in 0, 3010) { "removed the display driver ($($inf.Name))" }
-        else { "Windows would not remove the display driver $($inf.Name) ($LASTEXITCODE): $said" }
-    }
-    $publisher = "$(Get-Content -LiteralPath (Join-Path $Program 'publisher.txt') -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
-    if ($publisher -match '^[0-9A-Fa-f]{40}$' -and (Test-Path -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$publisher")) {
-        Remove-Item -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$publisher" -ErrorAction SilentlyContinue
-        "the display driver's publisher ($publisher) is no longer trusted"
-    }
-    foreach ($store in 'Root', 'TrustedPublisher', 'My') {
-        foreach ($made in @(Get-ChildItem -Path "Cert:\LocalMachine\$store" -ErrorAction SilentlyContinue | Where-Object Subject -like '*Guesthouse display driver, this machine only*')) {
-            # Only a signing run that died part way leaves one in My, and that one still has its key.
-            $at = "Cert:\LocalMachine\$store\$($made.Thumbprint)"
-            if ($store -eq 'My') { Remove-Item -LiteralPath $at -DeleteKey -ErrorAction SilentlyContinue }
-            else { Remove-Item -LiteralPath $at -ErrorAction SilentlyContinue }
-        }
-    }
-    if ($restart) { $restartLine }
-    elseif ($devices -or $published) { 'Windows shows the basic display now, or after a restart' }
+# One step, which can fail without the others.
+function Invoke-Step([string]$What, [scriptblock]$Work) {
+    try { & $Work } catch { "${What}: $($_.Exception.Message)" }
 }
 
-# Whether a command line or a program is in Guesthouse's folders, and not the Mac host's.
-function Test-Ours([string]$Text) {
+# Runs one of Windows' own programs. 5.1 makes an error of each line such a program writes to its error
+# stream, which would end the step, so they are read as words here.
+function Invoke-Native([string]$Tool, [string[]]$Words) {
+    $ErrorActionPreference = 'Continue'
+    $said = @(& $Tool @Words 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' '
+    [pscustomobject]@{ Code = $LASTEXITCODE; Said = $said }
+}
+
+function Wait-Until([int]$Seconds, [scriptblock]$Check) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (& $Check)) {
+        if ($clock.Elapsed.TotalSeconds -ge $Seconds) { return $false }
+        Start-Sleep -Milliseconds 200
+    }
+    $true
+}
+
+# Whether this runs with an administrator's rights in force, or SYSTEM's: by the level Windows gives the
+# process, which whoami names by number in every language.
+function Test-Elevated {
+    (Invoke-Native 'whoami.exe' @('/groups', '/fo', 'csv', '/nh')).Said -match 'S-1-16-(12288|16384)'
+}
+
+# Whether a text, a command line or a program's path, names something in Guesthouse's folders that is
+# not one of the Mac's files.
+function Test-NamesOurs([string]$Text) {
     foreach ($folder in $folders) {
-        $inside = $folder.TrimEnd('\') + '\'
-        $at = $Text.IndexOf($inside, [StringComparison]::OrdinalIgnoreCase)
-        if ($at -lt 0) { continue }
-        $name = ($Text.Substring($at + $inside.Length) -split '[\\"'' ]')[0]
-        if ($theMacs -notcontains $name) { return $true }
+        foreach ($found in [regex]::Matches($Text, '(?i)' + [regex]::Escape($folder.TrimEnd('\', '/')) + '[\\/](?<name>[^"''|<>]*)')) {
+            $name = $found.Groups['name'].Value
+            if (-not ($macFiles | Where-Object { $name -match ('(?i)^' + [regex]::Escape($_) + '(\s|$)') })) { return $true }
+        }
     }
     $false
 }
 
-# What runs Guesthouse's programs, or its scripts as PowerShell's own, the first -File or &: the
-# agent, and the helpers in people's sessions. Not this, which runs from there too, nor what started
-# it.
-function Stop-FromFolders {
-    $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    $ours = @()
-    for ($id = $PID; $id -and $ours -notcontains $id; $id = ($processes | Where-Object ProcessId -eq $id).ParentProcessId) {
-        $ours += $id
-    }
-    $processes |
-        Where-Object {
-            $script = if ("$($_.CommandLine)" -match '(?i)(?:-File\s+"?|& '')([^"'']+)') { $Matches[1] } else { '' }
-            $ours -notcontains $_.ProcessId -and ((Test-Ours "$($_.ExecutablePath)") -or ($script -and (Test-Ours $script)))
-        } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-}
+# ---- What runs ----
 
-foreach ($name in 'GuesthouseAgent', 'GuesthouseAgentTrial') {
-    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { continue }
-    Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
-    & sc.exe delete $name | Out-Null
-    if ($name -eq 'GuesthouseAgent') { 'removed the service' }
-}
-
-# Where the service named its pipes, which it takes away as it stops, and Windows at a restart, but
-# not if the service was ended.
-Remove-Item -LiteralPath $SessionKey -Recurse -Force -ErrorAction SilentlyContinue
-
-# The session helper's, so no new session starts one. The Mac host's own value stays.
-if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseSession' -ErrorAction SilentlyContinue)) {
-    Remove-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseSession' -Force -ErrorAction SilentlyContinue
-    'removed the session helper from sign-in'
-}
-
-# The window app's, likewise; it is stopped with the rest below.
-if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseApp' -ErrorAction SilentlyContinue)) {
-    Remove-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseApp' -Force -ErrorAction SilentlyContinue
-    'removed the window app from sign-in'
-}
-
-# Guesthouse's tasks have its names, or run something in its folders. What they run is stopped with
-# the rest below, as stopping a task could stop this.
-foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
-    $runs = ($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
-    $ours = $task.TaskName -like 'gpupv-*' -or $task.TaskName -like 'guesthouse-*' -or (Test-Ours $runs)
-    if (-not $ours) { continue }
-    Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
-    "removed the task $($task.TaskName)"
-}
-Stop-FromFolders
-$driverSaid = @(Remove-DisplayDriver $InfFolder)
-
-foreach ($rule in 'gpupv-agent', 'gpupv-files', 'gpupv-app-windows') {
-    if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
-        Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue
-        "removed the firewall rule $rule"
+function Remove-Services {
+    foreach ($name in 'GuesthouseAgentTrial', 'GuesthouseAgent') {
+        Invoke-Step "the service $name" {
+            if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { return }
+            Stop-Service -Name $name -Force -NoWait -ErrorAction SilentlyContinue
+            $stopped = Wait-Until 10 { "$((Get-Service -Name $name -ErrorAction SilentlyContinue).Status)" -eq 'Stopped' }
+            if (-not $stopped) {
+                $process = (Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'").ProcessId
+                if ($process) { Stop-Process -Id $process -Force -ErrorAction SilentlyContinue }
+            }
+            $deleted = Invoke-Native 'sc.exe' @('delete', $name)
+            if ($deleted.Code -ne 0) { throw $deleted.Said }
+            "The service $name is removed"
+        }
     }
 }
 
-$left = @()
-foreach ($folder in $folders) {
-    if (-not (Test-Path -LiteralPath $folder)) { continue }
-    $items = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue | Where-Object { $theMacs -notcontains $_.Name })
-    $items | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
-    if (@(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue | Where-Object { $theMacs -notcontains $_.Name })) {
-        $left += $folder
-    } elseif (@(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue)) {
-        "removed Guesthouse's part of $folder, and left the Mac host's"
-    } else {
-        Remove-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
-        "removed $folder"
+function Remove-SignInValues {
+    foreach ($name in 'GuesthouseSession', 'GuesthouseApp') {
+        Invoke-Step "$name at sign-in" {
+            if ($null -eq (Get-ItemProperty -LiteralPath $RunKey -Name $name -ErrorAction SilentlyContinue).$name) { return }
+            Remove-ItemProperty -LiteralPath $RunKey -Name $name
+            "$name no longer starts at sign-in"
+        }
     }
 }
-if ($left) {
-    # What is still in use goes as Windows next starts, files first, then their folders.
-    Add-Type -TypeDefinition @'
+
+# Only takes them away and stops none: one of them may be what runs this.
+function Remove-Tasks {
+    foreach ($task in @(Get-ScheduledTask)) {
+        $isOurs = $task.TaskName -match '^(gpupv|guesthouse)-'
+        foreach ($action in @($task.Actions)) {
+            if ((Test-NamesOurs "$($action.Execute)") -or (Test-NamesOurs "$($action.Arguments)")) { $isOurs = $true }
+        }
+        if (-not $isOurs) { continue }
+        Invoke-Step "the task $($task.TaskName)" {
+            Unregister-ScheduledTask -InputObject $task -Confirm:$false
+            "The task $($task.TaskName) is removed"
+        }
+    }
+}
+
+# Ends Guesthouse's programs and scripts, but not this and what started it, as the uninstaller is a
+# program in the same folder.
+function Stop-Processes {
+    $all = @(Get-CimInstance -ClassName Win32_Process)
+    $spared = New-Object System.Collections.Generic.List[int]
+    $at = $PID
+    while ($at -and -not $spared.Contains($at)) {
+        $spared.Add($at)
+        $at = [int]($all | Where-Object { $_.ProcessId -eq $at } | Select-Object -First 1).ParentProcessId
+    }
+    $ours = @($all | Where-Object {
+            if ($spared.Contains([int]$_.ProcessId)) { return $false }
+            if ($_.ExecutablePath -and (Test-NamesOurs $_.ExecutablePath)) { return $true }
+            # Only a PowerShell that runs a script there, not one that has the path in some other word.
+            if ('powershell.exe', 'pwsh.exe' -notcontains $_.Name) { return $false }
+            foreach ($run in [regex]::Matches("$($_.CommandLine)", '(?i)(?:-File\s+|&\s*)(?:"(?<path>[^"]+)"|''(?<path>[^'']+)''|(?<path>[^\s"'']+))')) {
+                if (Test-NamesOurs $run.Groups['path'].Value) { return $true }
+            }
+            $false
+        })
+    foreach ($process in $ours) {
+        Invoke-Step "$($process.Name) ($($process.ProcessId))" {
+            Stop-Process -Id $process.ProcessId -Force
+            "Ended $($process.Name) ($($process.ProcessId))"
+        }
+    }
+    # Their files can only go once they have.
+    $ids = @($ours | ForEach-Object { $_.ProcessId })
+    if ($ids.Count -gt 0) { [void](Wait-Until 5 { -not (Get-Process -Id $ids -ErrorAction SilentlyContinue) }) }
+}
+
+# ---- The display driver ----
+
+# What pnputil's exit code means here. Throws its own words for one that isn't a success.
+function Invoke-PnpUtil([string[]]$Words) {
+    $done = Invoke-Native 'pnputil.exe' $Words
+    if ($done.Code -eq $restartNeeded) { $state.Restart = $true } elseif ($done.Code -ne 0) { throw "pnputil said $($done.Code): $($done.Said)" }
+    $state.DriverGone = $true
+}
+
+# The certificates in one of this machine's stores that the check picks.
+function Remove-Certificates([string]$Store, [scriptblock]$Check) {
+    foreach ($certificate in @(Get-ChildItem -Path "Cert:\LocalMachine\$Store" -ErrorAction SilentlyContinue | Where-Object $Check)) {
+        $path = "Cert:\LocalMachine\$Store\$($certificate.Thumbprint)"
+        Invoke-Step "the certificate $($certificate.Thumbprint) in $Store" {
+            if ($Store -eq 'My') { Remove-Item -Path $path -DeleteKey } else { Remove-Item -Path $path }
+            "The certificate $($certificate.Thumbprint) is removed from $Store"
+        }
+    }
+}
+
+# After the tasks and processes, which would make its display the only one again. The device goes
+# before the package, so that Windows goes back to its basic display by itself.
+function Remove-DisplayDriver {
+    foreach ($folder in $DataFolders) {
+        Invoke-Step 'take-over.txt' { Remove-IfThere (Join-Folder $folder 'take-over.txt') }
+    }
+    Invoke-Step 'the display device' {
+        foreach ($device in @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)) {
+            $ids = @((Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction SilentlyContinue).Data)
+            if ($ids -notcontains 'Root\GuesthouseDisplay') { continue }
+            Invoke-Step "the display device $($device.InstanceId)" {
+                Invoke-PnpUtil @('/remove-device', $device.InstanceId)
+                "The display device $($device.InstanceId) is removed"
+            }
+        }
+    }
+    # Windows names the package oemN.inf, and the catalog's name in it reads the same in every language.
+    Invoke-Step 'the display driver' {
+        foreach ($inf in @(Get-ChildItem -LiteralPath $InfFolder -Filter 'oem*.inf' -File -ErrorAction SilentlyContinue)) {
+            $text = "$(Get-Content -LiteralPath $inf.FullName -Raw -ErrorAction SilentlyContinue)"
+            if ($text -notmatch '(?im)^\s*CatalogFile[^=\r\n]*=\s*"?GuesthouseDisplay\.cat"?\s*(;.*)?$') { continue }
+            Invoke-Step "the display driver $($inf.Name)" {
+                Invoke-PnpUtil @('/delete-driver', $inf.Name, '/uninstall', '/force')
+                "The display driver $($inf.Name) is removed"
+            }
+        }
+    }
+    # The publisher the setup had Windows trust, if it did.
+    $publisher = "$(Get-Content -LiteralPath (Join-Folder $ProgramFolder 'publisher.txt') -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
+    if ($publisher -match '^[0-9A-Fa-f]{40}$') { Remove-Certificates 'TrustedPublisher' { $_.Thumbprint -eq $publisher } }
+    # What a driver signed on this machine was signed with.
+    foreach ($store in 'Root', 'TrustedPublisher', 'My') {
+        Remove-Certificates $store { "$($_.Subject)" -like '*Guesthouse display driver, this machine only*' }
+    }
+    if ($state.DriverGone -and -not $state.Restart) { 'Windows shows its basic display now, or after a restart' }
+}
+
+function Remove-FirewallRules {
+    foreach ($name in 'gpupv-agent', 'gpupv-files', 'gpupv-app-windows') {
+        Invoke-Step "the firewall rule $name" {
+            $rules = @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)
+            if ($rules.Count -eq 0) { return }
+            foreach ($rule in $rules) { Remove-NetFirewallRule -InputObject $rule }
+            "The firewall rule $name is removed"
+        }
+    }
+}
+
+# ---- Folders ----
+
+# Join-Path asks for the drive to be there, which a folder from a parameter may not have.
+function Join-Folder([string]$Folder, [string]$Name) { [IO.Path]::Combine($Folder, $Name) }
+
+function Remove-IfThere([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $file = New-Object System.IO.FileInfo $Path
+    if ($file.IsReadOnly) { $file.IsReadOnly = $false }
+    [IO.File]::Delete($Path)
+}
+
+function Test-IsLink($Item) { [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+
+# Deletes a folder and what is in it, and gives the paths that wouldn't go, the deepest first. A link is
+# taken away itself and never gone through. With -KeepMacs the Mac's files at its top stay.
+function Remove-Tree([string]$Path, [switch]$KeepMacs) {
+    foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        if ($KeepMacs -and $macFiles -contains $item.Name) { continue }
+        if ($item -is [IO.DirectoryInfo]) {
+            if (Test-IsLink $item) { try { [IO.Directory]::Delete($item.FullName) } catch { $item.FullName } } else { Remove-Tree $item.FullName }
+        } else {
+            try { Remove-IfThere $item.FullName } catch { $item.FullName }
+        }
+    }
+    if ($KeepMacs -and (Test-HasMacs $Path)) { return }
+    try { [IO.Directory]::Delete($Path) } catch { $Path }
+}
+
+function Test-HasMacs([string]$Folder) {
+    [bool]($macFiles | Where-Object { Test-Path -LiteralPath (Join-Folder $Folder $_) })
+}
+
+# Has Windows delete these at its next start, in this order.
+function Remove-AtRestart([string[]]$Paths) {
+    if (-not ('Guesthouse.AtRestart' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 namespace Guesthouse {
-    public static class Later {
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-        public static extern bool MoveFileExW(string from, string to, int flags);
+    public static class AtRestart {
+        const int DelayUntilReboot = 4;
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool MoveFileExW(string from, IntPtr to, int flags);
+        public static void Delete(string path) {
+            if (!MoveFileExW(path, IntPtr.Zero, DelayUntilReboot)) throw new Win32Exception();
+        }
     }
 }
 '@
-    $atRestart = 4
-    foreach ($folder in $left) {
-        $items = @(Get-ChildItem -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $theMacs -notcontains $_.Name })
-        if (-not (Get-ChildItem -LiteralPath $folder -Force | Where-Object { $theMacs -contains $_.Name })) { $items += Get-Item -LiteralPath $folder -Force }
-        $items | Sort-Object { $_.FullName.Length } -Descending |
-            ForEach-Object { [void][Guesthouse.Later]::MoveFileExW($_.FullName, $null, $atRestart) }
-        "$folder goes when Windows restarts"
+    }
+    foreach ($path in $Paths) {
+        # Under a name of its own, so that what is installed again before the restart isn't deleted.
+        $aside = $path
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $aside = '{0}.old-{1}' -f $path, [DateTime]::UtcNow.Ticks
+            try { [IO.File]::Move($path, $aside) } catch { $aside = $path }
+        }
+        [Guesthouse.AtRestart]::Delete($aside)
     }
 }
-foreach ($key in $PersonKeys) {
-    if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue }
+
+function Remove-Folders {
+    foreach ($folder in $folders) {
+        Invoke-Step $folder {
+            $item = if (Test-Path -LiteralPath $folder) { Get-Item -LiteralPath $folder -Force }
+            if (-not $item) { return }
+            if (Test-IsLink $item) {
+                [IO.Directory]::Delete($folder)
+                "$folder was a link and is removed"
+                return
+            }
+            $left = @(Remove-Tree $folder -KeepMacs)
+            if ($left.Count -gt 0) {
+                Remove-AtRestart $left
+                "$folder goes when Windows restarts"
+            }
+            if (Test-HasMacs $folder) { "$folder stays with the Mac's files in it" } elseif ($left.Count -eq 0) { "$folder is removed" }
+        }
+    }
 }
-foreach ($folder in $PersonFolders) {
-    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+
+# What each person's own Guesthouse kept. These folders are theirs to change, so a link on the way there
+# is not followed: this has rights over places they don't.
+function Remove-PeoplesOwn {
+    foreach ($person in @(Get-ChildItem -LiteralPath $PeopleFolder -Directory -Force -ErrorAction SilentlyContinue)) {
+        Invoke-Step "what Guesthouse kept for $($person.Name)" {
+            $path = $person.FullName
+            if (Test-IsLink $person) { return }
+            foreach ($part in 'AppData', 'Local', 'Guesthouse') {
+                $path = Join-Folder $path $part
+                if (-not (Test-Path -LiteralPath $path)) { return }
+                if (Test-IsLink (Get-Item -LiteralPath $path -Force)) { return }
+            }
+            $left = @(Remove-Tree $path)
+            if ($left.Count -gt 0) { throw "$($left.Count) of its files are in use and stay" }
+            "What Guesthouse kept for $($person.Name) is removed"
+        }
+    }
+    foreach ($hive in @(Get-ChildItem -LiteralPath $PeopleKeys -ErrorAction SilentlyContinue)) {
+        Invoke-Step "Guesthouse's settings of $($hive.PSChildName)" {
+            $key = "$PeopleKeys\$($hive.PSChildName)\Software\Guesthouse\GuestApp"
+            if (-not (Test-Path -LiteralPath $key)) { return }
+            Remove-Item -LiteralPath $key -Recurse -Force
+            "Guesthouse's settings of $($hive.PSChildName) are removed"
+        }
+    }
 }
-if ($PersonFolders) { "removed the window app's folders of $($PersonFolders.Count) people" }
-Remove-Item -LiteralPath $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+
+# ---- All of it ----
+
+if (-not (Test-Elevated)) {
+    if ($Asked) { 'Guesthouse guest tools need an administrator to uninstall them'; return }
+    $words = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Asked' -f $PSCommandPath
+    if ($Quiet) { $words += ' -Quiet' }
+    try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $words } catch {
+        "Guesthouse guest tools stay: $($_.Exception.Message)"
+    }
+    return
+}
+
+# A folder that is some process's working folder can't be deleted, and Windows counts the process's own,
+# which Set-Location leaves alone.
+Invoke-Step 'the working folder' {
+    Set-Location -LiteralPath $env:SystemRoot
+    [IO.Directory]::SetCurrentDirectory($env:SystemRoot)
+}
+Remove-Services
+Invoke-Step 'the session key' {
+    if (Test-Path -LiteralPath $SessionKey) { Remove-Item -LiteralPath $SessionKey -Recurse -Force }
+}
+Remove-SignInValues
+Invoke-Step 'the tasks' { Remove-Tasks }
+Invoke-Step 'the processes' { Stop-Processes }
+Invoke-Step 'the display driver' { Remove-DisplayDriver }
+Remove-FirewallRules
+Remove-Folders
+Invoke-Step 'what people had' { Remove-PeoplesOwn }
+Invoke-Step 'the entry in Settings > Apps' {
+    if (Test-Path -LiteralPath $EntryKey) { Remove-Item -LiteralPath $EntryKey -Recurse -Force }
+}
 'Guesthouse guest tools are uninstalled'
-# Last, so a restart is the last word.
-$driverSaid
+if ($state.Restart) { 'Windows has to restart to finish taking the display driver out' }
 if (-not $Quiet) { Start-Sleep -Seconds 5 }

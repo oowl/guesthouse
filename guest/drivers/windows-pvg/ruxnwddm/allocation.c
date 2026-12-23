@@ -24,6 +24,9 @@
 
 #include "pvg.h"
 
+// After the kernel's headers, which it needs.
+#include <bcrypt.h>
+
 // DXGI_FORMAT numbers of the non-32-bpp surface formats; the kernel has no dxgiformat.h.
 #define FORMAT_R16G16B16A16_TYPELESS	9
 #define FORMAT_R16G16B16A16_FLOAT	10
@@ -210,6 +213,17 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 			InitializeListHead(&al->aperture_ranges);
 			ai->FlagsWddm2.AccessedPhysically = 1;
 		} else {
+			// GetStandardAllocationDriverData alone sets this flag.
+			if (info->kind == RUXNWDDM_ALLOC_TEXTURE && info->flags == RUXNWDDM_ALLOC_CPU_READ &&
+			    info->size <= RUXNPVG_SURFACE_MAX_BYTES) {
+				ruxnwddm_lock_init(&al->aperture_lock);
+				InitializeListHead(&al->aperture_ranges);
+				ExInitializeRundownProtection(&al->writers);
+				al->cpu_target = TRUE;
+				// VidMm then maps its pages into the aperture and says
+				// so (paging.c), rather than in page tables alone.
+				ai->FlagsWddm2.AccessedPhysically = 1;
+			}
 			hold_surface(a, al);
 		}
 		ruxnwddm_alloc_listed(a, al);
@@ -225,8 +239,12 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 
 undo:
 	while (i--) {
-		ruxnwddm_alloc_unlisted(a, args->pAllocationInfo[i].hAllocation);
-		let_surface_go(a, args->pAllocationInfo[i].hAllocation);
+		RUXNWDDM_ALLOCATION *al = args->pAllocationInfo[i].hAllocation;
+
+		ruxnwddm_alloc_unlisted(a, al);
+		if (al->cpu_target)
+			ExWaitForRundownProtectionRelease(&al->writers);
+		let_surface_go(a, al);
 		ExFreePoolWithTag(args->pAllocationInfo[i].hAllocation, POOL_TAG);
 		args->pAllocationInfo[i].hAllocation = NULL;
 	}
@@ -244,6 +262,10 @@ NTSTATUS ruxnwddm_destroy_allocation(RUXNWDDM_ADAPTER *a, const DXGKARG_DESTROYA
 			continue;
 		ruxnwddm_alloc_unlisted(a, al);
 		ruxnwddm_flip_forget(a, al);
+		if (al->cpu_target) {
+			ExWaitForRundownProtectionRelease(&al->writers);
+			ruxnwddm_primary_unmap(al, 0, MAXULONG_PTR);
+		}
 		let_surface_go(a, al);
 		ExFreePoolWithTag(al, POOL_TAG);
 		InterlockedIncrement64(&a->counts.allocations_freed);
@@ -363,6 +385,13 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 	info->height = height;
 	info->pitch = width * bpp;
 	info->size = (unsigned long long)info->pitch * height;
+	// The graphics kernel hands a present only an opening of the target, and
+	// has no way back from it to the allocation. Without a number the target
+	// just stays unwritten.
+	if (info->flags == RUXNWDDM_ALLOC_CPU_READ &&
+	    !NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&info->surface_token, sizeof(info->surface_token),
+					BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+		info->surface_token = 0;
 	return STATUS_SUCCESS;
 }
 

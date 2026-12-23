@@ -393,3 +393,24 @@ fn remote_desktop_and_ssh_are_chosen_only_for_windows_and_only_on_or_off() {
     let refused = failure_of(said(&context, &format!("new Win --iso {windows} --ssh maybe")).1);
     assert_eq!(refused, "--ssh is on or off.");
 }
+
+#[test]
+fn a_machine_is_made_for_the_backend_that_is_named() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    crate::testing::with_native_backend(&scratch, &context);
+    let disc = plain_disc(&scratch);
+    let new = |words: &str| said(&context, &format!("new {words} --iso {disc} --kind plain --disk 1"));
+    assert_eq!(failure_of(new("Odd --backend auto").1), "--backend is native or qemu.");
+    let (out, result) = new("Raw --backend native");
+    assert_eq!(result, Ok(()));
+    assert!(out.contains("It runs on the native backend, with a raw disk.\n"), "{out}");
+    assert!(load(&context, "raw").unwrap().disk.ends_with("disk.raw"));
+    assert_eq!(new("Usual --backend qemu").1, Ok(()));
+    assert!(load(&context, "usual").unwrap().disk.ends_with("disk.qcow2"));
+    let added = said(&context, "disk raw add 1").0;
+    assert!(added.contains("disk-2.raw (1 GiB)"), "{added}");
+    assert!(said(&context, "disk raw list").0.contains("disk-2.raw (1 GiB)"));
+    let mac = said(&context, "new Mac --kind macos --backend native").1;
+    assert!(failure_of(mac).contains("and nothing else"));
+}

@@ -6,7 +6,7 @@
 
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::host::{one_l3_mib, physical_cores};
-use guesthouse_app_core::library::folders_text;
+use guesthouse_app_core::library::{folders_text, will_stay_text};
 use guesthouse_app_core::limits::{cores_range, ram_field};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::pause::{self, PauseSettings};
@@ -46,6 +46,8 @@ pub struct DevicesFacts {
     pub owns_files: bool,
     /// The folders a delete empties.
     pub folders: String,
+    /// Which of its other disks stay then, or when only its entry goes. Empty if none do.
+    pub will_stay: String,
     /// Per-machine pause automation settings (`pause.json`).
     pub pause: PauseSettings,
     /// Why this machine can't be paused, if its card is not supported yet.
@@ -93,6 +95,7 @@ impl DevicesFacts {
             scanning: None,
             owns_files: true,
             folders: String::new(),
+            will_stay: String::new(),
             pause: PauseSettings::default(),
             pause_refusal: None,
         }
@@ -138,6 +141,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         scanning: scan_exclusions::state_text(context, machine),
         owns_files: machine.owns_files(context),
         folders: folders_text(context, machine),
+        will_stay: will_stay_text(context, machine, machine.owns_files(context)),
         pause: pause::read_settings(context, machine),
         pause_refusal: pause::refusal(context, machine),
     }

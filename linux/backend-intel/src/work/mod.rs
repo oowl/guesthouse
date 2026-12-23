@@ -141,7 +141,7 @@ impl CardWork {
             last_look: None,
             faults: std::collections::VecDeque::new(),
             blits: blits::Blits::new(card.main_gt().map_or(0, |gt| gt.ip.major)),
-            moves: moves::Moves::for_card(card.main_gt().map(|gt| gt.ip)),
+            moves: moves::Moves::for_card(card.pci.device, card.main_gt().map(|gt| gt.ip)),
             wake: wake::Wake::default(),
         })
     }

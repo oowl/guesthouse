@@ -7,10 +7,11 @@ use crate::network::{Forward, Protocol};
 use crate::testing::{Scratch, scratch_context};
 use crate::token_change::next_token_file;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::Command;
 
 /// A PC with sixteen cores and 64 GiB, whatever the one the test runs on has, so a machine comes
 /// across with the cores and RAM it had and no note about them.
-fn roomy_pc(scratch: &Scratch) -> Context {
+pub(super) fn roomy_pc(scratch: &Scratch) -> Context {
     let mut context = scratch_context(scratch);
     context.cpus = crate::host::stand_in::fake_cpus(scratch, "cpus", &[32768; 32]);
     context.meminfo = scratch.write("meminfo", "MemTotal: 67108864 kB\nMemAvailable: 60000000 kB\n");
@@ -28,7 +29,7 @@ fn holds(disk: &str, byte: u8) -> bool {
 }
 
 /// An export written by hand, with these settings and files.
-fn crafted(scratch: &Scratch, settings: &Machine, files: &[(&str, Vec<u8>)]) -> PathBuf {
+pub(super) fn crafted(scratch: &Scratch, settings: &Machine, files: &[(&str, Vec<u8>)]) -> PathBuf {
     let path = scratch.path("crafted.guesthouse");
     let mut writer = Writer::new(File::create(&path).unwrap()).unwrap();
     let text = serde_json::to_vec(settings).unwrap();
@@ -58,7 +59,7 @@ fn plain_settings() -> Machine {
 }
 
 /// Nothing of a refused import is left: no machine, no half-made folder.
-fn nothing_left(context: &Context) {
+pub(super) fn nothing_left(context: &Context) {
     let names = crate::machine::sorted_names(&context.paths.machines);
     assert!(names.is_empty(), "{names:?}");
 }
@@ -76,6 +77,17 @@ fn a_mac_keeps_its_display_mode_on_import() {
     let mac = machine_from(&context, &carried, "Mac", &mut Vec::new()).unwrap();
     assert_eq!(mac.screen, "1920x1080");
     assert_eq!(mac.screen_refresh_hz(), 120);
+}
+
+#[test]
+fn a_native_machines_import_says_it_runs_on_qemu_here() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let carried = Machine { vmm_backend: VmmBackend::Native, ..plain_settings() };
+    let mut notes = Vec::new();
+    let made = machine_from(&context, &carried, "Moved", &mut notes).unwrap();
+    assert_eq!(made.vmm_backend, VmmBackend::Qemu);
+    assert_eq!(notes, ["It ran on the native backend there, and runs on QEMU here."]);
 }
 
 #[test]
@@ -142,6 +154,7 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
         vars: "/home/someone/vars.fd".into(),
         share: "/".into(),
         drives: vec![crate::machine::Drive::new("nvme-Your_System_Disk")],
+        system_drive: crate::host_drives::system_drive::tests::chosen(),
         forwards: vec![Forward::new(Protocol::Tcp, 22, 22)],
         network_mode: Mode::Bridged,
         mac: "52:54:00:00:00:01".into(),
@@ -164,6 +177,7 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
     assert!(
         made.share.is_empty()
             && made.drives.is_empty()
+            && !made.starts_from_drive()
             && made.forwards.is_empty()
             && made.disk_folder.is_empty()
     );
@@ -177,6 +191,30 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
     );
     assert_ne!(made.mac, "52:54:00:00:00:01");
     assert_eq!(imported_notes(&context, &file).len(), 3, "the bridge, the opt-ins and what names that PC");
+}
+
+/// A machine of another PC that starts from a drive there, whose name may be a drive's here too.
+#[test]
+fn an_import_never_takes_the_drive_another_pc_starts_from() {
+    let scratch = Scratch::new();
+    let context = crate::host_drives::system_drive::tests::pc_with_windows(&scratch);
+    let settings =
+        Machine { system_drive: crate::host_drives::system_drive::tests::chosen(), ..plain_settings() };
+    let file = crafted(
+        &scratch,
+        &settings,
+        &[
+            ("vars.fd", b"vars".to_vec()),
+            ("system-drive/11/guest.token", b"0123456789abcdef0123456789abcdef".to_vec()),
+            (DISK_FILE, qcow2(&scratch, "d", &[])),
+        ],
+    );
+    let made = imported(&context, &file, None).unwrap().machine;
+    assert_eq!(made.system_drive, None);
+    assert!(!made.folder(&context).join("system-drive").exists(), "nor what was kept for its Windows");
+    assert!(made.disk.starts_with(&context.paths.machines.display().to_string()), "its image is its own");
+    let notes = imported_notes(&context, &file);
+    assert!(notes.iter().any(|note| note.contains("host drives")), "{notes:?}");
 }
 
 #[test]
@@ -542,6 +580,11 @@ fn a_windows_machine_comes_across_with_its_disk_and_card_where_they_were() {
         ("guesthouse-0a1b2c3f", r#"{"name":"Odd","nvme":true,"virtio_disk":"yes","virtio_net":1}"#),
     ];
     for (tag, note) in notes {
+        if tag != "guesthouse-0a1b2c3d" {
+            let made = Command::new("qemu-img").args(["snapshot", "-c", tag, &machine.disk]).status();
+            assert!(made.unwrap().success());
+            here.write(&format!("{}/{tag}.fd", kept.display()), "firmware then");
+        }
         here.write(&format!("{}/{tag}.json", kept.display()), note);
     }
     let file = here.path("windows.guesthouse");
@@ -557,5 +600,30 @@ fn a_windows_machine_comes_across_with_its_disk_and_card_where_they_were() {
         assert_eq!(fs::read_to_string(folder.join(mark)).unwrap(), "", "{mark}");
         let in_snapshot = folder.join(format!("snapshots/guesthouse-0a1b2c3d.state/{mark}"));
         assert_eq!(fs::read_to_string(in_snapshot).unwrap(), "", "{mark}");
+    }
+}
+
+/// A few KiB can say they are a disk of any size, which a switch of the backend would write out.
+#[test]
+fn firmware_settings_far_larger_than_any_are_refused_in_the_machine_and_in_its_snapshots() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let huge = scratch.path("huge.fd");
+    let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2"]).arg(&huge).arg("8T").status();
+    assert!(made.unwrap().success());
+    let to = scratch.path("raw.fd");
+    assert!(crate::firmware::settings_as_raw(&huge, &to).unwrap_err().0.contains("far larger"));
+    assert!(!to.exists());
+    let (huge, long) = (fs::read(huge).unwrap(), vec![1; (16 << 20) + 1]);
+    let good = ("vars.fd", b"v".to_vec());
+    for files in [
+        vec![("vars.fd", huge.clone())],
+        vec![("vars.fd", long.clone())],
+        vec![good.clone(), ("snapshots/guesthouse-0a1b2c3d.fd", huge)],
+        vec![good, ("snapshots/guesthouse-0a1b2c3d.fd", long)],
+    ] {
+        let refused = imported(&context, &crafted(&scratch, &plain_settings(), &files), None).unwrap_err().0;
+        assert!(refused.contains("far larger") || refused.contains("far bigger"), "{refused}");
+        nothing_left(&context);
     }
 }

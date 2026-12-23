@@ -11,12 +11,17 @@
 //! [`Plan`]. A kernel that has only some of Landlock's rights gets the ones it has, and [`Applied`]
 //! says which.
 //!
+//! [`file_lock`] is no part of the jail. It is here as another call into the kernel that the app needs,
+//! which has no `unsafe` of its own.
+//!
 //! On Windows a process can't jail itself, so [`windows`] starts it jailed, with the same three
 //! promises kept by an AppContainer, process mitigations and a job.
 //!
 //! On macOS a process puts itself in a sandbox profile after its setup, made by [`macos`] from a
 //! plan with the paths as parameters.
 
+#[cfg(target_os = "linux")]
+pub mod file_lock;
 #[cfg(target_os = "linux")]
 pub mod filters;
 #[cfg(target_os = "linux")]
@@ -65,5 +70,16 @@ impl Applied {
 pub fn no_new_privileges() -> io::Result<()> {
     // SAFETY: this sets one flag the kernel keeps for this thread, and takes no pointers.
     let done = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Marks this process non-dumpable (`PR_SET_DUMPABLE = 0`), blocking core dumps and same-UID
+/// `ptrace` / `/proc/<pid>/mem` attachment from unjailed sibling processes.
+///
+/// Async-signal-safe (single `prctl` syscall, no allocations).
+#[cfg(target_os = "linux")]
+pub fn disable_dumpable() -> io::Result<()> {
+    // SAFETY: sets the process dumpable flag; takes scalar arguments only.
+    let done = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

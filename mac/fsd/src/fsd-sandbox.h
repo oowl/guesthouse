@@ -8,14 +8,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#define GHFS_QUARANTINE "com.apple.quarantine"
+
+#ifdef __APPLE__
+
 #define GHFS_MODE "com.ruxn.guesthouse.project-mode"
 
 /* Private libSystem interface. Never substitute an unsandboxed service. */
 extern int sandbox_init_with_parameters(const char *, uint64_t,
                                         const char *const [], char **)
     __attribute__((weak_import));
-
-#define GHFS_QUARANTINE "com.apple.quarantine"
 
 static bool sandbox_export(int fd, bool writable, bool project, bool quarantine, char root[PATH_MAX])
 {
@@ -63,3 +65,34 @@ static bool sandbox_export(int fd, bool writable, bool project, bool quarantine,
     close(check);
     return true;
 }
+
+#else
+
+/* Linux lets a file's owner have attributes only under "user." */
+#define GHFS_MODE "user.com.ruxn.guesthouse.project-mode"
+
+/* guesthouse-kosm-helper enters Landlock and seccomp before it starts this program, which can't leave
+ * either. Never run outside them: the shared folder's own parent has to be out of reach. */
+static bool sandbox_export(int fd, bool writable, bool project, bool quarantine, char root[PATH_MAX])
+{
+    (void)writable;
+    (void)project;
+    if (quarantine || !fd_path(fd, root) || !root[1] || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+        return false;
+    }
+    int outside = openat(fd, "..", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (outside >= 0 || errno != EACCES) {
+        if (outside >= 0) {
+            close(outside);
+        }
+        return false;
+    }
+    int check = openat(fd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (check < 0) {
+        return false;
+    }
+    close(check);
+    return true;
+}
+
+#endif

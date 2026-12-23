@@ -163,22 +163,26 @@ impl Places {
     }
 }
 
-/// The folder of programs in the app bundle that `exe`, a program in the bundle's `Contents/MacOS`,
-/// belongs to: `Contents/Helpers`. None for a program that sits anywhere else.
-pub fn helpers_beside(exe: &Path) -> Option<PathBuf> {
-    let macos = exe.parent()?;
-    let contents = macos.parent()?;
-    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents").then(|| contents.join("Helpers"))
+/// The `Contents` folder of the app bundle that `program` belongs to: it lies in `Contents/MacOS`, as
+/// the app and its agent do, or in `Contents/Helpers`, as `guesthouse-vm` does. None for a program
+/// that sits anywhere else. Only the path is looked at, so a caller resolves its links first.
+fn contents_around(program: &Path) -> Option<&Path> {
+    let folder = program.parent()?;
+    let contents = folder.parent()?;
+    let of_programs = matches!(folder.file_name()?.to_str(), Some("MacOS" | "Helpers"));
+    (of_programs && contents.file_name()? == "Contents").then_some(contents)
 }
 
-/// The `Contents/Resources` folder of the app bundle that `program` belongs to
-/// (`Contents/MacOS/...` or `Contents/Helpers/...`), or `None` outside an app bundle.
+/// The folder of programs, `Contents/Helpers`, in the app bundle that `exe` belongs to, or `None`
+/// outside an app bundle.
+pub fn helpers_beside(exe: &Path) -> Option<PathBuf> {
+    contents_around(exe).map(|contents| contents.join("Helpers"))
+}
+
+/// The `Contents/Resources` folder of the app bundle that `program` belongs to, or `None` outside an
+/// app bundle.
 pub fn resources_beside(program: &Path) -> Option<PathBuf> {
-    let parent = program.parent()?;
-    let contents = parent.parent()?;
-    let in_bundle_bin = matches!(parent.file_name().and_then(|n| n.to_str()), Some("MacOS" | "Helpers"));
-    (in_bundle_bin && contents.file_name().and_then(|n| n.to_str()) == Some("Contents"))
-        .then(|| contents.join("Resources"))
+    contents_around(program).map(|contents| contents.join("Resources"))
 }
 
 /// Bundle firmware folder for `program` (`Contents/MacOS/...` or `Contents/Helpers/...`).
@@ -346,8 +350,8 @@ pub fn has_virtiofs_helper(vmm_or_qemu: &Path) -> bool {
         .is_ok_and(|path| is_executable_regular_file(&path.with_file_name("guesthouse-fsd")))
 }
 
-/// Check whether `guesthouse-fsd` exists in `Contents/Helpers` beside a bundle executable
-/// (`Contents/MacOS/...`), even when QEMU is absent.
+/// Check whether `guesthouse-fsd` exists in the `Contents/Helpers` of the app bundle `exe` belongs
+/// to, even when QEMU is absent.
 pub fn has_virtiofs_helper_in_bundle(exe: &Path) -> bool {
     helpers_beside(exe).is_some_and(|helpers| is_executable_regular_file(&helpers.join("guesthouse-fsd")))
 }
@@ -370,8 +374,7 @@ pub fn find_native_vmm(qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
 /// Search order:
 /// 1. Explicit `env_bin` (`GUESTHOUSE_KOSM_HELPER`).
 /// 2. Sibling `guesthouse-kosm-helper` next to `vmm_or_qemu` (direct or canonical).
-/// 3. App-bundle `Contents/Helpers/guesthouse-kosm-helper` beside `current_exe` (or sibling in
-///    `Helpers/`).
+/// 3. `Contents/Helpers/guesthouse-kosm-helper` in the app bundle `current_exe` belongs to.
 /// 4. `/Applications/Guesthouse.app/Contents/Helpers/guesthouse-kosm-helper` when `allow_app_bundle`
 ///    is set.
 pub fn find_kosm_helper_in(
@@ -395,18 +398,10 @@ pub fn find_kosm_helper_in(
             }
         }
     }
-    if let Some(exe) = current_exe {
-        if let Some(helpers) = helpers_beside(exe) {
-            let candidate = helpers.join(KOSM_HELPER_BINARY);
-            if is_executable_regular_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        if exe.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some("Helpers") {
-            let candidate = exe.with_file_name(KOSM_HELPER_BINARY);
-            if is_executable_regular_file(&candidate) {
-                return Some(candidate);
-            }
+    if let Some(helpers) = current_exe.and_then(helpers_beside) {
+        let candidate = helpers.join(KOSM_HELPER_BINARY);
+        if is_executable_regular_file(&candidate) {
+            return Some(candidate);
         }
     }
     if allow_app_bundle {
@@ -640,11 +635,31 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_agent_outside_a_bundle_has_no_programs() {
+    fn a_program_in_helpers_belongs_to_the_bundle_as_one_in_macos_does() {
+        let contents = Path::new("/Applications/Guesthouse.app/Contents");
+        let (agent, cli) = (contents.join("MacOS/guesthouse-agent"), contents.join("Helpers/guesthouse-vm"));
+        assert_eq!(helpers_beside(&agent), Some(contents.join("Helpers")));
+        assert_eq!(helpers_beside(&cli), Some(contents.join("Helpers")));
         assert_eq!(
-            Programs::choose(true, Some(Path::new("/tmp/guesthouse-agent")), environment),
-            Programs::default()
+            Programs::choose(true, Some(&cli), environment),
+            Programs::choose(true, Some(&agent), environment)
         );
+        for elsewhere in [
+            "/tmp/Helpers/guesthouse-vm",
+            "/usr/local/bin/guesthouse-vm",
+            "/a/Guesthouse.app/Contents/guesthouse-vm",
+            "/a/Guesthouse.app/Contents/Resources/guesthouse-vm",
+            "/a/Guesthouse.app/Contents/Helpers/more/guesthouse-vm",
+        ] {
+            assert_eq!(helpers_beside(Path::new(elsewhere)), None, "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn a_signed_agent_outside_a_bundle_has_no_programs() {
+        for exe in ["/tmp/guesthouse-agent", "/tmp/Helpers/guesthouse-agent"] {
+            assert_eq!(Programs::choose(true, Some(Path::new(exe)), environment), Programs::default());
+        }
         assert_eq!(Programs::choose(true, None, environment), Programs::default());
     }
 

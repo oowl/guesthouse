@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * VA-API surface status/attributes, zero-copy DRM PRIME_2 export, VAImage
- * CPU-fallback readback, and subpicture/display-attribute entrypoints.
+ * VA-API surface status/attributes, the DRM PRIME_2 export, VAImage
+ * readback, and subpicture/display-attribute entrypoints.
  * Included by kosm_drv_video.c after buffer and picture entrypoints.
  */
 #ifndef KOSM_VDEC_SURFACE_H
@@ -70,7 +70,7 @@ static VAStatus kosm_CreateImage(VADriverContextP ctx, VAImageFormat *format, in
 		return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
 
 	uint32_t bpc = (format->fourcc == VA_FOURCC_P010) ? 2u : 1u;
-	uint32_t pitch = (uint32_t)width * bpc;
+	uint32_t pitch = kosm_vdec_chroma_row((uint32_t)width) * bpc;
 	uint32_t uv_h = ((uint32_t)height + 1u) / 2u;
 	uint32_t y_bytes = pitch * (uint32_t)height;
 	uint32_t total = y_bytes + pitch * uv_h;
@@ -111,37 +111,48 @@ static VAStatus kosm_CreateImage(VADriverContextP ctx, VAImageFormat *format, in
 	return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
 }
 
-static VAStatus kosm_DeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImage *image) {
-	struct kosm_va_driver *d = drv_of(ctx);
-	if (!d || !image) return VA_STATUS_ERROR_INVALID_PARAMETER;
-	pthread_mutex_lock(&d->lock);
-	struct kosm_va_surface *s = get_surface(d, surface);
-	if (!s) {
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_INVALID_SURFACE;
-	}
-	VAImageFormat fmt = (s->fourcc == VA_FOURCC_P010) ? kImageFormats[1] : kImageFormats[0];
-	int w = (int)s->width;
-	int h = (int)s->height;
-	pthread_mutex_unlock(&d->lock);
+/* Part of the surface's picture into the image's upper left corner. */
+static bool surface_read(struct kosm_va_driver *d, struct kosm_va_surface *s, struct kosm_va_image *im,
+			 uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+	struct kosm_va_buffer *buf = get_buffer(d, im->buf_id);
+	const uint32_t cpp = surface_cpp(s);
+	if (!buf || im->format.fourcc != s->fourcc || (x & 1u) || (y & 1u) || x >= s->width || y >= s->height)
+		return false;
+	if (width > s->width - x) width = s->width - x;
+	if (height > s->height - y) height = s->height - y;
+	if (width > im->width) width = im->width;
+	if (height > im->height) height = im->height;
 
-	VAStatus st = kosm_CreateImage(ctx, &fmt, w, h, image);
-	if (st != VA_STATUS_SUCCESS) return st;
-
-	/* On-demand CPU fallback readback from host IOSurface for software consumers. */
-	pthread_mutex_lock(&d->lock);
-	s = get_surface(d, surface);
-	struct kosm_va_image *im = get_image(d, image->image_id);
-	struct kosm_va_buffer *buf = get_buffer(d, image->buf);
-	if (s && im && buf) {
-		im->derived_surface = surface;
-		if (s->has_host_frame) {
-			size_t got = 0;
-			(void)vdec_surface_read_cpu(d, s, buf->data, buf->alloc_bytes, &got);
-		}
+	const uint8_t *luma, *chroma;
+	uint32_t pitch, uv_pitch;
+	if (s->has_host_frame) {
+		struct vdec_msg_hdr frame;
+		if (!vdec_read_host_surface(d, s->host_session_id, s->host_surface_handle, &frame) ||
+		    frame.w > VDEC_MAX_SIDE || frame.h > VDEC_MAX_SIDE || frame.w < x + width ||
+		    frame.h < y + height || frame.payload_len != kosm_vdec_packed(frame.w, frame.h, cpp))
+			return false;
+		pitch = frame.w * cpp;
+		uv_pitch = kosm_vdec_chroma_row(frame.w) * cpp;
+		luma = d->scratch;
+		chroma = luma + (size_t)pitch * frame.h;
+	} else {
+		luma = s->frame.handle ? kosm_gpu_frame_map(&d->gpu, &s->frame) : NULL;
+		/* Nothing decoded yet: the image stays as it is. */
+		if (!luma) return !s->frame.handle && !s->lost;
+		pitch = uv_pitch = s->frame.pitch;
+		chroma = luma + s->frame.uv_offset;
 	}
-	pthread_mutex_unlock(&d->lock);
-	return VA_STATUS_SUCCESS;
+	const uint32_t im_pitch = kosm_vdec_chroma_row(im->width) * cpp;
+	const uint64_t im_luma = (uint64_t)im_pitch * im->height;
+	if (buf->alloc_bytes < im_luma + (uint64_t)im_pitch * ((im->height + 1u) / 2u)) return false;
+	luma += (size_t)y * pitch + (size_t)x * cpp;
+	chroma += (size_t)(y / 2u) * uv_pitch + (size_t)x * cpp;
+	for (uint32_t row = 0; row < height; row++)
+		memcpy(buf->data + (size_t)row * im_pitch, luma + (size_t)row * pitch, (size_t)width * cpp);
+	for (uint32_t row = 0; row < (height + 1u) / 2u; row++)
+		memcpy(buf->data + im_luma + (size_t)row * im_pitch, chroma + (size_t)row * uv_pitch,
+		       (size_t)kosm_vdec_chroma_row(width) * cpp);
+	return true;
 }
 
 static VAStatus kosm_DestroyImage(VADriverContextP ctx, VAImageID image) {
@@ -160,6 +171,34 @@ static VAStatus kosm_DestroyImage(VADriverContextP ctx, VAImageID image) {
 	return VA_STATUS_SUCCESS;
 }
 
+static VAStatus kosm_DeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImage *image) {
+	struct kosm_va_driver *d = drv_of(ctx);
+	if (!d || !image) return VA_STATUS_ERROR_INVALID_PARAMETER;
+	pthread_mutex_lock(&d->lock);
+	struct kosm_va_surface *s = get_surface(d, surface);
+	if (!s) {
+		pthread_mutex_unlock(&d->lock);
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	}
+	VAImageFormat fmt = (s->fourcc == VA_FOURCC_P010) ? kImageFormats[1] : kImageFormats[0];
+	int w = (int)s->width;
+	int h = (int)s->height;
+	pthread_mutex_unlock(&d->lock);
+
+	VAStatus st = kosm_CreateImage(ctx, &fmt, w, h, image);
+	if (st != VA_STATUS_SUCCESS) return st;
+
+	pthread_mutex_lock(&d->lock);
+	s = get_surface(d, surface);
+	struct kosm_va_image *im = get_image(d, image->image_id);
+	bool ok = s && im && surface_read(d, s, im, 0, 0, im->width, im->height);
+	if (ok) im->derived_surface = surface;
+	pthread_mutex_unlock(&d->lock);
+	if (ok) return VA_STATUS_SUCCESS;
+	(void)kosm_DestroyImage(ctx, image->image_id);
+	return VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
 static VAStatus kosm_SetImagePalette(VADriverContextP ctx, VAImageID image, unsigned char *palette) {
 	(void)ctx; (void)image; (void)palette;
 	return VA_STATUS_ERROR_UNIMPLEMENTED;
@@ -167,22 +206,19 @@ static VAStatus kosm_SetImagePalette(VADriverContextP ctx, VAImageID image, unsi
 
 static VAStatus kosm_GetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y,
 			      unsigned int width, unsigned int height, VAImageID image) {
-	(void)x; (void)y; (void)width; (void)height;
+	if (x < 0 || y < 0) return VA_STATUS_ERROR_INVALID_PARAMETER;
 	struct kosm_va_driver *d = drv_of(ctx);
 	if (!d) return VA_STATUS_ERROR_INVALID_DISPLAY;
 	pthread_mutex_lock(&d->lock);
 	struct kosm_va_surface *s = get_surface(d, surface);
 	struct kosm_va_image *im = get_image(d, image);
-	struct kosm_va_buffer *buf = im ? get_buffer(d, im->buf_id) : NULL;
-	if (!s || !im || !buf) {
+	if (!s || !im) {
 		pthread_mutex_unlock(&d->lock);
 		return !s ? VA_STATUS_ERROR_INVALID_SURFACE : VA_STATUS_ERROR_INVALID_IMAGE;
 	}
-	bool ok = true;
-	if (s->has_host_frame) {
-		size_t got = 0;
-		ok = vdec_surface_read_cpu(d, s, buf->data, buf->alloc_bytes, &got);
-	}
+	bool ok = surface_read(d, s, im, (uint32_t)x, (uint32_t)y, width, height);
+	if (!ok) KOSM_VDEC_SAY("image %ux%u of surface %ux%u: not read (%s)", im->width, im->height, s->width,
+			       s->height, s->has_host_frame ? "host" : s->frame.handle ? "own" : s->lost ? "lost" : "none");
 	pthread_mutex_unlock(&d->lock);
 	return ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
 }
@@ -272,7 +308,12 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	}
-	bool is_10bit = (cfg->profile == VAProfileHEVCMain10);
+	const struct kosm_va_profile *p = profile_of(cfg->profile);
+	const bool is_10bit = p->ten_bit;
+	const int32_t least = codec_is_asked_for(p->codec) ? KOSM_VDEC_MIN_SIDE : 16;
+	bool exports = kosm_gpu_open(&d->gpu);
+	uint32_t max_w, max_h;
+	picture_limits(d, p, &max_w, &max_h);
 	pthread_mutex_unlock(&d->lock);
 
 	VASurfaceAttrib attrs[7];
@@ -292,29 +333,29 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMinWidth,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = 16 } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = least } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMaxWidth,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)VDEC_MAX_SIDE } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)max_w } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMinHeight,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = 16 } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = least } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMaxHeight,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)VDEC_MAX_SIDE } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)max_h } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMemoryType,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
 		.value = { .type = VAGenericValueTypeInteger,
 			   .value = { .i = (int32_t)(VA_SURFACE_ATTRIB_MEM_TYPE_VA |
-						     VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) } },
+						     (exports ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 : 0u)) } },
 	};
 
 	if (!attrib_list) {
@@ -327,9 +368,11 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	return VA_STATUS_SUCCESS;
 }
 
-/* Zero-copy PRIME_2 export: allocates a lightweight pvg GEM/dma-buf handle carrying
- * DRM_FORMAT_MOD_KOSM_VDEC(host_surface_handle) so Vulkan/EGL/Wayland consumers bind
- * directly to the host VideoToolbox IOSurface with zero pixel copies! */
+/* The surface's memory as a dma-buf: the same one at every call, laid out in
+ * rows (DRM_FORMAT_MOD_LINEAR), with every later picture in it. Every program
+ * that knows NV12 or P010 can take it in, the pvg display driver's GL and
+ * Vulkan do so plane by plane. A picture is whole when vaEndPicture returns,
+ * so nothing has to be waited for. */
 static VAStatus kosm_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surface_id,
 					 uint32_t mem_type, uint32_t flags, void *descriptor) {
 	struct kosm_va_driver *d = drv_of(ctx);
@@ -339,52 +382,12 @@ static VAStatus kosm_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surfa
 
 	pthread_mutex_lock(&d->lock);
 	struct kosm_va_surface *s = get_surface(d, surface_id);
-	if (!s) {
+	/* A picture that stayed on the host has no way into memory made now. */
+	if (!s || s->has_host_frame || !surface_frame(d, s)) {
 		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_INVALID_SURFACE;
+		return s ? VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE : VA_STATUS_ERROR_INVALID_SURFACE;
 	}
-
-	uint32_t y_stride = s->y_stride ? s->y_stride : s->width;
-	uint32_t uv_stride = s->uv_stride ? s->uv_stride : y_stride;
-	uint32_t y_bytes = y_stride * s->height;
-	uint32_t total_size = y_bytes + uv_stride * ((s->height + 1u) / 2u);
-
-	/* On Linux guests with /dev/dri/renderD* (pvg DRM), allocate a lightweight pvg GEM BO
-	 * once per VA surface and export its PRIME dma-buf fd. */
-#ifndef KOSM_VDEC_USE_STUB_VA
-	if (s->dmabuf_fd < 0 && d->drm_fd >= 0) {
-		/* Minimal 16x16 proxy surface BO: actual YUV pixels remain zero-copy on the host
-		 * IOSurface referenced by DRM_FORMAT_MOD_KOSM_VDEC(host_surface_handle). */
-		struct drm_pvg_bo_create bo = {
-			.flags = PVG_BO_SURFACE,
-			.width = 16,
-			.height = 16,
-		};
-		if (ioctl(d->drm_fd, DRM_IOCTL_PVG_BO_CREATE, &bo) == 0) {
-			struct drm_prime_handle prime = {
-				.handle = bo.handle,
-				.flags = DRM_CLOEXEC,
-				.fd = -1,
-			};
-			if (ioctl(d->drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) == 0 && prime.fd >= 0) {
-				s->gem_handle = bo.handle;
-				s->dmabuf_fd = prime.fd;
-				s->drm_size = (uint32_t)bo.size;
-			} else {
-				struct drm_gem_close gc = { .handle = bo.handle };
-				(void)ioctl(d->drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
-			}
-		}
-	}
-#endif
-
-	int export_fd = -1;
-	if (s->dmabuf_fd >= 0) {
-		export_fd = dup(s->dmabuf_fd);
-	} else {
-		/* Headless/test fallback when no DRM node is attached. */
-		export_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-	}
+	int export_fd = fcntl(s->frame.dmabuf_fd, F_DUPFD_CLOEXEC, 0);
 	if (export_fd < 0) {
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -398,10 +401,8 @@ static VAStatus kosm_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surfa
 	desc->height = s->height;
 	desc->num_objects = 1;
 	desc->objects[0].fd = export_fd;
-	desc->objects[0].size = s->drm_size ? s->drm_size : total_size;
-	desc->objects[0].drm_format_modifier = s->has_host_frame
-		? DRM_FORMAT_MOD_KOSM_VDEC(s->host_surface_handle)
-		: DRM_FORMAT_MOD_LINEAR;
+	desc->objects[0].size = (uint32_t)s->frame.size;
+	desc->objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
 
 	if (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) {
 		desc->num_layers = 1;
@@ -409,10 +410,10 @@ static VAStatus kosm_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surfa
 		desc->layers[0].num_planes = 2;
 		desc->layers[0].object_index[0] = 0;
 		desc->layers[0].offset[0] = 0;
-		desc->layers[0].pitch[0] = y_stride;
+		desc->layers[0].pitch[0] = s->frame.pitch;
 		desc->layers[0].object_index[1] = 0;
-		desc->layers[0].offset[1] = y_bytes;
-		desc->layers[0].pitch[1] = uv_stride;
+		desc->layers[0].offset[1] = s->frame.uv_offset;
+		desc->layers[0].pitch[1] = s->frame.pitch;
 	} else {
 		/* Default: VA_EXPORT_SURFACE_SEPARATE_LAYERS */
 		desc->num_layers = 2;
@@ -420,13 +421,13 @@ static VAStatus kosm_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surfa
 		desc->layers[0].num_planes = 1;
 		desc->layers[0].object_index[0] = 0;
 		desc->layers[0].offset[0] = 0;
-		desc->layers[0].pitch[0] = y_stride;
+		desc->layers[0].pitch[0] = s->frame.pitch;
 
 		desc->layers[1].drm_format = is_p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
 		desc->layers[1].num_planes = 1;
 		desc->layers[1].object_index[0] = 0;
-		desc->layers[1].offset[0] = y_bytes;
-		desc->layers[1].pitch[0] = uv_stride;
+		desc->layers[1].offset[0] = s->frame.uv_offset;
+		desc->layers[1].pitch[0] = s->frame.pitch;
 	}
 
 	pthread_mutex_unlock(&d->lock);

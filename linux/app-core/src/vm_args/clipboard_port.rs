@@ -20,7 +20,7 @@ const CLIPBOARD_SERIAL_SLOT: &str = "0x1a";
 
 impl VmPlan {
     /// Linux guests (managed Ubuntu and user-installed Linux/plain VMs).
-    pub(super) fn has_clipboard_port(&self) -> bool {
+    pub(crate) fn has_clipboard_port(&self) -> bool {
         matches!(self.boot, Boot::Ubuntu(_) | Boot::OwnLinux { .. } | Boot::Plain { .. })
     }
 

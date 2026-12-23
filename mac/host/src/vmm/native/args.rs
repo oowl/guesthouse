@@ -265,10 +265,23 @@ pub(crate) fn command_args_with_env(
         push("--cdrom", cdrom.display().to_string());
     }
     if let Some(answer_disc) = &launch.answer_disc {
-        push("--answer-disc", answer_disc.display().to_string());
+        // A cloud image (Debian, Fedora) has no installer, and its cloud-init looks for the seed
+        // disc once, about a second into the start. Linux waits a second before it reads a USB
+        // disc, so there it would come too late, and the setup would never run. A disk is there.
+        if linux && !launch.manual_linux && launch.installer.is_none() {
+            let spec = DiskSpecArg {
+                path: answer_disc.display().to_string(),
+                read_only: true,
+                controller: "virtio-blk",
+                serial: "answers".to_owned(),
+            };
+            push("--disk-spec", serde_json::to_string(&spec).expect("disk spec serializes to JSON"));
+        } else {
+            push("--answer-disc", answer_disc.display().to_string());
+        }
     }
     if launch.installer.is_some() && launch.installer_boot.is_none() {
-        push("--boot-order", "cd,hd".to_owned());
+        push("--boot-order", if launch.disk_first { "hd,cd" } else { "cd,hd" }.to_owned());
     }
     if windows
         || launch.installer.is_some()

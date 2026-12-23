@@ -32,14 +32,6 @@ fn acting(context: &Context, machine: &Machine, port: u16) -> crate::testing::Ac
     crate::testing::act_as_qemu(context, machine, None, &[(crate::network::GUEST_APP_WINDOWS_PORT, port)])
 }
 
-const KEY: &str = "00112233445566778899aabbccddeeff";
-
-fn started_key(context: &Context) -> String {
-    let store = HelperKey::of(context, None, HELPER);
-    store.keep(KEY).expect("seed helper key");
-    KEY.to_owned()
-}
-
 /// A Windows machine with a token, whose agent answers from a list.
 fn rig(scratch: &Scratch, answers: &[&str], on: bool) -> (Arc<Context>, Machine, Arc<ScriptedAgent>) {
     let mut context = scratch_context(scratch);
@@ -96,7 +88,7 @@ fn only_a_windows_machine_gets_a_link() {
 fn a_helper_that_is_running_is_never_started() {
     let scratch = Scratch::new();
     let (context, machine, agent) = rig(&scratch, &[], true);
-    let helper = FakeHelper::start(&started_key(&context));
+    let helper = FakeHelper::left_running(&context);
     let _qemu = acting(&context, &machine, helper.port);
     let mut link = connect(&context, &machine, None).unwrap();
     link.wait_ready().unwrap();
@@ -108,8 +100,8 @@ fn a_helper_that_is_running_is_never_started() {
 #[test]
 fn a_helper_that_is_not_running_is_started_by_its_name_alone() {
     let scratch = Scratch::new();
-    let (context, machine, agent) =
-        rig(&scratch, &["started 0123456789abcdef0123456789abcdef\r\n", ""], true);
+    let new_key = "9e".repeat(16);
+    let (context, machine, agent) = rig(&scratch, &[&format!("started {new_key}\r\n"), ""], true);
     // Nothing listens on the port, so the link asks the agent, which says it started and ends it.
     let mut link = connect(&context, &machine, None).unwrap();
     assert!(link.wait_ready().is_err(), "the pretend start left nothing listening");
@@ -119,20 +111,14 @@ fn a_helper_that_is_not_running_is_started_by_its_name_alone() {
         start, "$helperName = 'app-windows'\n$helperSeconds = 30\nstop it\nstart it",
         "no key goes to the guest, and no helper: the guest has its own"
     );
-    assert_eq!(
-        HelperKey::of(&context, None, HELPER).read().as_deref(),
-        Some("0123456789abcdef0123456789abcdef"),
-        "the key is the one the start's answer gave"
-    );
+    let kept = HelperKey::of(&context, None, HELPER).read();
+    assert_eq!(kept, Some(new_key), "the app keeps what the start answered with, for its next try");
     let monitor = context.run_folder(None).join(crate::monitor::MAIN_SOCKET);
     assert_eq!(requests[0].0, monitor, "through the agent of the machine's slot");
     link.end_if_started();
-    let requests = agent.requests.lock().unwrap().clone();
-    assert_eq!(
-        requests.last().unwrap().2,
-        "$helperName = 'app-windows'\n$helperSeconds = 10\nstop it",
-        "a helper this link started is ended"
-    );
+    let (_, _, end) = agent.requests.lock().unwrap().pop().unwrap();
+    assert!(end.starts_with("$helperName = 'app-windows'\n"), "a link ends the helper it started: {end}");
+    assert!(end.ends_with("\nstop it"), "and starts no other: {end}");
 }
 
 #[test]
@@ -234,7 +220,7 @@ fn a_machine_with_no_token_is_refused_in_words() {
 fn a_layout_that_cannot_be_read_is_said_and_not_waited_out() {
     let scratch = Scratch::new();
     let (context, machine, _) = rig(&scratch, &[], true);
-    let helper = FakeHelper::start(&started_key(&context));
+    let helper = FakeHelper::left_running(&context);
     let _qemu = acting(&context, &machine, helper.port);
     // The helper's cells lack the fields the contract names.
     helper.with(|inner| {

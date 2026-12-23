@@ -22,6 +22,7 @@ use crate::text::base64_encode;
 use guesthouse_backend_intel::protocol::record::{DEVICE_KEY, DEVICE_KEY_VALUES};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::path::PathBuf;
 
 const SCRIPT_NAME: &str = "nv-files.ps1";
 const PROFILES_SCRIPT: &str = "nv-profiles.ps1";
@@ -69,13 +70,16 @@ const SOFTWARE_32: (&str, &str) = (r"SOFTWARE\", r"SOFTWARE\WOW6432Node\");
 const NO_SCRIPT: &str = "Windows lacks some of the driver's files, so a program that looks for them may crash. \
                          This install has no script to place them.";
 
-fn send_list(task: &Task, list: &str) {
-    let data = base64_encode(list.as_bytes());
+/// Leaves the list where the script and the count without one read it, and says where that is.
+pub(super) fn send_list(task: &Task, list: &str) -> String {
     let path = in_data(LIST_NAME);
-    task.ask_guest(
-        &format!("[IO.File]::WriteAllBytes('{path}', [Convert]::FromBase64String('{data}'))"),
-        CHECK_SECONDS,
+    let write = format!(
+        "[IO.File]::WriteAllBytes({}, [Convert]::FromBase64String('{}'))",
+        quoted(&path),
+        base64_encode(list.as_bytes())
     );
+    task.ask_guest(&write, CHECK_SECONDS);
+    path
 }
 
 /// The guest counts for itself, as only it knows what is in its folders. The placing script says
@@ -91,12 +95,12 @@ fn count_to_place(task: &Task, script: &str, store: Option<&str>) -> Option<u32>
 /// Without the script, which only an incomplete program folder lacks, the guest can still say which
 /// files are missing.
 fn count_missing(task: &Task) -> Option<u32> {
-    let list = in_data(LIST_NAME);
     let script = format!(
-        "$count = 0; foreach ($line in Get-Content -LiteralPath '{list}') {{ \
+        "$count = 0; foreach ($line in Get-Content -LiteralPath {}) {{ \
          $folder, $name, $target = $line -split \"`t\"; \
          if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $env:windir $folder) $target))) {{ $count++ }} }}; \
-         \"{TO_PLACE_MARK}$count\""
+         \"{TO_PLACE_MARK}$count\"",
+        quoted(&in_data(LIST_NAME))
     );
     let said = task.ask_guest(&script, CHECK_SECONDS);
     said.split(TO_PLACE_MARK).nth(1)?.trim().parse().ok()
@@ -104,13 +108,18 @@ fn count_missing(task: &Task) -> Option<u32> {
 
 /// The list, and the driver's folder in the guest's driver store, where NVIDIA's is the script's own.
 fn script_arguments(store: Option<&str>) -> String {
-    let store = store.map(|name| format!(" -StoreFolder {name}")).unwrap_or_default();
-    format!("'{}'{store}", in_data(LIST_NAME))
+    let mut arguments = quoted(&in_data(LIST_NAME));
+    if let Some(name) = store {
+        arguments += &format!(" -StoreFolder {name}");
+    }
+    arguments
 }
 
+/// Runs the script that is in the guest by now. What it says also stays in the guest, for whoever looks
+/// there.
 fn run_placing_script(task: &Task, store: Option<&str>) -> String {
-    let (script, log) = (in_program(SCRIPT_NAME), in_data(LOG_NAME));
-    task.ask_guest(&format!("& '{script}' {} | Tee-Object '{log}'", script_arguments(store)), PLACE_SECONDS)
+    let run = ["&", &quoted(&in_program(SCRIPT_NAME)), &script_arguments(store)].join(" ");
+    task.ask_guest(&format!("{run} | Tee-Object {}", quoted(&in_data(LOG_NAME))), PLACE_SECONDS)
 }
 
 /// The folder NVIDIA's settings store lives in, with the driver's own profile database in it. A guest
@@ -225,14 +234,15 @@ pub(super) fn place_driver_files(task: &mut Task) -> Result<()> {
             return Ok(());
         }
     };
-    place_listed_files(task, &list_for_nvapi(task, list), None)
+    // Where the wrapper goes in, that place in System32 is its own. Were NVIDIA's on the list too, each
+    // start would put the one there and then the other.
+    let wrapped = task.machine.nvapi_wrapper() && wrapper_here(task).is_file();
+    place_listed_files(task, &if wrapped { without_nvapi(&list) } else { list }, None)
 }
 
-/// Drops NVIDIA's NVAPI entries when the guest wrapper DLL is enabled and bundled.
-fn list_for_nvapi(task: &Task, list: String) -> String {
-    let use_wrapper =
-        task.machine.nvapi_wrapper() && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file();
-    if use_wrapper { without_nvapi(&list) } else { list }
+/// The NVAPI wrapper as this program folder has it, if it does.
+fn wrapper_here(task: &Task) -> PathBuf {
+    task.context.paths.guest_files().join(NVAPI_WRAPPER)
 }
 
 /// The list without NVIDIA's System32 nvapi64.dll. The 32-bit one in SysWOW64 stays NVIDIA's, as DLSS
@@ -308,14 +318,15 @@ pub(super) fn place_nvapi_wrapper(task: &mut Task) -> Result<()> {
     if !task.machine.nvapi_wrapper() {
         return restore_nvidias_nvapi(task);
     }
-    let local = task.context.paths.guest_files().join(NVAPI_WRAPPER);
+    let local = wrapper_here(task);
     let Ok(bytes) = fs::read(&local) else {
         write_log(task.context, "nvapi wrapper: this program folder has none, so NVIDIA's stays")?;
         return Ok(());
     };
     let hash: String = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02X}")).collect();
-    let staged = in_program(NVAPI_WRAPPER);
-    let said = task.ask_guest(&nvapi_check_script(&hash, &staged), NVAPI_SECONDS);
+    // Guesthouse Tools' setup puts its copy in the same place.
+    let in_guest = in_program(NVAPI_WRAPPER);
+    let said = task.ask_guest(&nvapi_check_script(&hash, &in_guest), NVAPI_SECONDS);
     if said.contains(NVAPI_KEPT) {
         return Ok(());
     }
@@ -329,12 +340,12 @@ pub(super) fn place_nvapi_wrapper(task: &mut Task) -> Result<()> {
     }
     task.step("Placing the NVAPI wrapper");
     // The copy Guesthouse Tools' setup installed is this one, signed with the rest: nothing is sent.
-    if !has_it && !put_big_file(task, &local, &staged)? {
+    if !has_it && !put_big_file(task, &local, &in_guest)? {
         write_log(task.context, "nvapi wrapper: it didn't reach the guest")?;
         task.error = "The NVAPI wrapper did not reach Windows, so DLSS may not find the card.".to_owned();
         return Ok(());
     }
-    let said = task.ask_guest(&nvapi_place_script(&staged), NVAPI_SECONDS);
+    let said = task.ask_guest(&nvapi_place_script(&in_guest), NVAPI_SECONDS);
     write_log(task.context, &format!("nvapi wrapper: {}", said.trim()))?;
     if !said.contains(NVAPI_PLACED) {
         task.error = "The NVAPI wrapper did not reach System32, so DLSS may not find the card.".to_owned();
@@ -440,7 +451,8 @@ fn place_listed_files(task: &mut Task, list: &str, store: Option<&str>) -> Resul
         return Ok(());
     }
     task.step("Placing the driver's files");
-    put_guest_file(task, SCRIPT_NAME, &in_program(SCRIPT_NAME))?;
+    let there = in_program(SCRIPT_NAME);
+    put_guest_file(task, SCRIPT_NAME, &there)?;
     let said = run_placing_script(task, store);
     write_log(task.context, &format!("driver files: {}", said.trim()))?;
     if said.contains(FAILED_MARK) {
@@ -474,7 +486,7 @@ mod tests {
         let (moved, copied) = (script.find("Move-Item").unwrap(), script.find("Copy-Item").unwrap());
         assert!(moved < copied);
         assert!(
-            script.contains(r"HostDriverStore\FileRepository\nv_dispi.inf_amd64_gpupv\nvapi64.dll'"),
+            script.contains(&format!(r"HostDriverStore\FileRepository\{NVIDIA_STORE_FOLDER}\nvapi64.dll'")),
             "{script}"
         );
         assert!(script.contains(r"'System32\nvapi64.dll'"));
@@ -482,11 +494,12 @@ mod tests {
 
     #[test]
     fn the_place_script_moves_the_old_copy_aside_before_copying() {
-        let script = nvapi_place_script(r"C:\Program Files\Guesthouse\nvapi64.dll");
+        let sent = r"D:\some folder\wrapper.dll";
+        let script = nvapi_place_script(sent);
         let (moved, copied) = (script.find("Move-Item").unwrap(), script.find("Copy-Item").unwrap());
         assert!(moved < copied);
         assert!(script.contains(r"'System32\nvapi64.dll'"));
-        assert!(script.contains(r"-LiteralPath 'C:\Program Files\Guesthouse\nvapi64.dll'"));
+        assert!(script[copied..].starts_with(&format!("Copy-Item -LiteralPath '{sent}'")), "{script}");
     }
 
     #[test]

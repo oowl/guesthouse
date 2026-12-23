@@ -116,7 +116,7 @@ impl Access {
 }
 
 fn access_file(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join(ACCESS_FILE)
+    machine.windows_folder(context).join(ACCESS_FILE)
 }
 
 /// What the machine's file says. A file that can't be read is taken as no choice at all, which leaves
@@ -146,6 +146,7 @@ pub fn choose(context: &Context, machine: &Machine, service: Service, on: bool) 
     if machine.kind != Kind::Windows {
         return Err(Failure(format!("{} {ONLY_WINDOWS}", service.key())));
     }
+    crate::system_drive::needs_image(machine, &format!("{} can't be changed", service.key()))?;
     if service == Service::Ssh
         && on
         && let Some(problem) = ssh_problem(context)
@@ -361,12 +362,9 @@ mod tests {
         assert_eq!(remote, "$on = $false\nturn it");
         let keys = base64_encode(b"ssh-ed25519 AAAA me@pc");
         let sent = script_for(&context, Service::Ssh, true, Installer::Sent).unwrap();
-        assert_eq!(
-            sent,
-            format!(
-                "$on = $true\n$package = 'C:\\ProgramData\\Guesthouse\\OpenSSH-Win64.msi'\n$keys = '{keys}'\nset it up"
-            )
-        );
+        let package = r"C:\ProgramData\Guesthouse\OpenSSH-Win64.msi";
+        let told = ["$on = $true", &format!("$package = '{package}'"), &format!("$keys = '{keys}'")];
+        assert_eq!(sent.lines().collect::<Vec<_>>(), [&told[..], &["set it up"]].concat());
         let on_disc = script_for(&context, Service::Ssh, true, Installer::OnDisc).unwrap();
         assert!(on_disc.contains("$package = Join-Path $PSScriptRoot 'OpenSSH-Win64.msi'\n"), "{on_disc}");
         let asking = script_for(&context, Service::Ssh, true, Installer::NotGiven).unwrap();

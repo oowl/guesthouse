@@ -90,7 +90,7 @@ fn a_run_writes_to_an_overlay_with_no_name_and_the_disk_stays_clean() {
     let machine = throwaway(&scratch, &context);
     assert!(qemu_io(&machine.disk, "write -P 17 0 64k"));
     scratch.write(&format!("{}/permall", machine.tpm_folder(&context).display()), "sealed");
-    let run = ThrowawayRun::prepare(&context, &machine).unwrap();
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     let left: Vec<String> = fs::read_dir(machine.folder(&context))
         .unwrap()
         .flatten()
@@ -98,7 +98,7 @@ fn a_run_writes_to_an_overlay_with_no_name_and_the_disk_stays_clean() {
         .filter(|name| name.starts_with(OVERLAY_PREFIX))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    let [writing, reading] = run.overlay();
+    let [writing, reading] = run.files() else { panic!("one to write and one to read") };
     assert_eq!(fs::metadata(by_descriptor(writing)).unwrap().nlink(), 0, "nothing has its name");
     assert_eq!(
         fs::metadata(by_descriptor(reading)).unwrap().ino(),
@@ -131,7 +131,7 @@ fn each_run_starts_from_the_notes_kept_when_it_became_a_throwaway() {
     fs::write(folder.join("gpu-identity.json"), "nvidia's, as the run set it up").unwrap();
     fs::write(folder.join("nvme-refused"), "").unwrap();
     fs::write(folder.join(crate::recipe::OUTCOME_FILE), "steps run again in the run").unwrap();
-    ThrowawayRun::prepare(&context, &machine).unwrap();
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     assert_eq!(fs::read_to_string(folder.join("gpu-identity.json")).unwrap(), "microsoft's");
     assert!(!folder.join("nvme-refused").exists());
     assert!(!folder.join(crate::recipe::OUTCOME_FILE).exists(), "what the run installed is gone");
@@ -159,7 +159,7 @@ fn a_snapshot_keeps_the_clean_notes_and_going_back_makes_its_notes_the_clean_one
     go_back(&mut task, &tag).unwrap();
     assert_eq!(fs::read_to_string(clean.join("display.json")).unwrap(), "as installed");
     assert!(!clean.join("nvme-refused").exists());
-    ThrowawayRun::prepare(&context, &machine).unwrap();
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     assert_eq!(fs::read_to_string(folder.join("display.json")).unwrap(), "as installed");
 }
 
@@ -210,7 +210,7 @@ fn the_jail_lets_qemu_read_the_disk_and_write_nothing_by_the_overlays_name() {
     let context = scratch_context(&scratch);
     let machine = throwaway(&scratch, &context);
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
-    let run = ThrowawayRun::prepare(&context, &machine).unwrap();
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     let plan = run.applied_to(&plan).unwrap();
     let jail = crate::vm_args::QemuJail {
         launcher: "/l".into(),
@@ -250,7 +250,7 @@ fn a_jail_chosen_before_the_run_still_lets_qemu_read_the_disk() {
     // Ubuntu and macOS choose their jail before the host puts the run in place.
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let plan = VmPlan { jail: Some(plan.with_backing_files(jail).unwrap()), ..plan };
-    let run = ThrowawayRun::prepare(&context, &machine).unwrap();
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     let plan = run.applied_to(&plan).unwrap();
     let jail = plan.jail.clone().unwrap();
     assert_eq!(jail.backing_files, [PathBuf::from(&machine.disk)]);
@@ -290,7 +290,7 @@ fn each_run_moves_the_guest_to_a_token_of_its_own_and_the_machines_stays() {
     let machine = throwaway(&scratch, &context);
     fs::write(machine.token_file(&context), "base\n").unwrap();
     fs::write(crate::token_change::next_token_file(&context, &machine), "from a duplicate\n").unwrap();
-    ThrowawayRun::prepare(&context, &machine).unwrap();
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     crate::token_change::finish_token_change(
         &context,
         &machine,
@@ -307,7 +307,7 @@ fn each_run_moves_the_guest_to_a_token_of_its_own_and_the_machines_stays() {
     assert_eq!(context.ask_guest(&machine, "'up'", 1, None), "up\n");
     // The next run's guest starts back on the machine's token.
     *guest.0.lock().unwrap() = "base".into();
-    ThrowawayRun::prepare(&context, &machine).unwrap();
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     assert_eq!(context.ask_guest(&machine, "'up'", 1, None), "up\n");
 }
 
@@ -340,7 +340,7 @@ fn a_macs_opencore_image_and_qemus_home_are_a_runs_own_copies() {
         scratch.write(&format!("{}/opencore.qcow2", folder.display()), "efi partition").display().to_string();
     scratch.write(&format!("{}/gpu-cache/shaders", folder.display()), "compiled before");
     machine.save(&context).unwrap();
-    let run = ThrowawayRun::prepare(&context, &machine).unwrap();
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     let boot = crate::vm_args::MacosBoot {
         opencore: machine.opencore.clone().into(),
         firmware_code: folder.join("OVMF_CODE.fd"),
@@ -372,9 +372,9 @@ fn an_overlay_is_this_users_alone_and_only_this_machines_leftovers_go() {
     let mine = scratch.write(&format!("{}/.throwaway-sandbox-0a0b0c0d.qcow2", folder.display()), "left");
     let other = scratch.write(&format!("{}/.throwaway-other-0a0b0c0d.qcow2", folder.display()), "theirs");
     let user = scratch.write(&format!("{}/.throwaway-sandbox-notes.qcow2", folder.display()), "the user's");
-    let run = ThrowawayRun::prepare(&context, &machine).unwrap();
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     assert!(!mine.exists() && other.exists() && user.exists());
-    let mode = fs::metadata(by_descriptor(&run.overlay()[0])).unwrap().mode() & 0o777;
+    let mode = fs::metadata(by_descriptor(&run.files()[0])).unwrap().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
 
@@ -383,7 +383,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = throwaway(&scratch, &context);
-    let run = ThrowawayRun::prepare(&context, &machine).unwrap();
+    let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     fs::write(run_token_file(&context, &machine), "the run's\n").unwrap();
     assert!(delete_finished(&context).is_empty());
     assert!(run_token_file(&context, &machine).exists(), "a run being made or started is kept");
@@ -423,4 +423,47 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
     }
     assert!(!run_folder(&context, &machine).exists());
     assert!(load(&context, &machine.id).unwrap().throwaway);
+}
+
+#[test]
+fn where_a_file_must_have_a_name_first_only_an_empty_one_of_the_same_machine_is_ever_taken_away() {
+    let scratch = Scratch::new();
+    let left = [".throwaway-vm-0a1b2c3d.raw", ".throwaway-vm-00000000.raw"];
+    let others = [
+        ("disk.raw", ""),
+        (".throwaway-vm-0a1b2c3e.raw", "somebody's"),
+        (".throwaway-vm-2-0a1b2c3d.raw", ""),
+        (".throwaway-vm-0a1b2c3d.raw.bak", ""),
+        (".throwaway-other-0a1b2c3d.raw", ""),
+    ];
+    for (name, text) in left.map(|name| (name, "")).into_iter().chain(others) {
+        scratch.write(&format!("disks/{name}"), text);
+    }
+    let folder = scratch.path("disks");
+    let file = named_for_a_moment(&folder, "vm").unwrap();
+    assert_eq!((file.metadata().unwrap().nlink(), file.metadata().unwrap().mode() & 0o777), (0, PRIVATE));
+    let mut kept = others.map(|(name, _)| name.to_owned());
+    kept.sort();
+    assert_eq!(crate::machine::sorted_names(&folder), kept);
+}
+
+/// Its guest wrote what the disk begins with, and the settings say what it is.
+#[test]
+fn a_run_on_a_raw_disk_does_not_go_by_a_header_its_guest_forged() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = throwaway(&scratch, &context);
+    let secret = scratch.write("secret.img", vec![1; 4096]);
+    let forged = machine.folder(&context).join("disk.raw");
+    let made = Command::new("qemu-img")
+        .args(["create", "-q", "-f", "qcow2", "-F", "raw", "-b"])
+        .args([&secret, &forged])
+        .arg("1M")
+        .status();
+    assert!(made.unwrap().success());
+    let machine =
+        Machine { disk: forged.display().to_string(), vmm_backend: VmmBackend::Native, ..machine.clone() };
+    ThrowawayRun::prepare(&context, &machine, VmmBackend::Native).unwrap();
+    let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..machine };
+    assert!(ThrowawayRun::prepare(&context, &on_qemu, VmmBackend::Qemu).is_err());
 }

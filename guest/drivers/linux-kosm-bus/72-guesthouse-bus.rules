@@ -1,0 +1,11 @@
+# Guesthouse: the channels of the Mac app's bus, /dev/kosm/{agent,apps,clipboard,drop,vdec}.
+# They are root's, as the guest helper is. The clipboard's is the person's at the screen to open
+# too, and the video decoder's also belongs to whoever may use the graphics card. This file comes
+# before 73-seat-late.rules, which gives what is tagged uaccess to that person.
+SUBSYSTEM!="kosm", GOTO="guesthouse_bus_end"
+MODE="0600"
+KERNEL=="clipboard", TAG+="uaccess"
+KERNEL=="vdec", GROUP="render", MODE="0660", TAG+="uaccess"
+# The names the guest's programs know from virtio-serial. A real virtio-serial port keeps its name.
+KERNEL=="agent|apps|clipboard|vdec", SYMLINK+="virtio-ports/com.ruxn.guesthouse.%k", OPTIONS+="link_priority=-10"
+LABEL="guesthouse_bus_end"

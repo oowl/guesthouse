@@ -7,39 +7,55 @@
 //! - `P1-7`: Unicode default-ignorable / zero-width dotfile bypass checks & SHM hygiene.
 
 use super::limiter::{MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW, RestartDecision, RestartLimiter};
-use super::shm::{
-    FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, GHFS_CTRL_FD, LINUX_EINVAL, canonicalize_share_path,
-};
+#[cfg(target_os = "macos")]
+use super::shm::FUSE_IN_HEADER_LEN;
+use super::shm::{FUSE_OUT_HEADER_LEN, GHFS_CTRL_FD, LINUX_EINVAL, canonicalize_share_path};
 use super::tests::{MappedFs, MsixLog, TempDir, build_mock_fsd};
 use super::*;
 use crate::RaiseMsixHandler;
+use guesthouse_kosm_bus_proto::{KOSM_BUS_BAR4_FS_SIZE, KOSM_FS_QUEUE_REQ, KOSM_FS_REQ_F_FORGET};
+#[cfg(target_os = "macos")]
 use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_PAGE_SIZE, KOSM_BUS_RING_MAGIC, KOSM_FS_CTRL_MAGIC, KOSM_FS_CTRL_OFF,
-    KOSM_FS_DEPTH, KOSM_FS_GHFS_SHM_MAGIC, KOSM_FS_GHFS_SHM_VERSION, KOSM_FS_JUMBO_BYTES,
-    KOSM_FS_NOTIFY_RING_OFF, KOSM_FS_QUEUE_REQ, KOSM_FS_REP_RING_OFF, KOSM_FS_REQ_F_FORGET,
-    KOSM_FS_REQ_RING_OFF, KOSM_FS_SLOT_BYTES, fs_slot_offset,
+    KOSM_BUS_PAGE_SIZE, KOSM_BUS_RING_MAGIC, KOSM_FS_CTRL_MAGIC, KOSM_FS_CTRL_OFF, KOSM_FS_DEPTH,
+    KOSM_FS_GHFS_SHM_MAGIC, KOSM_FS_GHFS_SHM_VERSION, KOSM_FS_JUMBO_BYTES, KOSM_FS_NOTIFY_RING_OFF,
+    KOSM_FS_REP_RING_OFF, KOSM_FS_REQ_RING_OFF, KOSM_FS_SLOT_BYTES, fs_slot_offset,
 };
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 const FUSE_LOOKUP: u32 = 1;
 const FUSE_GETATTR: u32 = 3;
+#[cfg(target_os = "macos")]
 const FUSE_MKDIR: u32 = 9;
+#[cfg(target_os = "macos")]
 const FUSE_UNLINK: u32 = 10;
+#[cfg(target_os = "macos")]
 const FUSE_RMDIR: u32 = 11;
+#[cfg(target_os = "macos")]
 const FUSE_RENAME: u32 = 12;
+#[cfg(target_os = "macos")]
 const FUSE_OPEN: u32 = 14;
+#[cfg(target_os = "macos")]
 const FUSE_READ: u32 = 15;
+#[cfg(target_os = "macos")]
 const FUSE_WRITE: u32 = 16;
+#[cfg(target_os = "macos")]
 const FUSE_RELEASE: u32 = 18;
 const FUSE_INIT: u32 = 26;
+#[cfg(target_os = "macos")]
 const FUSE_CREATE: u32 = 35;
+#[cfg(target_os = "macos")]
 const FUSE_DESTROY: u32 = 38;
+#[cfg(target_os = "macos")]
 const FUSE_BATCH_FORGET: u32 = 42;
 const FUSE_ROOT_ID: u64 = 1;
 
+#[cfg(target_os = "macos")]
 fn locate_qemu_include() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("QEMU_INCLUDE_DIR") {
         let p = PathBuf::from(env_dir);
@@ -61,6 +77,7 @@ fn locate_qemu_include() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn compile_real_fsd(out_dir: &Path, poison_slot: bool) -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let src = manifest.join("../../mac/fsd/src/guesthouse-fsd.c");
@@ -90,6 +107,7 @@ pub(super) fn fuse_init_payload() -> [u8; 16] {
     b
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn fuse_io_payload(fh: u64, offset: u64, size: u32, flags: u32) -> [u8; 40] {
     let mut b = [0u8; 40];
     b[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -99,6 +117,7 @@ pub(super) fn fuse_io_payload(fh: u64, offset: u64, size: u32, flags: u32) -> [u
     b
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn fuse_create_payload(flags: u32, mode: u32, name: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(16 + name.len() + 1);
     v.extend_from_slice(&flags.to_le_bytes());
@@ -110,6 +129,7 @@ pub(super) fn fuse_create_payload(flags: u32, mode: u32, name: &[u8]) -> Vec<u8>
     v
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn fuse_mkdir_payload(mode: u32, name: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(8 + name.len() + 1);
     v.extend_from_slice(&mode.to_le_bytes());
@@ -119,18 +139,21 @@ pub(super) fn fuse_mkdir_payload(mode: u32, name: &[u8]) -> Vec<u8> {
     v
 }
 
+#[cfg(target_os = "macos")]
 fn fuse_open_payload(flags: u32) -> [u8; 8] {
     let mut b = [0u8; 8];
     b[0..4].copy_from_slice(&flags.to_le_bytes());
     b
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn fuse_release_payload(fh: u64) -> [u8; 24] {
     let mut b = [0u8; 24];
     b[0..8].copy_from_slice(&fh.to_le_bytes());
     b
 }
 
+#[cfg(target_os = "macos")]
 fn fuse_rename_payload(newdir: u64, src: &[u8], dst: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(8 + src.len() + dst.len() + 2);
     v.extend_from_slice(&newdir.to_le_bytes());
@@ -161,6 +184,7 @@ pub(super) fn fuse_rpc(
     (rep.error, body)
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
 }
@@ -197,10 +221,12 @@ fn start_service(
     (svc, msix)
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn t_fs_1_poison_slot_end_to_end() {
     let work = TempDir::new("tfs1");
@@ -279,6 +305,7 @@ fn t_fs_1_poison_slot_end_to_end() {
     assert_eq!(svc.spawn_count(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn t_fs_2_concurrent_shm_race_no_toctou() {
     let work = TempDir::new("tfs2");
@@ -451,6 +478,7 @@ fn t_fs_2_concurrent_shm_race_no_toctou() {
     assert_eq!(svc.spawn_count(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn t_fs_3_no_hidden_path_in_bar4_and_corrupt_header_recovery() {
     let work = TempDir::new("tfs3");
@@ -530,11 +558,15 @@ fn t_fs_4_forget_flag_mismatch_and_unified_restart_limiter() {
     let work = TempDir::new("tfs4");
     let share = work.path().join("share");
     std::fs::create_dir_all(&share).expect("create share");
-    let real_bin = compile_real_fsd(work.path(), false);
+    let mock_bin = build_mock_fsd(work.path());
+    #[cfg(target_os = "macos")]
+    let fsd_bin = compile_real_fsd(work.path(), false);
+    #[cfg(target_os = "linux")]
+    let fsd_bin = mock_bin.clone();
 
     // Part A: GETATTR with KOSM_FS_REQ_F_FORGET gets -EINVAL and keeps fsd PID unchanged.
     {
-        let (svc, _msix) = start_service(work.path(), &share, real_bin.clone(), true, false);
+        let (svc, _msix) = start_service(work.path(), &share, fsd_bin.clone(), true, false);
         let view = MappedFs::map(svc.shm_fd(), KOSM_BUS_BAR4_FS_SIZE as usize);
         let pid0 = svc.fsd_pid();
         assert!(pid0 > 0);
@@ -554,7 +586,6 @@ fn t_fs_4_forget_flag_mismatch_and_unified_restart_limiter() {
     // Part A2: Defense-in-depth with mock_fsd returning a non-empty reply when opcode races
     // past FsWorker's initial check: handle_fsd_rep fails only that request, never kills fsd.
     {
-        let mock_bin = build_mock_fsd(work.path());
         let (svc, _msix) = start_service(work.path(), &share, mock_bin, true, false);
         let view = MappedFs::map(svc.shm_fd(), KOSM_BUS_BAR4_FS_SIZE as usize);
         let pid0 = svc.fsd_pid();
@@ -573,7 +604,7 @@ fn t_fs_4_forget_flag_mismatch_and_unified_restart_limiter() {
 
     // Part B: 100 RESET_SVC in 1 second -> spawn count strictly capped by unified limiter.
     {
-        let (svc, _msix) = start_service(work.path(), &share, real_bin, true, false);
+        let (svc, _msix) = start_service(work.path(), &share, fsd_bin, true, false);
         assert_eq!(svc.spawn_count(), 1);
 
         let start = Instant::now();
@@ -595,6 +626,7 @@ fn t_fs_4_forget_flag_mismatch_and_unified_restart_limiter() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn hidden_name_unicode_ignorable_rejected() {
     let work = TempDir::new("unicode");
@@ -784,6 +816,7 @@ fn shm_hygiene_cloexec_and_canonical_share_rejects_symlink() {
     assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0, "SHM FD must carry FD_CLOEXEC");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn inval_filters_disallowed_symlink_hardlink_and_unknown_deleted_names() {
     let work = TempDir::new("inval_filter");

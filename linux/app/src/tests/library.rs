@@ -2,8 +2,10 @@
 
 use super::{act, app_with, machines};
 use crate::app::{Message, Question};
+use guesthouse_app_core::machine::ExtraDisk;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::Scratch;
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesRow};
 use guesthouse_ui::{MachineStatus, ServiceView, TabId, UiAction};
 
 #[test]
@@ -412,4 +414,34 @@ fn gpu_info_lives_in_the_page_s_head_and_activity_log_reads_real_logs() {
     assert!(model.machines[0].graphics_detail.contains("AMD Radeon AI PRO R9700"));
     assert!(model.machines[0].activity_lines.iter().any(|l| l.contains("[qemu]")));
     assert!(model.machines[0].activity_lines.iter().any(|l| l.contains("[daemon]")));
+}
+
+/// Nothing in the app names a machine's extra disks any more once it has gone.
+#[test]
+fn a_machine_that_goes_leaves_word_of_the_disks_that_stay() {
+    let scratch = Scratch::new();
+    let mut machines = machines(&scratch);
+    let photos = scratch.write("other drive/photos.qcow2", "p").display().to_string();
+    machines[0].extra_disks.push(ExtraDisk::attached(photos.clone()));
+    let mut app = app_with(&scratch, machines);
+    act(&mut app, UiAction::SelectTab(TabId::Advanced));
+    app.update(Message::Tick);
+    super::run_jobs(&mut app);
+    let model = act(&mut app, UiAction::Devices(DevicesAction::Remove));
+    let rows = model.machines[0].areas.devices.clone().machine.unwrap().rows;
+    let asked = rows.iter().find_map(|row| match row {
+        DevicesRow::Question(question) => Some(question.body.clone()),
+        _ => None,
+    });
+    assert!(asked.as_ref().unwrap().contains(&photos), "{asked:?}");
+    act(&mut app, UiAction::Devices(DevicesAction::Answer(true)));
+    super::run_jobs(&mut app);
+    assert!(app.entry("w11").is_none());
+    let news = crate::view_model::build(&app).news.expect("a banner, which stays");
+    assert!(news.contains("Windows 11") && news.contains(&photos), "{news}");
+    // Another one that goes takes nothing of it away.
+    app.left_behind(Some("Ubuntu too.".into()));
+    assert!(app.news.as_ref().unwrap().contains(&photos) && app.news.as_ref().unwrap().contains("Ubuntu"));
+    act(&mut app, UiAction::DismissNews);
+    assert_eq!(app.news, None);
 }

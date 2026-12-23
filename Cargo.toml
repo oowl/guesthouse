@@ -17,7 +17,6 @@ members = [
     "mac/pvg-host",
     "mac/screen",
     "mac/vdec",
-    "mac/vmm",
     "guest/linux/kosm-panel",
     "guest/linux/presenter",
     "guest/nvapi-shim",
@@ -54,12 +53,14 @@ default-members = [
     "shared/drive-layout",
     "linux/frame-socket",
     "shared/frames",
+    "shared/gpu-worker-proto",
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",
     "shared/iscsi-target",
     "shared/idle",
     "shared/kosm-bus-proto",
+    "mac/kosm-bus-host",
     "windows/host",
     "shared/install-steps",
     "windows/setup",
@@ -86,15 +87,17 @@ default-members = [
     "shared/state",
     "windows/service",
     "linux/transport",
+    "linux/virgl-worker",
     "shared/update-check",
     "shared/vm-control",
+    "shared/vmm",
     "shared/window-cells",
     "tools/card-check",
     "tools/hcs-boot",
 ]
 
 [workspace.package]
-version = "0.22.0"
+version = "0.24.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -114,6 +117,7 @@ guesthouse-daemon-shell = { path = "linux/daemon-shell" }
 guesthouse-app-core = { path = "linux/app-core" }
 guesthouse-frame-socket = { path = "linux/frame-socket" }
 guesthouse-frames-core = { path = "shared/frames" }
+guesthouse-gpu-worker-proto = { path = "shared/gpu-worker-proto" }
 guesthouse-sensors = { path = "linux/sensors" }
 guesthouse-settings-core = { path = "shared/settings" }
 guesthouse-snapshot-core = { path = "shared/snapshot" }

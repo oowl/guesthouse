@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Service 5 (`KOSM_BUS_SVC_NET`): Kosm-Net host backend (`smoltcp 0.14` +
-//! non-blocking `kqueue` BSD socket NAT proxy + multi-queue BAR 4 SHM rings).
-//!
-//! Operates strictly unprivileged (zero Apple restricted entitlements, no `vmnet.framework`)
-//! on a dedicated `kosm-net-io` worker thread outside QEMU's main event loop.
+//! Service 5 (`KOSM_BUS_SVC_NET`) connects multi-queue BAR 4 rings to an unprivileged
+//! `smoltcp` NAT on a dedicated worker thread. A helper can also connect the rings
+//! directly to vmnet on macOS or TAP on Linux.
 
+#[cfg(target_os = "linux")]
+mod address_watch;
 pub mod bridge;
+mod bridged;
 mod dhcp_dns;
 pub mod egress;
 mod gso;
@@ -13,10 +14,18 @@ pub mod helper;
 mod helper_client;
 mod helper_proto;
 mod nat;
+mod reach;
 mod ring;
+#[cfg(target_os = "linux")]
+pub mod tap;
+#[cfg(target_os = "macos")]
 mod vmnet;
+pub use bridged::BridgedBackend;
+#[cfg(target_os = "linux")]
+pub use tap::TapBridgedBackend;
 
-pub use bridge::NetHelperFrameBridge;
+pub use bridge::{FramePush, NetHelperFrameBridge};
+pub use reach::{OnlyThrough, OutboundInterface, Reach};
 
 #[cfg(test)]
 mod helper_test_support;
@@ -25,10 +34,11 @@ mod helper_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::net::helper_client::{NetHelperClient, spawn_irq_thread};
+use crate::net::helper_client::{NetHelperClient, prepare_irq_loop};
 use crate::net::nat::{NetEngine, NetStats};
 use crate::net::ring::{NetRingSet, init_net_ring};
-use crate::shm::{PipePair, ShmRegion, write_wake_byte};
+use crate::shm::{Doorbell, PipePair, ShmRegion, kick_doorbell_fd};
+use crate::worker::ServiceWorker;
 use crate::{HostCallbacks, NetConfig};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_PAGE_SIZE,
@@ -46,10 +56,11 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(test)]
+use std::thread;
 
 enum NetDoorbells {
-    Local(Arc<[Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>),
+    Local(Arc<[Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>),
     Remote([Option<OwnedFd>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]),
 }
 
@@ -57,7 +68,7 @@ impl NetDoorbells {
     #[inline]
     fn write_fd(&self, queue_id: u32) -> Option<RawFd> {
         match self {
-            Self::Local(dbs) => dbs.get(queue_id as usize).and_then(|s| s.as_ref()).map(PipePair::write_fd),
+            Self::Local(dbs) => dbs.get(queue_id as usize).and_then(|s| s.as_ref()).map(Doorbell::write_fd),
             Self::Remote(dbs) => dbs.get(queue_id as usize).and_then(|s| s.as_ref()).map(AsRawFd::as_raw_fd),
         }
     }
@@ -72,7 +83,7 @@ impl NetDoorbells {
             }
             Self::Remote(dbs) => {
                 if let Some(Some(fd)) = dbs.get(queue_id as usize) {
-                    write_wake_byte(fd.as_raw_fd(), 1);
+                    kick_doorbell_fd(fd.as_raw_fd());
                 }
             }
         }
@@ -152,23 +163,24 @@ fn init_net_shm(run_dir: &Path, cfg: &NetConfig) -> io::Result<InitializedNetShm
 }
 
 pub struct NetService {
+    worker: ServiceWorker,
     shm: Arc<ShmRegion>,
     doorbells: NetDoorbells,
-    stop_pipe: Arc<PipePair>,
     reset_flag: Arc<AtomicBool>,
     helper_client: Option<Mutex<NetHelperClient>>,
     #[cfg_attr(not(test), allow(dead_code))]
     stats: Arc<NetStats>,
     #[cfg_attr(not(test), allow(dead_code))]
     bound_hostfwd_ports: Vec<(u16, bool)>,
-    worker: Option<JoinHandle<()>>,
     _mac: [u8; 6],
     _callbacks: Arc<HostCallbacks>,
 }
 
 impl NetService {
     pub fn start(run_dir: &Path, cfg: &NetConfig, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
-        Self::start_inner(run_dir, cfg, callbacks, |_| {})
+        let service = Self::prepare(run_dir, cfg, None, callbacks)?;
+        service.start_workers()?;
+        Ok(service)
     }
 
     /// Starts Kosm-Net backed by an out-of-process [`helper::NetHelperServer`] listening on
@@ -180,6 +192,20 @@ impl NetService {
         helper_socket: &Path,
         callbacks: Arc<HostCallbacks>,
     ) -> io::Result<Self> {
+        let service = Self::prepare(run_dir, cfg, Some(helper_socket), callbacks)?;
+        service.start_workers()?;
+        Ok(service)
+    }
+
+    pub(crate) fn prepare(
+        run_dir: &Path,
+        cfg: &NetConfig,
+        helper_socket: Option<&Path>,
+        callbacks: Arc<HostCallbacks>,
+    ) -> io::Result<Self> {
+        let Some(helper_socket) = helper_socket else {
+            return Self::prepare_local(run_dir, cfg, callbacks, |_| {});
+        };
         let init = init_net_shm(run_dir, cfg)?;
         let nq = u32::from(init.num_queues);
 
@@ -192,8 +218,8 @@ impl NetService {
         for q in 0..nq {
             let tx_q = net_tx_queue(q).expect("valid tx queue");
             let rx_q = net_rx_queue(q).expect("valid rx queue");
-            let (tx_rd, tx_wr) = PipePair::new()?.into_fds();
-            let (rx_rd, rx_wr) = PipePair::new()?.into_fds();
+            let (tx_rd, tx_wr) = crate::shm::doorbell_fds()?;
+            let (rx_rd, rx_wr) = crate::shm::doorbell_fds()?;
             db_wr[tx_q as usize] = Some(tx_wr);
             db_wr[rx_q as usize] = Some(rx_wr);
             tx_rds.push(tx_rd);
@@ -225,18 +251,17 @@ impl NetService {
         drop(rx_rds);
 
         let stop_pipe = Arc::new(PipePair::new()?);
-        let worker =
-            spawn_irq_thread(irq_rd, Arc::clone(&stop_pipe), init.num_queues, Arc::clone(&callbacks))?;
+        let run = prepare_irq_loop(irq_rd, Arc::clone(&stop_pipe), init.num_queues, Arc::clone(&callbacks))?;
+        let worker = ServiceWorker::new("kosm-net-irq", stop_pipe, run);
 
         Ok(Self {
             shm: init.shm,
             doorbells: NetDoorbells::Remote(db_wr),
-            stop_pipe,
             reset_flag: Arc::new(AtomicBool::new(false)),
             helper_client: Some(Mutex::new(client)),
             stats: Arc::new(NetStats::default()),
             bound_hostfwd_ports: Vec::new(),
-            worker: Some(worker),
+            worker,
             _mac: init.mac,
             _callbacks: callbacks,
         })
@@ -250,12 +275,14 @@ impl NetService {
         extra_host_ips: Vec<std::net::IpAddr>,
         upstream_dns_override: Option<Vec<std::net::SocketAddr>>,
     ) -> io::Result<Self> {
-        Self::start_inner(run_dir, cfg, callbacks, move |engine| {
+        let service = Self::prepare_local(run_dir, cfg, callbacks, move |engine| {
             engine.apply_test_overrides(extra_host_ips, upstream_dns_override);
-        })
+        })?;
+        service.start_workers()?;
+        Ok(service)
     }
 
-    fn start_inner<F>(
+    fn prepare_local<F>(
         run_dir: &Path,
         cfg: &NetConfig,
         callbacks: Arc<HostCallbacks>,
@@ -265,14 +292,14 @@ impl NetService {
         F: FnOnce(&mut NetEngine),
     {
         let init = init_net_shm(run_dir, cfg)?;
-        let mut db_arr: [Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
+        let mut db_arr: [Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
             [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
 
         for q in 0..u32::from(init.num_queues) {
             let tx_q = net_tx_queue(q).expect("valid tx queue");
             let rx_q = net_rx_queue(q).expect("valid rx queue");
-            db_arr[tx_q as usize] = Some(PipePair::new()?);
-            db_arr[rx_q as usize] = Some(PipePair::new()?);
+            db_arr[tx_q as usize] = Some(Doorbell::new()?);
+            db_arr[rx_q as usize] = Some(Doorbell::new()?);
         }
 
         let doorbells = Arc::new(db_arr);
@@ -297,22 +324,25 @@ impl NetService {
         let bound_hostfwd_ports = prepared.bound_hostfwd_ports;
         let engine = prepared.engine;
 
-        let worker = thread::Builder::new().name("kosm-net-io".to_owned()).spawn(move || {
+        let worker = ServiceWorker::new("kosm-net-io", stop_pipe, move || {
             let _ = engine.run();
-        })?;
+        });
 
         Ok(Self {
             shm: init.shm,
             doorbells: NetDoorbells::Local(doorbells),
-            stop_pipe,
             reset_flag,
             helper_client: None,
             stats,
             bound_hostfwd_ports,
-            worker: Some(worker),
+            worker,
             _mac: init.mac,
             _callbacks: callbacks,
         })
+    }
+
+    pub(crate) fn start_workers(&self) -> io::Result<()> {
+        self.worker.start()
     }
 
     #[inline]
@@ -351,6 +381,12 @@ impl NetService {
         };
         let mut guard = client.lock().map_err(|_| io::Error::other("net helper client mutex poisoned"))?;
         guard.ping()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_dhcp_roundtrip(&self, rx_irqs: &std::sync::atomic::AtomicU64) {
+        let mut shm = helper_test_support::GuestShm::map(self.shm_fd());
+        helper_test_support::run_dhcpv4_roundtrip(self, &mut shm, 0, EthernetAddress(self._mac), rx_irqs);
     }
 
     #[cfg(test)]
@@ -393,9 +429,5 @@ impl Drop for NetService {
     fn drop(&mut self) {
         self.shm.net_header().magic.store(0, Ordering::Release);
         self.helper_client.take();
-        self.stop_pipe.kick();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }

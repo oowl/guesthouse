@@ -7,7 +7,7 @@ use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::held_memory::used_by_others;
 use crate::host::{GIB, physical_cores, ram_limit_for};
-use crate::host_drives::{OtherMachines, drive_problems};
+use crate::host_drives::{OtherMachines, drive_problems, system_drive::system_drive_problems};
 use crate::machine::{Kind, Machine, load_all};
 use crate::network_settings::{network_start_problems, other_machines};
 use crate::pin_cores::preferred_cpus;
@@ -96,7 +96,9 @@ fn real(path: &Path) -> PathBuf {
 
 /// The files a machine's QEMU takes as they are: its disk and the files it's built on, its firmware
 /// settings, and OpenCore's and Android's disks. Its disc is read as raw bytes and never written, so
-/// a share may hold it.
+/// a share may hold it. A machine that starts from a drive goes back to its image one day, so the
+/// image's files count for it too. Its own firmware settings for the drive are in the app's folder,
+/// which is never shared.
 fn files_qemu_opens(machine: &Machine) -> impl Iterator<Item = &str> {
     let own = [&machine.disk, &machine.vars, &machine.opencore, &machine.android_data];
     let backing = machine.backing_files.iter().map(|file| &file.path);
@@ -149,18 +151,24 @@ fn card_start_problems(context: &Context, machine: &Machine) -> Vec<String> {
     }
 }
 
+/// The images a machine's QEMU has open while it runs.
+fn disks_in_use(machine: &Machine) -> Vec<&str> {
+    let image = (!machine.starts_from_drive()).then_some(&machine.disk);
+    let extra = machine.extra_disks.iter().map(|disk| &disk.path);
+    image.into_iter().chain(extra).map(String::as_str).filter(|path| !path.is_empty()).collect()
+}
+
 /// What this machine's start is judged on, read from this PC in the order the checks were made.
 fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let mut settings_problems = machine.problems(max_vram_gib_for(context, machine));
     settings_problems.extend(crate::cpu_placement::problem(context, machine));
+    settings_problems.extend(crate::native_limits::disk_problem(machine));
+    settings_problems.extend(system_drive_problems(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
-    let missing_files = [&machine.disk, &machine.vars]
-        .into_iter()
-        .chain(extra)
-        .filter(|path| missing(path))
-        .cloned()
-        .collect();
+    // A start from a drive opens neither the image nor its firmware settings.
+    let of_image = [&machine.disk, &machine.vars].into_iter().filter(|_| !machine.starts_from_drive());
+    let missing_files = of_image.chain(extra).filter(|path| missing(path)).cloned().collect();
     let missing_disc = missing(&machine.iso).then(|| machine.iso.clone());
     let missing_share =
         (!machine.share.is_empty() && !Path::new(&machine.share).is_dir()).then(|| machine.share.clone());
@@ -188,14 +196,9 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let ram_limit = ram_limit_for(context, machine)?;
     let vcache_threads = if machine.fixed_pin() { preferred_cpus(&context.cpus).len() } else { 0 };
     let others = other_machines(context);
-    let own_disks = std::iter::once(machine.disk.as_str())
-        .chain(machine.extra_disks.iter().map(|disk| disk.path.as_str()));
-    let disk_in_use = own_disks.clone().any(|disk| {
-        !disk.is_empty()
-            && others
-                .iter()
-                .any(|other| other.disk == disk || other.extra_disks.iter().any(|their| their.path == disk))
-    });
+    let own_disks = disks_in_use(machine);
+    let disk_in_use =
+        own_disks.iter().any(|disk| others.iter().any(|other| disks_in_use(other).contains(disk)));
     let drive_problems = drive_problems(context, machine, &OtherMachines::from_running(&others));
     let slot_taken = qemu_pid(context, None).is_some().then(|| no_slot_text(context));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);
@@ -301,6 +304,31 @@ mod tests {
         fs::create_dir_all(machine.folder(context)).unwrap();
         machine.save(context).unwrap();
         machine
+    }
+
+    /// Neither the image nor its firmware settings is there, and another machine runs on that image.
+    #[test]
+    fn a_start_from_a_drive_is_judged_on_the_drive_and_not_on_the_image() {
+        use crate::host_drives::system_drive::tests::{chosen, pc_with_windows};
+        let scratch = Scratch::new();
+        let mut context = pc_with_windows(&scratch);
+        context.cpus = fake_cpus(&scratch, "cpus", &[32768; 16]);
+        let beside = Machine { kind: Kind::Plain, ..Machine::new("other", "Other", "/win", "") };
+        beside.save(&context).unwrap();
+        let qemu = context.paths.qemu.display().to_string();
+        let second =
+            format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slots::number(2)).display());
+        fake_process(&context, 40, &[&qemu, "-qmp", &second, "-drive", "file=/win,format=qcow2"], &[], "");
+        let mut machine = machine("win");
+        let found = start_problems(&context, &machine).unwrap();
+        assert!(says(&found, "/win is missing.") && says(&found, "/v is missing."), "{found:?}");
+        assert!(says(&found, "This machine is running."), "{found:?}");
+        machine.system_drive = chosen();
+        let found = start_problems(&context, &machine).unwrap();
+        assert!(!says(&found, "is missing.") && !says(&found, "This machine is running."), "{found:?}");
+        scratch.write("mountinfo", "22 1 259:72 / /mnt/win rw - ntfs3 /dev/nvme7n1p2 rw\n");
+        let found = start_problems(&context, &machine).unwrap();
+        assert!(found[0].contains("is mounted at /mnt/win"), "first of all: {found:?}");
     }
 
     #[test]

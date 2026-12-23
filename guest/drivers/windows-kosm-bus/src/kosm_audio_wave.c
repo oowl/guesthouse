@@ -22,6 +22,10 @@
  *   - A 500 ms silence/idle auto-stop timer clears playback_active and notifies
  *     the host doorbell so CoreAudio's AudioUnit stops cleanly during silence,
  *     resuming on-demand when active PCM frames arrive.
+ *
+ * WASAPI writes just ahead of the position it is told, so playback takes from
+ * the cyclic buffer only what lies behind that position. The cushion against a
+ * late interrupt is the BAR 4 ring, which starts with silence in it.
  */
 
 #define KOSMBUS_NO_WDF 1
@@ -34,6 +38,8 @@
 #define KOSM_AUDIO_TARGET_INFLIGHT_FRAMES  1024u
 #define KOSM_AUDIO_IDLE_STOP_MS            500u  /* matches host audio.rs SILENCE_TIMEOUT_NS */
 #define KOSM_AUDIO_IDLE_POLL_MS            100u
+#define KOSM_AUDIO_SILENT_POLL_MS          10u   /* moves a silent stream on while CoreAudio is parked */
+#define KOSM_AUDIO_HELD_POLL_MS            1u    /* brings a position on that waited for an event */
 
 /* Windows KSPROPERTY_AUDIO_VOLUMELEVEL fixed-point 16.16 dB range (-96 dB .. 0 dB) */
 #define KOSM_AUDIO_DB_MIN               (-96 * 65536)
@@ -69,7 +75,6 @@ typedef struct _KOSM_AUDIO_STREAM {
 	ULONG      BufferBytes;
 	ULONG      FrameBytes;
 	ULONG      PeriodFrames;
-	ULONG      MaxInflightFrames;
 	uint16_t   WireFormat;
 	uint16_t   Channels;
 	uint32_t   SampleRate;
@@ -77,10 +82,20 @@ typedef struct _KOSM_AUDIO_STREAM {
 	/* Position & silence tracking */
 	ULONG      NotificationCount;
 	uint64_t   LastNotifiedSlot;
-	uint64_t   HwBaseFrames;
-	uint64_t   PushedTotalFrames;
+	uint64_t   PushedTotalFrames; /* playback: also the position Windows is told */
 	ULONG      CyclicCursorBytes;
 	ULONGLONG  LastAudioTick100ns;
+
+	/* Playback clock: runs evenly from its anchor, steered by what the host has played */
+	BOOLEAN    ClockRuns;
+	LONG       ClockTrim;         /* 1/1024 of the rate */
+	uint64_t   AnchorFrames;
+	ULONGLONG  AnchorQpc;
+	uint64_t   HwBaseFrames;
+	uint64_t   HostFrames;
+	uint64_t   HostStepFrames;
+	BOOLEAN    HeldBack;          /* the position waits for an event to be set */
+
 	PKEVENT    NotifyEvent;
 } KOSM_AUDIO_STREAM, *PKOSM_AUDIO_STREAM;
 
@@ -119,6 +134,7 @@ typedef struct _KOSM_AUDIO_ADAPTER {
 	KTIMER  IdleTimer;
 	KDPC    IdleDpc;
 	BOOLEAN IdleTimerArmed;
+	ULONG   IdleTimerMs;
 
 	KOSM_AUDIO_STREAM Playback;
 	KOSM_AUDIO_STREAM Capture;

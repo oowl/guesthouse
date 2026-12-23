@@ -1,6 +1,6 @@
 # Third-party pieces
 
-Everything in this repo is under GPL-2.0-or-later, apart from what's listed here.
+Everything in this repo is under the RUXN Personal Use License 1.1 ([LICENSE](LICENSE)), apart from what's listed here and in `REUSE.toml`.
 
 - `shared/answers/data/windows-zones.txt` comes from Unicode's CLDR, under the [Unicode License v3](https://www.unicode.org/license.txt).
 - The card names in `linux/app-core/src/setup/cards.rs` come from the PCI ID repository's `pci.ids`, under the 3-clause BSD licence.
@@ -25,11 +25,12 @@ Everything in this repo is under GPL-2.0-or-later, apart from what's listed here
 - A macOS machine runs on a part that isn't in this repo or in a release. The app fetches it when a macOS machine first needs it. It holds [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s QEMU and library and [reims-util](https://github.com/steelbrain/reims-util), each built from its author's source as it is, and the option ROM and guest drivers that reims-vgpu's repo has ready built. Those are under GPL-2.0-or-later or LGPL-3.0-or-later, and the QEMU under QEMU's own licences. `packaging/build-macos-part.sh` names the commits, and the part's release has the source of all of it. When a machine is made, reims-util fetches OpenCore, OcBinaryData and OVMF from their own projects. macOS comes from Apple, under Apple's licence.
 - On a Linux host, a Windows machine with remote view switched on gets [remoteman](https://github.com/ruxnlabs/remoteman)'s host, under the GNU General Public License, version 3 or later, which isn't in this repo or in a release. The app fetches its installer from files.ruxn.com, at the version and SHA-256 `linux/app-core/src/remote_view/machine.rs` pins, and runs it in the guest, where it installs remoteman's display driver with both its licences, as above.
 - An Android machine runs Guesthouse's build of LineageOS, which isn't in this repo or in a release. The app fetches it from files.ruxn.com when an Android machine is made, and `android/` here is how it's built. It holds LineageOS and the Android Open Source Project, mostly under the Apache License 2.0, with the Linux kernel under GPL-2.0 and other parts under their own licences; [microG](https://github.com/microg/GmsCore), under the Apache License 2.0; and [Digitalis](https://github.com/DigitalisX64), under the Apache License 2.0. Each image has the pinned manifest of the sources it was built from beside it on files.ruxn.com. The image holds no Google apps or services. It isn't an official LineageOS build.
-- A Mac build's helpers include EDK2 firmware for arm64 (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`), staged at build time by `mac/build-firmware.sh` under the licences in EDK2's `edk2-licenses.txt`. The sandboxed file service `guesthouse-fsd` (`mac/fsd/src/`) is under GPL-2.0-or-later and compiles against `mac/fsd/include/standard-headers/linux/fuse.h` (GPL-2.0-or-later OR BSD-2-Clause).
+- A Mac build's helpers include EDK2 firmware for arm64 (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`), staged at build time by `mac/build-firmware.sh` under the licences in EDK2's `edk2-licenses.txt`. The sandboxed file service `guesthouse-fsd` (`mac/fsd/src/`), which the Linux host's release carries as well, is under GPL-2.0-or-later and compiles against `mac/fsd/include/standard-headers/linux/fuse.h` (GPL-2.0-or-later OR BSD-2-Clause).
 - A Mac build's helpers also carry `libkosm_host.dylib`, the Mac's half of Kosmodrom, built by `mac/build-kosm-host.sh` from [Mesa](https://mesa3d.org)'s source as ruxnlabs/mesa has it, at the commit that script names, under the MIT licence: the files of `src/kosmickrisp/bridge/remote/host/` and the Metal bridge beside it, with headers Mesa's own scripts make from that commit. None of it is in this repo. The script puts Mesa's licence page and a `SOURCE.txt` naming the commit in `Resources/kosm`. `guest/drivers/linux-pvg/driver/kosm_protocol.h` and `guest/drivers/linux-pvg/uapi/kosm_drm.h` are copies of that commit's files of the same names, under the MIT licence.
 - `mac/rmframes/`, `mac/rmframes/rmf_snap.c`, and `mac/pvg-host/shim/rmframes/` are RUXN LLC's own, under the MIT licence, as each file says.
 - Optional bundled MCP binaries (`ruxn-mcp` / `ruxn-mcp.exe` when staged via `-McpFrom` or `GUESTHOUSE_MCP_DIR`) come from [ruxn-mcp](https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under the MIT OR Apache-2.0 licence. None of `ruxn-mcp` is in this repo; `shared/mcp` (`guesthouse-mcp-core`) carries Guesthouse's own GPL-2.0-or-later host-side frame encoder, key translator, and local RPC loop.
-- `guest/drivers/linux-pvg/` is s3k000's Linux guest driver for the Mac host. Its kernel module, in `driver/`, is under GPL-2.0 only, as a Linux kernel module. `uapi/pvg_drm.h`, `driver/kosm_protocol.h`, `uapi/kosm_drm.h`, `package/build-mesa.sh`, `package/vm-mesa.sh` and `package/drirc/10-pvg.conf` are under the MIT licence. The folder's `LICENSE` says which is which. None of it is copied from another project.
+- `guest/drivers/linux-pvg/` is s3k000's Linux guest driver for the Mac host. Its kernel module, in `driver/`, is under GPL-2.0 only, as a Linux kernel module. `uapi/pvg_drm.h`, `driver/kosm_protocol.h`, `uapi/kosm_drm.h`, `package/build-mesa.sh`, `package/vm-mesa.sh`, `package/drirc/10-pvg.conf` and `vdec/` are under the MIT licence. The folder's `LICENSE` says which is which. Apart from what the next line names, none of it is copied from another project.
+- `guest/drivers/linux-pvg/vdec/va_compat.h` stands in for the headers of [libva](https://github.com/intel/libva), under the MIT licence, where the Linux guest's video driver is checked without them. Its names, values and structures are libva's, whose notice is below. The package is built with the system's own libva headers.
 - The Linux guest's driver package, which `guest/drivers/linux-pvg/package/` makes, carries a build of [Mesa](https://mesa3d.org) from our branch in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa) at the commit `package/lib.sh` pins (KosmicKrisp with a bridge to our driver, and Zink), under the MIT licence, with some parts under other licences, as Mesa's `docs/license.rst` and `licenses/` say. The package's `pvg-mesa` carries those texts in its copyright file. Its `kosm-mesa` carries a second build of Mesa, KosmicKrisp with the kosm bridge alone, from the commit `mac/build-kosm-host.sh` names, under the same licences, with the same texts in its own copyright file. None of Mesa is in this repo.
 - `guest/linux/layer/zink_on_nvidia.c` and `guest/linux/cast/glx_dri3.c` are mine, under the MIT licence, so that their fixes can go to Mesa.
 - The Windows guest's share program, `guest/share/`, loads [WinFsp](https://winfsp.dev) at run time and doesn't link it or carry it. The layouts of the structures and the callback table in `guest/share/src/ffi.rs`, and its sizes and field offsets, are those of the pre-generated bindings in `winfsp_wrs_sys` 0.4.1 by Scille, under the MIT licence, whose notice is below. They in turn are WinFsp's own headers' (`winfsp/fsctl.h` and `winfsp/winfsp.h`, GPLv3 with the FLOSS exception), which are the source of the layouts. The structures are written out again here, in Rust, with their own names. The Hyper-V socket address and the Plan 9 attach arguments follow App Sandbox's `tools/agent/p9copy.c` (MIT, its notice is below).
@@ -573,6 +574,38 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.```
+
+## libva
+
+What `guest/drivers/linux-pvg/vdec/va_compat.h` declares is in libva's `va/va.h`, `va/va_backend.h`, `va/va_drmcommon.h`, `va/va_dec_hevc.h`, `va/va_dec_vp9.h` and `va/va_dec_av1.h`:
+
+```
+Copyright (c) 2007-2009 Intel Corporation. All Rights Reserved.
+Copyright (c) 2007 Intel Corporation. All Rights Reserved.
+Copyright (c) 2012 Intel Corporation. All Rights Reserved.
+Copyright (c) 2014 Intel Corporation. All Rights Reserved.
+Copyright (c) 2019 Intel Corporation. All Rights Reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sub license, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice (including the
+next paragraph) shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+IN NO EVENT SHALL INTEL AND/OR ITS SUPPLIERS BE LIABLE FOR
+ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ## Triton
 

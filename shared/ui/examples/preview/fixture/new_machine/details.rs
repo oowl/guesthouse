@@ -1,8 +1,8 @@
 //! New Machine's second step, for each of the kinds that ask something of their own.
 
 use guesthouse_ui::areas::new_machine::{
-    AccessVm, AccountVm, ChoiceVm, DetailsVm, DriverRowVm, NumberVm, RecipesVm, Secret, SourceRowVm,
-    WindowsIsoVm,
+    AccessVm, AccountVm, ChoiceVm, DetailsVm, DriverRowVm, NewBackendVm, NumberVm, RecipesVm, Secret,
+    SourceRowVm, WindowsIsoVm,
 };
 
 const DISK_NOTE: &str = "The most it can hold. Its file starts small and grows as the guest fills it.";
@@ -42,6 +42,7 @@ fn plain(title: &str, about: &str, (cores, ram, disk): (u32, u32, u32)) -> Detai
         show_all_settings: true,
         cards: None,
         driver: None,
+        backend: None,
         account: None,
         access: None,
         lean: None,
@@ -74,6 +75,14 @@ pub fn windows() -> DetailsVm {
          not to another maker's."
             .to_owned(),
     ));
+    details.backend = Some(NewBackendVm {
+        native: true,
+        can_choose: true,
+        note: "Guesthouse's own VMM runs the machine. It is new and has run on few PCs. Windows installs on QEMU \
+               and moves by itself at the end, which writes its disk again and takes a few minutes more. The \
+               disk from QEMU stays, so the machine can go back."
+            .to_owned(),
+    });
     details.account = Some(AccountVm {
         note: "Windows signs in by itself. The password is for permission prompts, Remote Desktop and SSH. \
                Leave it empty for a random one, kept in the machine's folder."

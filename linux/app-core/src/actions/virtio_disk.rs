@@ -10,6 +10,10 @@
 //! The start on virtio is a trial, as for the NVMe move: if Windows doesn't come up, the machine goes
 //! back to NVMe for good and the start goes on there, so the move can't leave a machine that won't
 //! start. Only a machine already on NVMe moves, so a machine on SATA goes to NVMe first.
+//!
+//! Windows sets the driver up for the device it has met. QEMU's virtio disk and the native backend's have
+//! different PCI IDs, so a Windows that starts from one doesn't start from the other. A machine that is to
+//! change its backend goes back to NVMe first, on the backend it is on: see [`leave_virtio`].
 
 use super::Task;
 pub(super) const DRIVER_LICENCE: &str = "virtio-win_license.txt";
@@ -19,6 +23,7 @@ use crate::failure::Result;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use crate::text::base64_encode;
+use crate::vmm_backend::VmmBackend;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,6 +45,11 @@ const SCRATCH_FILE: &str = "virtio-scratch.img";
 const SCRATCH_BYTES: u64 = 1 << 20;
 /// The machine is on virtio and hasn't started there yet.
 const TRIAL_FILE: &str = "virtio-disk-trial";
+/// The next start moves the disk back to NVMe, as the user asked.
+const LEAVING_FILE: &str = "virtio-disk-leaving";
+/// What the file that keeps a disk on NVMe begins with where the user asked for that, before the backend
+/// whose virtio disk Windows knows.
+const KEPT_OFF: &str = "The machine's disk is kept off virtio. Windows knows the virtio disk of ";
 /// The machine stays on NVMe, and this says why.
 const REFUSED_FILE: &str = "virtio-disk-refused";
 /// What the trial file holds when the disk is on virtio for a Windows that may be from before the
@@ -82,6 +92,68 @@ fn due(context: &Context, machine: &Machine) -> bool {
         && !machine.throwaway
         && !super::nvme_move::on_trial(context, machine)
         && !refused_file(context, machine).exists()
+}
+
+fn leaving_file(context: &Context, machine: &Machine) -> PathBuf {
+    machine.folder(context).join(LEAVING_FILE)
+}
+
+fn kept_off(backend: VmmBackend) -> String {
+    let native = backend == VmmBackend::Native;
+    format!("{KEPT_OFF}{}\n", if native { VmmBackend::Native } else { VmmBackend::Qemu }.as_str())
+}
+
+/// Whether the next start is to move the machine's disk back to NVMe.
+pub(crate) fn is_leaving(context: &Context, machine: &Machine) -> bool {
+    machine.kind == Kind::Windows
+        && machine.virtio_disk
+        && !machine.installing
+        && !machine.throwaway
+        && !on_trial(context, machine)
+        && leaving_file(context, machine).exists()
+}
+
+/// Has the machine's next start move its disk from virtio back to NVMe, which either backend starts it
+/// from, and no start move it to virtio again. Windows is readied for that as for the move from SATA: see
+/// [`super::nvme_move`].
+pub(crate) fn leave_virtio(context: &Context, machine: &Machine) -> Result<()> {
+    if machine.virtio_disk {
+        return Ok(fs::write(leaving_file(context, machine), "")?);
+    }
+    let refused = refused_file(context, machine);
+    if !refused.exists() {
+        fs::write(refused, kept_off(machine.vmm_backend))?;
+    }
+    Ok(())
+}
+
+/// Lets the starts move the disk to virtio again. One Windows didn't start from there stays on NVMe.
+pub(crate) fn allow_virtio(context: &Context, machine: &Machine) -> Result<()> {
+    let _ = fs::remove_file(leaving_file(context, machine));
+    let refused = refused_file(context, machine);
+    if fs::read_to_string(&refused).is_ok_and(|why| why.starts_with(KEPT_OFF)) {
+        fs::remove_file(refused)?;
+    }
+    Ok(())
+}
+
+/// Windows is ready for NVMe, and no start moves the disk to virtio again.
+pub(super) fn keep_off_virtio(context: &Context, machine: &Machine) -> Result<()> {
+    Ok(fs::write(refused_file(context, machine), kept_off(machine.vmm_backend))?)
+}
+
+/// The machine's settings have the disk on NVMe, so what the user asked for is done.
+pub(super) fn has_left(context: &Context, machine: &Machine) {
+    let _ = fs::remove_file(leaving_file(context, machine));
+}
+
+/// The machine goes to `backend`. A Windows kept on NVMe that knows that one's virtio disk can use it there.
+pub(crate) fn backend_changes(context: &Context, machine: &Machine, backend: VmmBackend) -> Result<()> {
+    let refused = refused_file(context, machine);
+    if fs::read_to_string(&refused).is_ok_and(|why| why == kept_off(backend)) {
+        fs::remove_file(refused)?;
+    }
+    Ok(())
 }
 
 /// Whether this start is the machine's first on virtio since it moved there.

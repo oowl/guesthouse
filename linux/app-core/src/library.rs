@@ -2,27 +2,33 @@
 
 use crate::account;
 use crate::context::Context;
-use crate::duplicate::removal_problem;
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
+use crate::disk_image::hold::hold;
+use crate::disk_image::whole::{file_of, make_empty};
+use crate::disk_users::{self, But};
+use crate::duplicate::{DISK_IN_USE, disk_in_use, hold_disks_to_delete, removal_problem};
 use crate::failure::{Failure, Result};
+use crate::firmware::make_settings;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
-use crate::host::{free_gib, host_ram_limit, plain_ram_limit};
+use crate::host::{GIB, free_gib, host_ram_limit, plain_ram_limit};
 use crate::kept_logs;
-use crate::machine::{Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, load_all, sorted_names};
+use crate::log::write_log;
+use crate::machine::{Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, is_inside, load_all, sorted_names};
 use crate::network;
+use crate::own_files;
 use crate::recipe::RecipeKind;
 use crate::remote_access::{Access, access_problem, write_access};
 use crate::settings::with_suffix;
 use crate::setup::guest_driver::guest_driver;
 use crate::snapshots::{list_snapshots, snapshots_folder};
 use crate::tasks::{State, slot_of, status};
-use crate::vm_control::{QmpControl, VmmControl};
-use crate::writable_copy::copy_writable;
+use crate::vm_control::vm_in_slot;
+use crate::vmm_backend::VmmBackend;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process;
 
 /// The entry made for the VM from before the library. The user can remove it, and this name in a
 /// mark file then keeps it from being imported again.
@@ -212,17 +218,24 @@ pub fn install_room_problem(context: &Context, folder: &Path) -> Result<Option<S
     Ok(short.then(|| format!("An install needs {needed} GiB free here, and there is {room:.0} GiB.")))
 }
 
+/// Makes the machine's disk, empty and in the format its backend takes, with new firmware settings and no
+/// TPM. What was there before goes only once the new disk is whole, and not while a VM has it.
 pub fn make_disk(context: &Context, machine: &Machine, gib: u32) -> Result<()> {
-    let result = process::Command::new("qemu-img")
-        .args(["create", "-q", "-f", "qcow2", &machine.disk, &format!("{gib}G")])
-        .output()?;
-    if !result.status.success() {
-        let said = String::from_utf8_lossy(&result.stderr);
-        return Err(Failure(format!("The disk could not be made: {}", said.trim())));
-    }
+    // One reached through a link is made where the link leads.
+    let disk = file_of(Path::new(&machine.disk)).unwrap_or_else(|_| PathBuf::from(&machine.disk));
+    let format = DiskFormat::of_main(machine);
+    let held = match format {
+        DiskFormat::Raw => hold(&disk).map(Some).map_err(|why| why.failure(&disk, DISK_IN_USE)),
+        DiskFormat::Qcow2 => disk_in_use(&machine.disk, format, DISK_IN_USE).map_or_else(|| Ok(None), Err),
+    };
+    let _held = held?;
+    own_files::replace(context, machine, &disk, |new| make_empty(new, format, u64::from(gib) * GIB))
+        .map_err(|failure| Failure(format!("The disk could not be made: {}", failure.0)))?;
     let firmware = &context.paths.firmware;
     if !machine.vars.is_empty() {
-        copy_writable(if machine.tpm { &firmware.vars_secure } else { &firmware.vars }, &machine.vars)?;
+        let template = if machine.tpm { &firmware.vars_secure } else { &firmware.vars };
+        let write = |new: &Path| make_settings(template, new, format == DiskFormat::Raw);
+        own_files::replace(context, machine, Path::new(&machine.vars), write)?;
     }
     let _ = fs::remove_dir_all(machine.tpm_folder(context));
     Ok(())
@@ -292,6 +305,27 @@ pub struct Extras {
     pub lean: bool,
     /// Folders Defender's real-time scanning leaves out, which the user turned on. Windows only.
     pub scan_exclusions: Vec<String>,
+    /// What runs it. None is QEMU, unless `GUESTHOUSE_VMM_BACKEND` says that this program's machines are
+    /// the native backend's. Windows is installed on QEMU whatever this says, and moves at the install's end.
+    pub backend: Option<VmmBackend>,
+}
+
+impl Extras {
+    /// Refuses a kind of machine that can't be made for what is to run it.
+    pub fn check_backend(&self, kind: Kind) -> Result<()> {
+        if self.is_native() { crate::native_limits::check_new(kind) } else { Ok(()) }
+    }
+
+    fn is_native(&self) -> bool {
+        self.backend.or_else(VmmBackend::from_env) == Some(VmmBackend::Native)
+    }
+}
+
+/// The new machine on the native backend, with the raw disk it takes. The settings say so, as a start from
+/// another program goes by them.
+fn on_native(machine: Machine) -> Machine {
+    let disk = Path::new(&machine.disk).with_file_name(RAW_DISK_FILE).to_string_lossy().into_owned();
+    Machine { vmm_backend: VmmBackend::Native, disk, ..machine }
 }
 
 /// [`create`] for a machine that has a recipe. The cap is held to the same limit a setting is, and what
@@ -315,11 +349,17 @@ pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Resu
     if let Some(problem) = crate::scan_exclusions::list_problem(&extras.scan_exclusions) {
         return Err(Failure(problem));
     }
+    extras.check_backend(new.kind)?;
     let machine = Machine {
         vram_gib: extras.vram_gib,
         windows_server: extras.windows_server.clone(),
         ..planned(context, new)
     };
+    if extras.is_native() {
+        crate::native_limits::check_native(context, &machine)?;
+    }
+    let native_now = extras.is_native() && new.kind != Kind::Windows;
+    let machine = if native_now { on_native(machine) } else { machine };
     let folder = context.paths.machines.join(&machine.id);
     if let Some(problem) = create_problems(context, new, &machine)?.into_iter().next() {
         return Err(Failure(problem));
@@ -349,8 +389,8 @@ fn make_disk_folder(machine: &Machine) -> Result<()> {
     })
 }
 
-/// The password, the choices of Remote Desktop, SSH and lean Windows, the recipe if there is one, and
-/// the disk.
+/// The password, the choices of Remote Desktop, SSH, lean Windows and the native backend, the recipe if
+/// there is one, and the disk.
 fn make_files(context: &Context, new: &NewMachine, machine: &Machine, extras: &Extras) -> Result<()> {
     if installs_itself(machine) && !new.password.is_empty() {
         store_password(&machine.password_file(context), &new.password)?;
@@ -358,6 +398,9 @@ fn make_files(context: &Context, new: &NewMachine, machine: &Machine, extras: &E
     if machine.kind == Kind::Windows {
         write_access(context, machine, &new.access)?;
         crate::lean::write_lean(context, machine, extras.lean)?;
+        if extras.is_native() {
+            crate::made_for_native::keep(context, machine)?;
+        }
         crate::scan_exclusions::write_exclusions(context, machine, &extras.scan_exclusions)?;
     }
     if let Some(chosen) = &extras.recipe {
@@ -400,9 +443,45 @@ pub fn folders_text(context: &Context, machine: &Machine) -> String {
     if machine.disk_folder.is_empty() { folder } else { format!("{folder} and {}", machine.disk_folder) }
 }
 
+/// The machine's extra disks that stay when it is deleted (`owned`) or only its entry goes, as far as they are
+/// there: those outside its folder. The user may have put them there, or another machine may have them. The
+/// ones it had before a switch of its backend are among them.
+fn extra_disks_that_stay(context: &Context, machine: &Machine, owned: bool) -> Vec<String> {
+    let folder = machine.folder(context);
+    let paths = machine.extra_disks.iter().map(|disk| &disk.path);
+    paths
+        .filter(|path| !(owned && is_inside(path, &folder)) && Path::new(path).exists())
+        .cloned()
+        .chain(crate::old_disk::elsewhere(context, machine))
+        .collect()
+}
+
+/// Which files stay, for the question before a machine goes. Empty if none do.
+pub fn will_stay_text(context: &Context, machine: &Machine, owned: bool) -> String {
+    match &extra_disks_that_stay(context, machine, owned)[..] {
+        [] => String::new(),
+        [only] => format!("Its extra disk stays: {only}"),
+        more => format!("Its extra disks stay: {}", more.join(", ")),
+    }
+}
+
+/// Which files of a machine that has gone are still there. Nobody else would ever say, as nothing in the app
+/// names them any more.
+pub fn left_behind(context: &Context, machine: &Machine) -> Option<String> {
+    let found = extra_disks_that_stay(context, machine, false);
+    let (disks, them) = if found.len() == 1 { ("an extra disk", "it") } else { ("extra disks", "them") };
+    let name = &machine.name;
+    (!found.is_empty()).then(|| {
+        format!(
+            "{name} is gone, and {disks} of it stayed: {}. Delete {them} yourself if you don't need {them}.",
+            found.join(", ")
+        )
+    })
+}
+
 /// Deletes the machine's folder, with its disk, and the disk's own folder if it was made one on
 /// another drive. Any other disk outside the folder is never touched, and such a machine can only
-/// lose its entry.
+/// lose its entry. With any other file in the folder that may be a disk, nothing is deleted.
 pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     if let Some(problem) = removal_problem(context, machine) {
         return Err(problem);
@@ -418,8 +497,26 @@ pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     if linked || real_parent != fs::canonicalize(&context.paths.machines).ok() {
         return Err(Failure::new("This machine's folder is not where it should be, so it was left alone."));
     }
+    // What a crash left of Guesthouse's own work is as large as a disk too.
+    own_files::remove_unfinished(context, machine)?;
+    let others = disk_users::others_in_folder(context, machine);
+    if !others.is_empty() {
+        return Err(Failure(format!(
+            "Nothing was deleted, as the machine's folder has other files in it: {}. Move away what you want to \
+             keep, and delete the rest.",
+            others.iter().map(|disk| disk.display().to_string()).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    disk_users::check_folder(context, &folder, But::Machine(machine))?;
+    disk_users::check_file(context, Path::new(&machine.disk), But::Machine(machine))?;
+    let _held = hold_disks_to_delete(context, machine)?;
     remove_disk_folder(machine)?;
+    // A disk beside its own may be one the user put there or another machine has, whoever made the folder.
+    let stay = extra_disks_that_stay(context, machine, true);
     fs::remove_dir_all(folder)?;
+    for disk in stay {
+        let _ = write_log(context, &format!("{} was deleted, and its disk {disk} was kept", machine.id));
+    }
     kept_logs::forget(context, &machine.id);
     crate::usb::alias::forget(context, &machine.id);
     crate::app_windows::launcher::remove_all(context, machine);
@@ -435,11 +532,42 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
         return Err(Failure::new("This machine's disk is in its folder. Delete the machine instead."));
     }
     if list_snapshots(context, machine).iter().any(|snapshot| !snapshot.automatic) {
-        return Err(Failure::new("Delete its snapshots first. They are inside the disk, which stays."));
+        return Err(Failure::new(if DiskFormat::of_main(machine) == DiskFormat::Raw {
+            "Delete its snapshots first. They go with the entry, and only the disk stays."
+        } else {
+            "Delete its snapshots first. They are inside the disk, which stays."
+        }));
     }
+    if let Some(old) = crate::old_disk::old_disk(context, machine) {
+        let kept = &old.kept.disk;
+        return Err(Failure(format!(
+            "{kept} is still kept from before the last switch of its backend. Have the machine forget it first: \
+             guesthouse-vm old-disk {} forget.",
+            machine.id
+        )));
+    }
+    let folder = machine.folder(context);
+    let snapshots = snapshots_folder(context, machine);
+    // An extra disk in the folder is one of those that stay, as the question said, and so is any other.
+    let extra_inside = machine.extra_disks.iter().any(|disk| is_inside(&disk.path, &folder));
+    let others = extra_inside || !disk_users::others_in_folder(context, machine).is_empty();
+    let whole = !machine.disk_folder.is_empty() && !others;
+    let goes = if whole { &folder } else { &snapshots };
+    disk_users::check_folder(context, goes, But::Machine(machine))?;
+    // The folder goes whole where the disk had one of its own, with any other disk in it.
+    let hold = || match machine.disk_folder.is_empty() {
+        true => Ok(Vec::new()),
+        false => hold_disks_to_delete(context, machine),
+    };
+    // Only asked here, as each snapshot is held while it is deleted.
+    drop(hold()?);
     // The ones Guesthouse took by itself are not the user's to delete, so they go with the entry.
     crate::auto_snapshot::delete_all(context, machine)?;
-    let _ = fs::remove_dir_all(snapshots_folder(context, machine));
+    let _held = hold()?;
+    if !others {
+        let _ = fs::remove_dir_all(snapshots);
+    }
+    crate::system_drive::forget_drives(context, machine);
     kept_logs::forget(context, &machine.id);
     crate::usb::alias::forget(context, &machine.id);
     let thumbnail = machine.thumbnail(context);
@@ -448,8 +576,7 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
             fs::remove_file(path)?;
         }
     }
-    let folder = machine.folder(context);
-    if !machine.disk_folder.is_empty() {
+    if whole {
         // Its disk was on another drive that's gone or was emptied. What's left here is all the
         // app's own, and useless without the disk.
         fs::remove_dir_all(folder)?;
@@ -483,7 +610,7 @@ pub fn eject(context: &Context, machine: &mut Machine) -> Result<()> {
         return take_out_installer(context, machine);
     }
     if status(context, machine).state == State::Running {
-        QmpControl::new(context, slot_of(context, machine))
+        vm_in_slot(context, slot_of(context, machine))
             .change_disc(None, true)
             .map_err(|_| Failure::new("QEMU would not eject the ISO."))?;
     }

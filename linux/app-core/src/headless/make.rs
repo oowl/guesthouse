@@ -2,6 +2,7 @@
 //! the machine's Delete do.
 
 use super::args::NewOptions;
+use super::backend::say_kept;
 use super::change::on_or_off;
 use super::recipes;
 use super::{follow_up, run_task};
@@ -15,10 +16,12 @@ use crate::gpu_support::{kind_offered, plain_reason, read_disc, ubuntu_note};
 use crate::host::{RamField, physical_cores};
 use crate::iso::{Iso, read_windows_server, server_index};
 use crate::library::{
-    Extras, NewMachine, create_with, delete, folders_text, refuse_before_its_driver, remove_entry,
+    Extras, NewMachine, create_with, delete, folders_text, left_behind, refuse_before_its_driver,
+    remove_entry, will_stay_text,
 };
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load};
 use crate::macos_setup::{MACOS_SIZES, MACOS_TITLE, NewMac, create_macos, how_it_installs};
+use crate::made_for_native::is_made_for_native;
 use crate::remote_access::{Access, Service};
 use crate::render_cards::render_card;
 use crate::setup::amd_driver::{read_amd_installer, unpack_amd};
@@ -26,6 +29,7 @@ use crate::setup::checks::machine_gpu_warning;
 use crate::setup::driver::Extraction;
 use crate::setup::intel_driver::{read_intel_installer, unpack_intel};
 use crate::tasks::{State, status};
+use crate::vmm_backend::VmmBackend;
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 
@@ -43,6 +47,14 @@ fn kind_text(kind: Kind) -> &'static str {
         Kind::Plain => "a plain VM",
         Kind::Linux => "Ubuntu",
     }
+}
+
+/// What runs a machine, by its name in the settings. There is no choosing `auto` here, as a machine's disk is
+/// made for one of the two.
+pub(super) fn read_backend(what: &str, word: &str) -> Result<VmmBackend> {
+    VmmBackend::parse(word)
+        .filter(|backend| *backend != VmmBackend::Auto)
+        .ok_or_else(|| Failure(format!("{what} is native or qemu.")))
 }
 
 fn read_kind(word: &str) -> Result<Kind> {
@@ -212,6 +224,7 @@ fn new_mac(context: &Context, name: &str, options: &NewOptions, out: &mut dyn Wr
         options.set_up_for,
         options.lean,
         options.skip_scanning,
+        options.backend,
     ];
     if others.iter().any(Option::is_some) {
         return Err(Failure::new("A macOS machine takes --disk, --cores and --ram, and nothing else."));
@@ -246,6 +259,7 @@ fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut dy
         options.set_up_for,
         options.lean,
         options.skip_scanning,
+        options.backend,
     ];
     if others.iter().any(Option::is_some) {
         return Err(Failure::new(
@@ -360,6 +374,8 @@ pub(super) fn new_machine(
     }
     extras.lean = lean_for(windows, options, &extras, out)?;
     extras.windows_server = server;
+    extras.backend = options.backend.map(|word| read_backend("--backend", word)).transpose()?;
+    extras.check_backend(kind)?;
     extras.scan_exclusions = skipped_folders(options, &extras, out)?;
     let new = NewMachine {
         name: name.to_owned(),
@@ -402,6 +418,12 @@ pub(super) fn new_machine(
     if !machine.disk_folder.is_empty() {
         writeln!(out, "Its disk is in {}.", machine.disk_folder)?;
     }
+    if machine.vmm_backend == VmmBackend::Native {
+        writeln!(out, "It runs on the native backend, with a raw disk.")?;
+    }
+    if is_made_for_native(context, &machine) {
+        writeln!(out, "Windows installs on QEMU, and goes to the native backend at the end by itself.")?;
+    }
     if windows {
         writeln!(out, "{}", access_text(&new.access))?;
     }
@@ -424,6 +446,7 @@ pub(super) fn new_machine(
 }
 
 pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+    crate::system_drive::needs_image(machine, "Windows can't be installed again")?;
     let name = &machine.name;
     if !machine.installing {
         return Err(Failure(format!("{name} has no install to run.")));
@@ -451,7 +474,10 @@ pub(super) fn install(context: &Context, machine: &Machine, wait: bool, out: &mu
     if machine.macos() {
         return Ok(writeln!(out, "{name} has started Apple's installer. The rest is done in its window.")?);
     }
-    Ok(writeln!(out, "{name} is installed.")?)
+    writeln!(out, "{name} is installed.")?;
+    let made = load(context, &machine.id)?;
+    // One that didn't start on the native backend is back on the disk it had, and the note says so.
+    if made.vmm_backend == VmmBackend::Native { say_kept(&made, context, out) } else { Ok(()) }
 }
 
 pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut dyn Write) -> Result<()> {
@@ -469,8 +495,11 @@ pub(super) fn remove(context: &Context, machine: &Machine, yes: bool, out: &mut 
         )
     };
     if !yes {
-        return Err(Failure(format!("{what} Run it again with --yes to go on.")));
+        let stays = will_stay_text(context, machine, owned);
+        let stays = if stays.is_empty() { stays } else { format!(" {stays}.") };
+        return Err(Failure(format!("{what}{stays} Run it again with --yes to go on.")));
     }
     if owned { delete(context, machine) } else { remove_entry(context, machine) }?;
-    Ok(writeln!(out, "Removed {}.", machine.name)?)
+    writeln!(out, "Removed {}.", machine.name)?;
+    Ok(left_behind(context, machine).map_or(Ok(()), |left| writeln!(out, "{left}"))?)
 }

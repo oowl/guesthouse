@@ -2,16 +2,20 @@
 //! the app with the made-up machines (`preview/mod.rs`). The preview runs no job, so what the area
 //! would read off the disk is made up here too.
 
-use super::Stage;
+use super::{Stage, on};
 use crate::actions::storage::{Read, taken_text};
 
 use crate::app::App;
+use guesthouse_app_core::backend_offer::{Kept, Offer, Standing as SwitchStanding};
+use guesthouse_app_core::host_drives::system_drive::Standing;
 use guesthouse_app_core::host_drives::{HostDrive, HostPartition};
-use guesthouse_app_core::machine::{Drive, ExtraDisk};
+use guesthouse_app_core::machine::{Drive, ExtraDisk, SystemDrive};
 use guesthouse_app_core::snapshots::Snapshot;
 use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::TabId;
-use guesthouse_ui::areas::storage::{OfferedDriveVm, OfferedPartitionVm, StorageAsk};
+use guesthouse_ui::areas::placement::CardId;
+use guesthouse_ui::areas::storage::{OfferedDriveVm, OfferedPartitionVm, StartDriveVm, StorageAsk};
 
 const EXTRA: &str = "/var/lib/guesthouse-vms/w11/disk-2.qcow2";
 const DRIVE: &str = "nvme-Samsung_SSD_990_PRO_2TB_S7KHNJ0X123456";
@@ -83,6 +87,38 @@ pub const STAGES: &[Stage] = &[
         ];
         app.areas.storage.asking = Some(("w11".into(), StorageAsk::AddDrive { offered: Some(offered) }));
     }),
+    ("storage-from-drive", |app| {
+        app.tab = TabId::Storage;
+        made_up(app);
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.machine.drives = Vec::new();
+            entry.machine.system_drive = Some(SystemDrive::new(DRIVE, WINDOWS));
+        }
+        if let Some(read) = app.areas.storage.reads.get_mut("w11") {
+            read.system_drive = Some(Standing::NeedsAccess);
+        }
+    }),
+    ("storage-ask-start-drive", |app| {
+        app.tab = TabId::Storage;
+        made_up(app);
+        let drive = |id: &str, title: &str, why: &str, can_pick| StartDriveVm {
+            id: id.into(),
+            title: title.into(),
+            subtitle: if why.is_empty() { id.into() } else { format!("{id}\n{why}") },
+            can_pick,
+            needs_access: false,
+        };
+        let offered = vec![
+            drive(DRIVE, "Samsung SSD 990 PRO 2TB, 2.0 TB", "", true),
+            drive(
+                "nvme-WD_BLACK_SN850X_1TB",
+                "WD_BLACK SN850X, 1.0 TB",
+                "This PC itself runs from the drive nvme-WD_BLACK_SN850X_1TB, so no machine can start from it.",
+                false,
+            ),
+        ];
+        app.areas.storage.asking = Some(("w11".into(), StorageAsk::StartDrive { offered: Some(offered) }));
+    }),
     ("storage-partitions", |app| {
         app.tab = TabId::Storage;
         made_up(app);
@@ -103,6 +139,17 @@ pub const STAGES: &[Stage] = &[
         };
         app.areas.storage.asking = Some(("w11".into(), question));
     }),
+    ("backend", |app| backend(app, SwitchStanding::Ready, false)),
+    ("backend-virtio", |app| backend(app, SwitchStanding::OnVirtio, false)),
+    ("backend-ask", |app| {
+        backend(app, SwitchStanding::Ready, false);
+        let cost = "Its disk is written again for the other backend, which takes up to 41.3 GiB and can take \
+                    some minutes. The one it has now stays, and the machine can go back to it. Windows sees a \
+                    new network card there, so an address set by hand has to be set again.";
+        let question = StorageAsk::SwitchBackend { native: true, cost: Some(cost.into()) };
+        app.areas.storage.asking = Some(("w11".into(), question));
+    }),
+    ("backend-kept", |app| backend(app, SwitchStanding::Ready, true)),
     ("storage-plain", |app| {
         app.tab = TabId::Storage;
         app.selected = Some("plain".into());
@@ -116,11 +163,32 @@ pub const STAGES: &[Stage] = &[
     }),
 ];
 
+/// The Backend card, of a machine on QEMU, or of one on the native backend that keeps its disk from before.
+fn backend(app: &mut App, standing: SwitchStanding, switched: bool) {
+    app.tab = on(CardId::Backend);
+    // The card is one of the page's last.
+    app.page_to_end += 1;
+    made_up(app);
+    let kept = switched.then(|| Kept {
+        backend: VmmBackend::Qemu,
+        disk: "/mnt/fast/vms/disk.qcow2".into(),
+        files: vec![("/mnt/fast/vms/disk.qcow2".into(), 41.3)],
+        left: Vec::new(),
+        asked: ["/mnt/fast/vms/disk.raw".into(), "/mnt/fast/vms/disk.qcow2".into()],
+    });
+    if let (true, Some(entry)) = (switched, app.entry_mut("w11")) {
+        entry.machine.vmm_backend = VmmBackend::Native;
+    }
+    if let Some(read) = app.areas.storage.reads.get_mut("w11") {
+        read.backend = Some(Offer { standing, kept });
+    }
+}
+
 /// What a read of the Windows machine would find: a disk, an extra disk, a drive this user can't open,
 /// and two snapshots, one of them Guesthouse's own.
 fn made_up(app: &mut App) {
     let Some(entry) = app.entry_mut("w11") else { return };
-    entry.machine.extra_disks = vec![ExtraDisk { path: EXTRA.into() }];
+    entry.machine.extra_disks = vec![ExtraDisk::attached(EXTRA.into())];
     entry.machine.drives = vec![Drive::new(DRIVE)];
     entry.machine.disk_folder = "/mnt/fast/vms".into();
     let snapshot = |tag: &str, name: &str, automatic| Snapshot {

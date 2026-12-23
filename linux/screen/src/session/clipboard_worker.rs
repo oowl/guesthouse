@@ -9,6 +9,7 @@ use guesthouse_app_core::agent::{
 };
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::own_socket::{self, Full};
 use guesthouse_clipboard_core::{MOST_LINE, passes, text_line};
 use guesthouse_daemon::slot::Slot;
 use std::io::{ErrorKind, Read, Write};
@@ -147,7 +148,7 @@ fn run_socket(
 ) {
     let mut pending_host: Option<String> = None;
     while let ChannelState::Open = drain_latest(wake, &mut pending_host) {
-        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        let Ok((mut stream, _)) = own_socket::connect(socket_path, Full::Wait) else {
             match wake.recv_timeout(SOCKET_RETRY) {
                 Ok(text) => pending_host = Some(text),
                 Err(RecvTimeoutError::Timeout) => continue,

@@ -1,5 +1,6 @@
 //! The words typed after `guesthouse-vm`, by hand like the other programs here.
 
+use super::backend::OldDiskChange;
 use super::{Problem, USAGE};
 use crate::host::HostUse;
 use std::fmt;
@@ -10,7 +11,7 @@ const NAME: &str = "--name";
 const THROWAWAY: &str = "--throwaway";
 const DELETE_WHEN_STOPPED: &str = "--delete-when-stopped";
 /// The options of `new` that take a value.
-const NEW_OPTIONS: [&str; 17] = [
+const NEW_OPTIONS: [&str; 18] = [
     "--iso",
     "--windows-server-index",
     "--kind",
@@ -28,6 +29,7 @@ const NEW_OPTIONS: [&str; 17] = [
     "--lean",
     "--skip-scanning",
     "--play",
+    "--backend",
 ];
 const SETUP_OPTIONS: [&str; 2] = ["--driver", "--card"];
 const SHA256: &str = "--sha256";
@@ -64,6 +66,8 @@ pub(super) struct NewOptions<'a> {
     pub play: Option<&'a str>,
     /// On or off: whether Defender leaves out the folders the recipe names. Always off unless said.
     pub skip_scanning: Option<&'a str>,
+    /// What runs it, native or qemu, which the machine's disk is made for.
+    pub backend: Option<&'a str>,
     /// Goes ahead with a recipe of the user's own, whose steps `new` shows first.
     pub yes: bool,
 }
@@ -204,6 +208,12 @@ pub(super) enum Command<'a> {
     DeleteSnapshot {
         name: &'a str,
         snapshot: &'a str,
+        yes: bool,
+    },
+    /// What a machine keeps from before its last change of backend.
+    OldDisk {
+        name: &'a str,
+        change: OldDiskChange,
         yes: bool,
     },
     Duplicate {
@@ -420,6 +430,16 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
             };
             Ok(Command::DeleteSnapshot { name, snapshot, yes: split.has(YES) })
         }
+        "old-disk" => {
+            let split = Split::new(command, rest, &[], &[YES])?;
+            let (name, change) = match *split.words.as_slice() {
+                [name] => (name, OldDiskChange::Show),
+                [name, "go-back"] => (name, OldDiskChange::GoBack),
+                [name, "forget"] => (name, OldDiskChange::Forget),
+                _ => return Err(mistake("old-disk needs a machine, and takes go-back or forget.")),
+            };
+            Ok(Command::OldDisk { name, change, yes: split.has(YES) })
+        }
         "remove" => {
             let split = Split::new(command, rest, &[], &[YES])?;
             Ok(Command::Remove { name: split.exactly(command, machine, 1)?[0], yes: split.has(YES) })
@@ -474,6 +494,7 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
                 lean: split.value("--lean"),
                 skip_scanning: split.value("--skip-scanning"),
                 play: split.value("--play"),
+                backend: split.value("--backend"),
                 yes: split.has(YES),
             };
             Ok(Command::New { name, options: Box::new(options) })

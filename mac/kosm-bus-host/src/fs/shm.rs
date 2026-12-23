@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Anonymous unlinked POSIX SHM (`PROX_FDTYPE_PSHM`), host-private `ghfs_ctrl_shm`,
+//! Anonymous SHM, host-private `ghfs_ctrl_shm`,
 //! BAR 4 `ghfs_shm` wire layout, and Kosm-FS ring initialization / restoration.
 
+#[cfg(target_os = "macos")]
 use crate::shm::set_cloexec;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_MSIX_FS_NOTIFY, KOSM_BUS_MSIX_FS_REP, KOSM_BUS_MSIX_NONE,
@@ -16,7 +17,9 @@ use guesthouse_kosm_bus_proto::{
     KosmFsNotifyDesc, KosmFsRepDesc, KosmFsReqDesc, KosmRingHdr, RingGeometry, doorbell_offset,
     fs_slot_offset,
 };
-use std::ffi::{CString, OsStr, c_int};
+#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
+use std::ffi::{CString, c_int};
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -150,8 +153,8 @@ pub(super) fn move_fd_above(fd: OwnedFd, min_fd: c_int) -> io::Result<OwnedFd> {
 }
 
 /// Canonicalizes `share_path` once via `open(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
-/// and Darwin `F_GETPATH` so `FsdChild` (`O_NOFOLLOW_ANY`) and `FsEventWatcher` observe the
-/// exact same real on-disk root (e.g. `/tmp/...` -> `/private/tmp/...`), while refusing a
+/// and checks that the resolved path identifies that directory without relying on procfs.
+/// The child and watcher observe the same on-disk root, while refusing a
 /// share path whose final component is a symlink.
 pub(super) fn canonicalize_share_path(path: &Path) -> io::Result<PathBuf> {
     let raw_bytes = path.as_os_str().as_bytes();
@@ -172,24 +175,44 @@ pub(super) fn canonicalize_share_path(path: &Path) -> io::Result<PathBuf> {
     }
     // SAFETY: `dir_fd` was returned by `open`.
     let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
-    let mut path_buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: `path_buf` has size `PATH_MAX` as required by Darwin `F_GETPATH`.
-    if unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    drop(dir_fd);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-    let nul_pos = path_buf
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| io::Error::other("F_GETPATH returned unterminated path"))?;
-    let mut canonical = path_buf[..nul_pos].to_vec();
-    while canonical.len() > 1 && canonical.last() == Some(&b'/') {
-        canonical.pop();
+        // The helper may already be confined to the launcher-resolved share.
+        // Resolve parent aliases for direct callers, keeping the no-follow open
+        // live until we have ruled out a different directory at the resolved path.
+        let directory = std::fs::File::from(dir_fd);
+        let canonical = std::fs::canonicalize(path)?;
+        let opened = directory.metadata()?;
+        let resolved = std::fs::symlink_metadata(&canonical)?;
+        if (opened.dev(), opened.ino()) != (resolved.dev(), resolved.ino()) {
+            return Err(io::Error::other("kosm-fs share directory changed during validation"));
+        }
+        Ok(canonical)
     }
-    Ok(PathBuf::from(OsStr::from_bytes(&canonical)))
+    #[cfg(target_os = "macos")]
+    {
+        let mut path_buf = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `path_buf` has size `PATH_MAX` as required by Darwin `F_GETPATH`.
+        if unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop(dir_fd);
+
+        let nul_pos = path_buf
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| io::Error::other("F_GETPATH returned unterminated path"))?;
+        let mut canonical = path_buf[..nul_pos].to_vec();
+        while canonical.len() > 1 && canonical.last() == Some(&b'/') {
+            canonical.pop();
+        }
+        Ok(PathBuf::from(OsStr::from_bytes(&canonical)))
+    }
 }
 
+#[cfg(target_os = "macos")]
 fn random_shm_name() -> io::Result<CString> {
     let mut rnd = [0u8; 8];
     // SAFETY: `rnd` is an 8-byte writable buffer (`<= 256` bytes required by `getentropy`).
@@ -203,19 +226,18 @@ fn random_shm_name() -> io::Result<CString> {
 }
 
 // ---------------------------------------------------------------------------
-// Anonymous Unlinked POSIX SHM (PROX_FDTYPE_PSHM)
+// Shared file data and control slabs
 // ---------------------------------------------------------------------------
 
-/// 16 KiB-aligned anonymous unlinked POSIX shared memory (`PROX_FDTYPE_PSHM`)
-/// created with CSPRNG random name + `shm_open(O_EXCL, 0600)` + immediate
-/// `shm_unlink` + `FD_CLOEXEC` + `ftruncate` + `mmap(MAP_SHARED)`.
+/// Fixed-size anonymous memory backed by unlinked POSIX SHM on Darwin or
+/// a size-sealed memfd on Linux.
 pub(super) struct PshmRegion {
     fd: OwnedFd,
     base: NonNull<u8>,
     size: usize,
 }
 
-// SAFETY: `PshmRegion` owns its POSIX shm mapping and FD; shared headers and ring
+// SAFETY: `PshmRegion` owns its shared mapping and FD; shared headers and ring
 // indices use atomic operations or SPSC acquire/release synchronization.
 unsafe impl Send for PshmRegion {}
 unsafe impl Sync for PshmRegion {}
@@ -230,6 +252,16 @@ impl PshmRegion {
             ));
         }
 
+        #[cfg(target_os = "linux")]
+        let fd = move_fd_above(crate::shm::sealed_memfd(c"kosm-fs", size)?, GHFS_CTRL_FD + 1)?;
+        #[cfg(target_os = "macos")]
+        let fd = Self::create_darwin_fd(size)?;
+
+        Self::map(fd, size)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_darwin_fd(size: usize) -> io::Result<OwnedFd> {
         let mut raw_fd = -1;
         let mut last_err = None;
 
@@ -274,6 +306,10 @@ impl PshmRegion {
             return Err(io::Error::last_os_error());
         }
 
+        Ok(fd)
+    }
+
+    fn map(fd: OwnedFd, size: usize) -> io::Result<Self> {
         // SAFETY: `fd` is truncated to `size` bytes; unmapped in Drop.
         let ptr = unsafe {
             libc::mmap(
@@ -406,7 +442,7 @@ impl Drop for PshmRegion {
 // Host-Private Control & Invalidation SHM (FD 4 — NEVER Mapped Into BAR 4)
 // ---------------------------------------------------------------------------
 
-/// Host-private 80 KiB POSIX SHM shared ONLY between `FsService` and
+/// Host-private 80 KiB SHM shared ONLY between `FsService` and
 /// `guesthouse-fsd` (`GHFS_CTRL_FD = 4`). Never mapped into guest memory.
 pub(super) struct CtrlShmRegion {
     inner: PshmRegion,

@@ -1,7 +1,8 @@
 //! Exporting a machine that is off into one file, which [`crate::import`] makes a machine of on
-//! another PC. The file holds the machine's settings, its disk with the snapshots inside it, and the
-//! files of its folder the guest relies on: the firmware settings, the TPM, the snapshots' own files,
-//! the agent's token and the account's password. What belongs to this PC stays out of it: paths, the
+//! another PC. The file holds the machine's settings, its disk with the snapshots inside it, or a raw
+//! disk and those of its snapshots without their holes, and the files of its folder the guest relies on:
+//! the firmware settings, the TPM, the snapshots' own files, the agent's token and the account's password.
+//! What belongs to this PC stays out of it: paths, the
 //! shared folder, host drives, the bridge and the port forwards. The card's address stays, as it's how
 //! the import tells which maker's card Windows was installed for, and it chooses a card of its own.
 
@@ -9,12 +10,18 @@ use crate::actions::Task;
 use crate::carry::{MAGIC, Writer, safe_path};
 use crate::context::Context;
 use crate::disk_image::disk_info;
-use crate::duplicate::{NOT_COPIED, disk_is_free};
+use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
+use crate::disk_image::hold::hold;
+use crate::disk_image::packed::{PACKED_SUFFIX, Packing};
+use crate::duplicate::{
+    DISK_IN_USE, NOT_COPIED, disk_is_free, hold_snapshot_disks, no_part_of_it, snapshot_disks,
+};
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE};
 use crate::log::write_log;
 use crate::machine::{MACHINE_FILE, Machine};
+use crate::native_limits::check_snapshots;
 use crate::network::DEFAULT_BRIDGE;
 use crate::settings::with_suffix;
 use crate::tasks::{State, status};
@@ -50,12 +57,14 @@ const STAYS_HERE: [&str; 8] = [
     crate::actions::copy_identity::MARK,
 ];
 
-/// A file that goes in the export: its name there, where it is now, and its size.
+/// A file that goes in the export: its name there, where it is now, and its size there. A raw disk goes
+/// packed, without its holes, and is measured again once it is held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Carried {
     name: String,
     from: PathBuf,
     size: u64,
+    packed: bool,
 }
 
 /// What an export of this machine would be.
@@ -63,16 +72,26 @@ struct Carried {
 pub struct ExportPlan {
     files: Vec<Carried>,
     pub gib: f64,
+    /// How many extra disks the machine has, which don't go.
+    extra_disks: usize,
 }
 
 impl ExportPlan {
     pub fn cost_text(&self) -> String {
-        format!("The file will be {:.1} GiB.", self.gib)
+        let size = format!("The file will be {:.1} GiB.", self.gib);
+        match self.extra_disks {
+            0 => size,
+            1 => format!("{size} The machine's extra disk doesn't go in it. Copy that one by itself."),
+            count => {
+                format!("{size} The machine's {count} extra disks don't go in it. Copy those by themselves.")
+            }
+        }
     }
 }
 
 /// Says why this machine can't be exported now.
 fn refusal(context: &Context, machine: &Machine) -> Result<()> {
+    crate::system_drive::needs_image(machine, "It can't be exported")?;
     if status(context, machine).state != State::Off {
         return Err(Failure::new(SHUT_DOWN_FIRST));
     }
@@ -82,10 +101,14 @@ fn refusal(context: &Context, machine: &Machine) -> Result<()> {
     if !Path::new(&machine.disk).is_file() {
         return Err(Failure(format!("Its disk, {}, is missing.", machine.disk)));
     }
-    if !disk_is_free(&machine.disk) {
-        return Err(Failure::new("Its disk is in use by a VM this app didn't start. Stop that VM first."));
+    if !disk_is_free(&machine.disk, DiskFormat::of_main(machine)) {
+        return Err(Failure::new(DISK_IN_USE));
     }
-    let info = disk_info(&machine.disk)?;
+    // All of a raw disk is the guest's, so it is built on nothing whatever it begins with.
+    if DiskFormat::of_main(machine) == DiskFormat::Raw {
+        return check_snapshots(machine);
+    }
+    let info = disk_info(&machine.disk, DiskFormat::Qcow2)?;
     if let Some(backing) = info["full-backing-filename"].as_str() {
         return Err(Failure(format!(
             "Its disk is built on {backing}, and an export only carries the one disk. Join them first with \
@@ -96,7 +119,18 @@ fn refusal(context: &Context, machine: &Machine) -> Result<()> {
 }
 
 fn carried(name: &str, from: &Path) -> Result<Carried> {
-    Ok(Carried { name: name.to_owned(), from: from.to_owned(), size: fs::metadata(from)?.len() })
+    Ok(Carried {
+        name: name.to_owned(),
+        from: from.to_owned(),
+        size: fs::metadata(from)?.len(),
+        packed: false,
+    })
+}
+
+/// The same for a raw disk.
+fn packed(name: &str, from: &Path) -> Result<Carried> {
+    let size = Packing::of(File::open(from)?)?.size();
+    Ok(Carried { name: format!("{name}{PACKED_SUFFIX}"), from: from.to_owned(), size, packed: true })
 }
 
 /// The files of the folder that go, by their names in it. A link, and a name the import couldn't
@@ -117,7 +151,7 @@ fn folder_files(
         let left_out = at_top
             && (NOT_COPIED.contains(&file_name.as_str())
                 || RUN_ONLY.contains(&file_name.as_str())
-                || [DISK_FILE, FIRMWARE_FILE].contains(&file_name.as_str()))
+                || [DISK_FILE, RAW_DISK_FILE, FIRMWARE_FILE].contains(&file_name.as_str()))
             // A snapshot keeps the recipe's result with its other notes.
             || STAYS_HERE.contains(&file_name.as_str());
         if left_out || skipped.contains(&path.as_path()) {
@@ -141,6 +175,12 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     let mut skipped: Vec<&Path> =
         vec![Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
     skipped.extend(machine.extra_disks.iter().map(|disk| Path::new(&disk.path)));
+    let kept = no_part_of_it(context, machine);
+    skipped.extend(kept.iter().map(PathBuf::as_path));
+    // They go packed below.
+    let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
+    let snapshots = snapshot_disks(context, machine);
+    skipped.extend(snapshots.iter().map(Path::new));
     let mut found = Vec::new();
     if !machine.vars.is_empty() {
         found.push(carried(FIRMWARE_FILE, Path::new(&machine.vars))?);
@@ -151,7 +191,15 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     if machine.throwaway {
         with_clean_notes(context, machine, &mut found)?;
     }
-    found.push(carried(DISK_FILE, Path::new(&machine.disk))?);
+    for disk in &snapshots {
+        let name = Path::new(disk).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        found.push(packed(&format!("snapshots/{name}"), Path::new(disk))?);
+    }
+    found.push(if raw {
+        packed(RAW_DISK_FILE, Path::new(&machine.disk))?
+    } else {
+        carried(DISK_FILE, Path::new(&machine.disk))?
+    });
     Ok(found)
 }
 
@@ -178,11 +226,16 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
     let opencore = Path::new(&machine.opencore).strip_prefix(machine.folder(context)).ok();
     let android_data = Path::new(&machine.android_data).strip_prefix(machine.folder(context)).ok();
     Machine {
-        disk: DISK_FILE.to_owned(),
+        disk: match DiskFormat::of_main(machine) {
+            DiskFormat::Raw => RAW_DISK_FILE,
+            DiskFormat::Qcow2 => DISK_FILE,
+        }
+        .to_owned(),
         vars: if machine.vars.is_empty() { String::new() } else { FIRMWARE_FILE.to_owned() },
         iso: String::new(),
         share: String::new(),
         drives: Vec::new(),
+        system_drive: None,
         extra_disks: Vec::new(),
         backing_files: Vec::new(),
         disk_folder: String::new(),
@@ -223,7 +276,7 @@ pub fn plan_export(context: &Context, machine: &Machine, to: &Path) -> Result<Ex
             folder.display()
         )));
     }
-    Ok(ExportPlan { files, gib })
+    Ok(ExportPlan { files, gib, extra_disks: machine.extra_disks.len() })
 }
 
 fn write_export(context: &Context, machine: &Machine, plan: &ExportPlan, to: &Path) -> Result<()> {
@@ -236,7 +289,13 @@ fn write_export(context: &Context, machine: &Machine, plan: &ExportPlan, to: &Pa
         .map_err(|error| Failure(error.to_string()))?;
     writer.file(MACHINE_FILE, settings.len() as u64, &mut &settings[..])?;
     for file in &plan.files {
-        writer.file(&file.name, file.size, &mut File::open(&file.from)?)?;
+        if file.packed {
+            // Which parts hold data is asked again, as this only reads what it is told now.
+            let packing = Packing::of(File::open(&file.from)?)?;
+            writer.file(&file.name, packing.size(), &mut packing.reader()?)?;
+        } else {
+            writer.file(&file.name, file.size, &mut File::open(&file.from)?)?;
+        }
     }
     let written = writer.end()?;
     written.into_inner().map_err(|error| Failure(error.to_string()))?.sync_all()?;
@@ -265,6 +324,13 @@ pub fn export(task: &mut Task, to: &str) -> Result<()> {
     let part = with_suffix(&to, PART_SUFFIX);
     take_away_abandoned(&part)?;
     let plan = plan_export(context, &machine, &to)?;
+    // No VM starts with a raw disk while it is read.
+    let disk = Path::new(&machine.disk);
+    let _held = match DiskFormat::of_main(&machine) {
+        DiskFormat::Raw => Some(hold(disk).map_err(|why| why.failure(disk, DISK_IN_USE))?),
+        DiskFormat::Qcow2 => None,
+    };
+    let _snapshots = hold_snapshot_disks(context, &machine)?;
     task.step(&format!("Writing {:.1} GiB to {}", plan.gib, to.display()));
     let written = write_export(context, &machine, &plan, &part).and_then(|()| {
         if to.exists() {

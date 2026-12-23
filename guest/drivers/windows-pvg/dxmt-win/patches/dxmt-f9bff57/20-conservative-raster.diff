@@ -1,0 +1,771 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index e08c3fb..c533cb1 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -35,6 +35,13 @@ enum SM50_BINDING_INDEX: uint32_t {
+   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
+   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
+ 
++  /* conservative rasterization (SM50CompileConservativeRasterObject): the strip table, see
++     SM50_CONSERVATIVE_STRIP_WORD */
++  SM50_BINDING_INDEX_CONSERVATIVE_STRIPS = 18,
++  /* conservative rasterization (SM50CompileConservativeRasterMesh): 16 float4, each viewport's width,
++     height, left and top */
++  SM50_BINDING_INDEX_CONSERVATIVE_VIEWPORTS = 19,
++
+   /* geometry shaders in compute (SM50CompileGeometryPipelineCompute*, SM50CompileGeometryPipelineDrawVertex) */
+   SM50_BINDING_INDEX_GS_VS_OUTPUT = 20, /* the vertex kernel's output registers, the geometry kernel's input */
+   SM50_BINDING_INDEX_GS_VERTICES = 21,  /* the geometry kernel's vertices, the draw vertex function's input */
+@@ -236,6 +243,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
+   SM50_SHADER_GS_STREAM_OUTPUT = 10,
++  SM50_SHADER_CONSERVATIVE_RASTER = 32,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+ 
+@@ -357,6 +365,27 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
+   bool strip_topology;
+ };
+ 
++/* What an object function for a triangle strip needs to know about an indexed draw: how many triangles come before
++   each group of 30 indices, and whether an odd number of indices since the last cut do. The word at this index of
++   the draw arguments says where that is found:
++     SM50_CONSERVATIVE_STRIP_SCAN     nowhere: every group reads the indices before it, so for short draws only
++     SM50_CONSERVATIVE_STRIP_UNCUT    the strip has no cuts
++     other                            the table at SM50_BINDING_INDEX_CONSERVATIVE_STRIPS from its uint n - 1 on, one
++                                      a group: the triangles, and in the top bit the odd number */
++#define SM50_CONSERVATIVE_STRIP_WORD 11
++#define SM50_CONSERVATIVE_STRIP_SCAN 0u
++#define SM50_CONSERVATIVE_STRIP_UNCUT 0xffffffffu
++
++/* Conservative rasterization, see SM50CompileConservativeRaster*. It must be the first of the arguments. */
++struct SM50_SHADER_CONSERVATIVE_RASTER_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t sample_count;         /* of the render targets */
++  bool depth_clip;               /* DepthClipEnable */
++  sm50_shader_t geometry_shader; /* or null */
++  sm50_shader_t pixel_shader;    /* or null; the mesh function has its interpolation modes */
++};
++
+ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
+   void *next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+@@ -431,6 +460,28 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
+   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+ );
+ 
++/* Conservative rasterization, tier 1, on object and mesh stages (dxbc_converter_conservative.cpp). The object
++   function has the vertex shader (arguments as SM50CompileGeometryPipelineVertex), the mesh function the geometry
++   shader if there is one, and draws every pixel each triangle touches; both are made per input topology
++   (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA). Bind the mesh function's viewport sizes at
++   SM50_BINDING_INDEX_CONSERVATIVE_VIEWPORTS, draw like a geometry pipeline (triangle list or strip), and set the
++   depth clip mode to clamp: DepthClipEnable is dealt with in the mesh function, and extrapolated depth must be
++   clamped. With more than one sample per pixel the pixel shader has to be compiled with this data among its
++   SM50Compile arguments too; the fragment function is for a pipeline that has none.
++   All arguments begin with SM50_SHADER_CONSERVATIVE_RASTER_DATA. */
++AIRCONV_API int SM50CompileConservativeRasterObject(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileConservativeRasterMesh(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileConservativeRasterFragment(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++
+ /* Geometry shaders without a mesh stage (dxbc_converter_gs_compute.cpp): a vertex kernel, a geometry kernel
+    and a draw vertex function. Arguments as SM50CompileGeometryPipelineVertex/Geometry (common data, root
+    signature, IA layout for the vertex kernel, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA.strip_topology for the
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index b7a7110..b2d2fc3 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -209,6 +209,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   WMT::Buffer index_buffer;
+   WMTIndexType index_type;
+   uint64_t index_offset;
++  uint32_t index_buffer_bytes = 0; // of the view, for ExecuteIndirectConservative
+ 
+   UINT num_rtvs;
+   D3D12_CPU_DESCRIPTOR_HANDLE rtvs[8];
+@@ -251,6 +252,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   // (expand_before_), which the next expansions of that pass are added to.
+   ComputeEncoderData *expand_pass_ = nullptr;
+   EncoderData *expand_before_ = nullptr;
++  // the render pass's mesh stage has the viewports' sizes (BindConservativeViewports)
++  bool conservative_viewports_bound_ = false;
+ 
+   // The whole-view clears recorded last, with no pass since: the render
+   // pass that opens next takes those of its own attachments as load actions
+@@ -787,6 +790,15 @@ public:
+       dirty_state_.clr(DirtyState::GraphicsRootSignature);
+     }
+ 
++#ifdef DXMT_PVG
++    if (pso_graphics_->conservative && (dirty_state_.test(DirtyState::Viewport) || !conservative_viewports_bound_)) {
++      BindConservativeViewports();
++      conservative_viewports_bound_ = true;
++    } else if (dirty_state_.test(DirtyState::Viewport)) {
++      conservative_viewports_bound_ = false;
++    }
++#endif
++
+     if (dirty_state_.test(DirtyState::Viewport)) {
+       auto metal_viewport = allocator_->AllocateCommandData<WMTViewport>(num_viewports);
+       for (auto i = 0u; i < num_viewports; i++) {
+@@ -852,6 +864,14 @@ public:
+     D3D12_GPU_VIRTUAL_ADDRESS IndexBuffer;
+   };
+ 
++  // An object function for conservative rasterization reads more words
++  // (SM50_CONSERVATIVE_STRIP_WORD).
++  size_t
++  DrawArgumentBytes() {
++    constexpr size_t kConservative = (SM50_CONSERVATIVE_STRIP_WORD + 1) * sizeof(uint32_t);
++    return pso_graphics_->conservative ? kConservative : sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS);
++  }
++
+   void STDMETHODCALLTYPE
+   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
+     if(!VertexCountPerInstance || !InstanceCount)
+@@ -870,6 +890,8 @@ public:
+                              false, cp_count);
+       return;
+     }
++    if (LeavesOutConservativeDraw())
++      return;
+ #endif
+     DrawCallStatus status = PreDraw();
+     if (status == DrawCallStatus::Invalid)
+@@ -877,7 +899,7 @@ public:
+ 
+     BumpVisibilityResultOffset();
+     if (status == DrawCallStatus::Geometry) {
+-      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
++      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(DrawArgumentBytes(), 32);
+       DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+       draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
+       draw_argument->VertexOrIndexCountPerInstance = VertexCountPerInstance;
+@@ -970,6 +992,9 @@ public:
+                              StartInstanceLocation, true, cp_count);
+       return;
+     }
++    ConservativeStrip strip;
++    if (LeavesOutConservativeDraw() || !PrepareConservativeStrip(IndexCountPerInstance, StartVertexLocation, strip))
++      return;
+ #endif
+     DrawCallStatus status = PreDraw();
+     if (status == DrawCallStatus::Invalid)
+@@ -977,7 +1002,7 @@ public:
+ 
+     BumpVisibilityResultOffset();
+     if (status == DrawCallStatus::Geometry) {
+-      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
++      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(DrawArgumentBytes(), 32);
+       DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+       draw_argument->VertexOrIndexCountPerInstance = IndexCountPerInstance;
+       draw_argument->InstanceCount = InstanceCount;
+@@ -986,6 +1011,9 @@ public:
+       draw_argument->StartInstanceLocation = StartInstanceLocation;
+       draw_argument->IndexFormat = index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+       draw_argument->IndexBuffer = index_buffer_address;
++#ifdef DXMT_PVG
++      BindConservativeStrip(strip, draw_argument);
++#endif
+ 
+       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topology_);
+       auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+@@ -1052,6 +1080,7 @@ public:
+ #include "d3d12_command_list_gs_compute.inc"
+ #include "d3d12_command_list_ts_native.inc"
+ #include "d3d12_command_list_indirect_routes.inc"
++#include "d3d12_command_list_conservative.inc"
+ #endif
+ 
+   uint64_t
+@@ -1746,6 +1775,7 @@ public:
+     if (index_buffer_allocation) {
+       index_buffer_address = pView->BufferLocation;
+       index_buffer = index_buffer_allocation->buffer();
++      index_buffer_bytes = pView->SizeInBytes;
+       index_type = pView->Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+     } else {
+       index_buffer_address = 0;
+@@ -2413,6 +2443,11 @@ public:
+     if (!arg_buffer || !arg_buffer->buffer)
+       return;
+ #ifdef DXMT_PVG
++    if (pso_graphics_.ptr() && pso_graphics_->conservative &&
++        sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
++      ExecuteIndirectConservative(sig, MaxCommandCount, arg_buffer, ArgBufferOffset, pCountBuffer, CountBufferOffset);
++      return;
++    }
+     // A folded, compute geometry or tessellation pipeline: its arguments
+     // are read on the GPU first (d3d12_command_list_indirect_routes.inc).
+     if (ExecuteIndirectRoute(sig, MaxCommandCount, arg_buffer, ArgBufferOffset, pCountBuffer, CountBufferOffset))
+diff --git a/src/d3d12/d3d12_command_list_conservative.inc b/src/d3d12/d3d12_command_list_conservative.inc
+new file mode 100644
+index 0000000..f749c92
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_conservative.inc
+@@ -0,0 +1,302 @@
++// Included inside the command list class (DXMT_PVG): what a pipeline with
++// conservative rasterization (d3d12_pipeline_conservative.inc) needs besides
++// the draws of DXMT's mesh pipelines for geometry shaders.
++
++  // The mesh function measures in pixels.
++  void
++  BindConservativeViewports() {
++    struct Size {
++      float width, height, left, top;
++    };
++    constexpr unsigned kMost = 16;
++    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(Size) * kMost, 16);
++    auto sizes = reinterpret_cast<Size *>(Ptr);
++    for (unsigned i = 0; i < kMost; i++)
++      sizes[i] = i < num_viewports ? Size{viewports[i].Width, viewports[i].Height, viewports[i].TopLeftX, viewports[i].TopLeftY}
++                                   : Size{};
++    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd.type = WMTRenderCommandSetMeshBuffer;
++    cmd.buffer = allocator_->gpu_heap_buffer_;
++    cmd.offset = Offset;
++    cmd.index = SM50_BINDING_INDEX_CONSERVATIVE_VIEWPORTS;
++  }
++
++  // Says what is left out, and how often it was: at the first time, the
++  // second, the fourth and so on.
++  template <typename... Args>
++  static void
++  SayLeftOut(std::atomic<uint32_t> &times, const Args &...what) {
++    uint32_t n = ++times;
++    if (!(n & (n - 1)))
++      WARN("conservative rasterization: ", what..., "; left out (", n, n == 1 ? " time)" : " times)");
++  }
++
++  // Whether the pipeline can't draw the current topology conservatively:
++  // strips with adjacency, or adjacency without a geometry shader that takes
++  // it (which would have to pass over the adjacent vertices).
++  bool
++  LeavesOutConservativeDraw() {
++    auto pso = pso_graphics_.ptr();
++    if (!pso || !pso->conservative)
++      return false;
++    bool leave_out = pso->conservative_adjacency
++                         ? topology_ != pso->conservative_adjacency
++                         : topology_ >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topology_ <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
++    static std::atomic<uint32_t> times;
++    if (leave_out)
++      SayLeftOut(times, "a draw with topology ", (uint32_t)topology_, ", which this pipeline does not take");
++    return leave_out;
++  }
++
++  // Indexed triangle strips with cuts: which way round a triangle is, and its
++  // number, depend on all indices before it. For draws of more than
++  // kStripScan indices a compute pass goes through them once and writes what
++  // each object group needs to a table (ruxn_strip_table in
++  // helpers/ruxn_indirect_routes.metal). In shorter ones the groups look for
++  // themselves, which is quicker than another pass.
++  static constexpr uint32_t kStripScan = 1024;
++  static constexpr uint32_t kStripGroup = 30;
++
++  struct ConservativeStrip {
++    uint32_t word = SM50_CONSERVATIVE_STRIP_UNCUT;
++    WMT::Buffer table{};
++    uint64_t offset = 0;
++  };
++
++  bool
++  HasStripCuts() {
++    return pso_graphics_->strip_cuts && topology_ == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && index_buffer;
++  }
++
++  // Encodes the pass for one table or one per command (records). The compute
++  // pass must have begun.
++  void
++  FillStripTables(WMT::ComputePipelineState kernel, WMT::Buffer table, uint64_t table_offset, uint32_t share,
++                  uint32_t record_words, uint32_t draws) {
++    auto [ParamPtr, ParamOffset] = allocator_->AllocateGPUHeap(4 * sizeof(uint32_t), 16);
++    auto params = reinterpret_cast<uint32_t *>(ParamPtr);
++    params[0] = record_words;
++    params[1] = share;
++    params[2] = kStripScan;
++    params[3] = index_type == WMTIndexTypeUInt32;
++    SetComputeKernel(kernel, {32, 1, 1});
++    BindComputeBuffer(table, table_offset, 1);
++    BindComputeScratch(ParamOffset, 2);
++    BindComputeBuffer(index_buffer, index_offset, 3);
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    cmd.type = WMTComputeCommandDispatch;
++    cmd.size = {draws, 1, 1};
++  }
++
++  // Before the draw's PreDraw, as it may need a compute pass. False when the
++  // draw is left out.
++  bool
++  PrepareConservativeStrip(UINT count, UINT start, ConservativeStrip &strip) {
++    if (!pso_graphics_.ptr() || !pso_graphics_->conservative || !HasStripCuts())
++      return true;
++    if (count <= kStripScan) {
++      strip.word = SM50_CONSERVATIVE_STRIP_SCAN;
++      return true;
++    }
++    static std::atomic<uint32_t> times;
++    auto kernel = device_->GetHelperKernel("ruxn_strip_table");
++    uint32_t groups = (count - 1) / kStripGroup + 1;
++    if (!kernel || groups * sizeof(uint32_t) > kMostScratch || !allocator_->ReserveGPUHeap(kDrawHeapBytes)) {
++      SayLeftOut(times, "no table for a strip of ", count, " indices");
++      return false;
++    }
++    auto [Table, TableOffset] = allocator_->AllocateTempBuffer(groups * sizeof(uint32_t), 256);
++    auto [DrawPtr, DrawOffset] = allocator_->AllocateGPUHeap(DrawArgumentBytes(), 32);
++    memset(DrawPtr, 0, DrawArgumentBytes());
++    auto draw = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(DrawPtr);
++    draw->VertexOrIndexCountPerInstance = count;
++    draw->StartVertexOrIndexLocation = start;
++    BeginHelperComputePass();
++    BindComputeScratch(DrawOffset, 0);
++    FillStripTables(kernel, Table, TableOffset, groups, 0, 1);
++    strip.word = 1;
++    strip.table = Table;
++    strip.offset = TableOffset;
++    return true;
++  }
++
++  void
++  BindStripTable(WMT::Buffer table, uint64_t offset) {
++    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd.type = WMTRenderCommandSetObjectBuffer;
++    cmd.buffer = table;
++    cmd.offset = offset;
++    cmd.index = SM50_BINDING_INDEX_CONSERVATIVE_STRIPS;
++  }
++
++  void
++  BindConservativeStrip(const ConservativeStrip &strip, DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw) {
++    if (!pso_graphics_->conservative)
++      return;
++    reinterpret_cast<uint32_t *>(draw)[SM50_CONSERVATIVE_STRIP_WORD] = strip.word;
++    if (strip.table)
++      BindStripTable(strip.table, strip.offset);
++  }
++
++  // ExecuteIndirect: a compute pass reads the commands and writes the object
++  // function's draw arguments and the size of the mesh draw per command
++  // (helpers/ruxn_indirect_routes.metal, the kernel for tessellation on mesh
++  // stages), and, for commands that set root arguments, a copy of those per
++  // command (dxmt_indirect_expand).
++  void
++  ExecuteIndirectConservative(
++      MTLD3D12CommandSignature *sig, UINT MaxCommandCount, MTLD3D12Resource *arg_buffer, UINT64 ArgBufferOffset,
++      ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
++  ) {
++    static std::atomic<uint32_t> times_commands, times_room, times_strips;
++    auto rootsig = rootsig_graphics_.ptr();
++    bool set_roots = !sig->ExpandOps.empty();
++    auto setup = device_->GetHelperKernel("ruxn_indirect_ts_mesh");
++    WMT::ComputePipelineState expand{};
++    if (set_roots)
++      expand = device_->GetIndirectExpandPipeline();
++    WMTPrimitiveType primitive_type;
++    uint32_t cp_count;
++    auto count_buffer = static_cast<MTLD3D12Resource *>(pCountBuffer);
++    if (!MaxCommandCount || (count_buffer && !count_buffer->buffer) ||
++        !to_metal_primitive_type(topology_, primitive_type, cp_count) || LeavesOutConservativeDraw())
++      return;
++    if (!sig->Expandable || !setup || (set_roots && (!expand || !rootsig || !rootsig->UploadQwords))) {
++      SayLeftOut(times_commands, "ExecuteIndirect with commands that set vertex or index buffers, or others not supported");
++      return;
++    }
++    // All of the GPU heap this takes, so that it stays in one block: the
++    // offsets below are used after other allocations.
++    uint64_t root_bytes = set_roots ? rootsig->UploadQwords * sizeof(uint64_t) : 0;
++    if (!allocator_->ReserveGPUHeap(kDrawHeapBytes + root_bytes * MaxCommandCount +
++                                    16 * sizeof(uint32_t) * sig->ExpandOps.size())) {
++      SayLeftOut(times_room, "ExecuteIndirect: no room for ", MaxCommandCount, " commands");
++      return;
++    }
++    bool indexed = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
++    // Strips with cuts: each command has an equal share of the tables, no more
++    // than the index buffer can fill. A strip that needs more draws nothing.
++    bool cuts = indexed && HasStripCuts();
++    uint32_t share = 0;
++    WMT::ComputePipelineState strip_kernel{};
++    if (cuts) {
++      uint32_t indices = index_buffer_bytes / (index_type == WMTIndexTypeUInt32 ? 4 : 2);
++      uint32_t most = indices / kStripGroup + 1;
++      if (indices > kStripScan) {
++        strip_kernel = device_->GetHelperKernel("ruxn_strip_table");
++        share = std::min<uint64_t>(most, kMostScratch / sizeof(uint32_t) / MaxCommandCount);
++        if (!strip_kernel || !share) {
++          SayLeftOut(times_strips, "ExecuteIndirect: no tables for ", MaxCommandCount, " strips");
++          return;
++        }
++        if (share < most)
++          SayLeftOut(times_strips, "ExecuteIndirect: strips of more than ", share * kStripGroup, " indices in ",
++                     MaxCommandCount, " commands");
++      }
++    }
++    auto [vertices, vertices_per_group] = get_gs_vertex_count(topology_);
++
++    auto [ParamPtr, ParamOffset] = allocator_->AllocateGPUHeap(sizeof(RouteParams), 16);
++    auto *p = reinterpret_cast<RouteParams *>(ParamPtr);
++    memset(p, 0, sizeof(*p));
++    p->stride_words = sig->ByteStride / 4;
++    p->max_count = MaxCommandCount;
++    p->use_count = count_buffer ? 1 : 0;
++    p->draw_src = sig->DrawSrcWord;
++    p->indexed = indexed;
++    p->index_format = !indexed ? 0 : index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
++    p->index_buffer_lo = (uint32_t)index_buffer_address;
++    p->index_buffer_hi = (uint32_t)(index_buffer_address >> 32);
++    p->a[0] = 1;
++    p->a[1] = vertices_per_group;
++    p->a[2] = cuts ? SM50_CONSERVATIVE_STRIP_SCAN : SM50_CONSERVATIVE_STRIP_UNCUT;
++    auto [Records, RecordsOffset] = allocator_->AllocateTempBuffer((uint64_t)MaxCommandCount * kRouteRecordBytes, 256);
++
++    BeginHelperComputePass();
++    SetComputeKernel(setup, {64, 1, 1});
++    auto bind_commands = [&](uint64_t params) {
++      BindComputeBuffer(arg_buffer->buffer->current()->buffer(), ArgBufferOffset, 0);
++      if (count_buffer)
++        BindComputeBuffer(count_buffer->buffer->current()->buffer(), CountBufferOffset, 1);
++      else
++        BindComputeScratch(params, 1);
++      BindComputeScratch(params, 2);
++    };
++    auto dispatch = [&]() {
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++      cmd.type = WMTComputeCommandDispatch;
++      cmd.size = {(MaxCommandCount + 63) / 64, 1, 1};
++    };
++    bind_commands(ParamOffset);
++    BindComputeBuffer(Records, RecordsOffset, 3);
++    dispatch();
++    WMT::Buffer strip_tables{};
++    uint64_t strip_tables_offset = 0;
++    if (share) {
++      std::tie(strip_tables, strip_tables_offset) =
++          allocator_->AllocateTempBuffer((uint64_t)share * MaxCommandCount * sizeof(uint32_t), 256);
++      BindComputeBuffer(Records, RecordsOffset, 0);
++      FillStripTables(strip_kernel, strip_tables, strip_tables_offset, share, kRouteRecordBytes / sizeof(uint32_t),
++                      MaxCommandCount);
++    }
++
++    uint64_t roots_offset = 0;
++    if (set_roots) {
++      roots_offset = EncodeRootArgument(rootsig, rootarg_graphics_staging_, MaxCommandCount);
++      auto [Draws, DrawsOffset] =
++          allocator_->AllocateTempBuffer(sizeof(uint32_t) * (uint64_t)sig->DrawWords * MaxCommandCount, 256);
++      auto ops = (uint32_t)sig->ExpandOps.size();
++      auto [ExpandPtr, ExpandOffset] = allocator_->AllocateGPUHeap(sizeof(uint32_t) * (8 + 4 * ops), 16);
++      auto params = reinterpret_cast<uint32_t *>(ExpandPtr);
++      params[0] = sig->ByteStride / 4;
++      params[1] = MaxCommandCount;
++      params[2] = count_buffer ? 1 : 0;
++      params[3] = sig->DrawSrcWord;
++      params[4] = sig->DrawWords;
++      params[5] = rootsig->UploadQwords * 2;
++      params[6] = ops;
++      params[7] = 0;
++      for (uint32_t k = 0; k < ops; k++) {
++        params[8 + 4 * k] = sig->ExpandOps[k].SrcWord;
++        params[9 + 4 * k] = sig->ExpandOps[k].DstWord;
++        params[10 + 4 * k] = sig->ExpandOps[k].Words;
++        params[11 + 4 * k] = 0;
++      }
++      SetComputeKernel(expand, {64, 1, 1});
++      bind_commands(ExpandOffset);
++      BindComputeBuffer(Draws, DrawsOffset, 3);
++      BindComputeScratch(roots_offset, 4);
++      dispatch();
++    }
++
++    if (PreDraw() == DrawCallStatus::Invalid)
++      return;
++    BumpVisibilityResultOffset();
++    if (share)
++      BindStripTable(strip_tables, strip_tables_offset);
++    for (UINT i = 0; i < MaxCommandCount; i++) {
++      uint64_t record = RecordsOffset + (uint64_t)i * kRouteRecordBytes;
++      if (set_roots) {
++        for (auto type : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer, WMTRenderCommandSetFragmentBuffer}) {
++          auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++          cmd.type = type;
++          cmd.buffer = allocator_->gpu_heap_buffer_;
++          cmd.offset = roots_offset + i * root_bytes;
++          cmd.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
++        }
++      }
++      auto &cmd_arg = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++      cmd_arg.type = WMTRenderCommandSetObjectBuffer;
++      cmd_arg.buffer = Records;
++      cmd_arg.offset = record;
++      cmd_arg.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
++      auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
++      cmd_draw.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
++      cmd_draw.indirect_args_buffer = Records;
++      cmd_draw.indirect_args_offset = record + 8 * sizeof(uint32_t);
++      cmd_draw.object_threadgroup_size = {vertices, 1, 1};
++      cmd_draw.mesh_threadgroup_size = {1, 1, 1};
++    }
++    if (set_roots)
++      dirty_state_.set(DirtyState::GraphicsRootArguments);
++  }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 9a40ca0..d24f92f 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -369,7 +369,9 @@ public:
+       out->PSSpecifiedStencilRefSupported = TRUE;
+       out->TypedUAVLoadAdditionalFormats = TRUE;
+       out->ROVsSupported = TRUE;
+-      out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
++      // On mesh stages (d3d12_pipeline_conservative.inc).
++      out->ConservativeRasterizationTier = RuxnKosmHasMesh() ? D3D12_CONSERVATIVE_RASTERIZATION_TIER_1
++                                                             : D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+       out->MaxGPUVirtualAddressBitsPerResource = 48;
+       out->StandardSwizzle64KBSupported = TRUE;
+       out->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index cbd04e9..f101c6b 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -202,6 +202,13 @@ public:
+   float depth_bias_clamp;
+   uint32_t forced_sample_count;
+   bool is_geometry = 0;
++  // Conservative rasterization on mesh stages, drawn as is_geometry is
++  // (DXMT_PVG, d3d12_pipeline_conservative.inc).
++  bool conservative = false;
++  // of a conservative one: the only topology it takes when its geometry shader
++  // reads adjacency, and whether IBStripCutValue is set
++  D3D12_PRIMITIVE_TOPOLOGY conservative_adjacency = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
++  bool strip_cuts = false;
+   bool is_tess = 0;
+   // A geometry shader folded into the vertex shader that copies each
+   // triangle to N layers (DXMT_PVG): every draw has N times the instances
+diff --git a/src/d3d12/d3d12_pipeline_conservative.inc b/src/d3d12/d3d12_pipeline_conservative.inc
+new file mode 100644
+index 0000000..e220a58
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_conservative.inc
+@@ -0,0 +1,191 @@
++// Included by d3d12_pipeline_graphics.cpp (DXMT_PVG): a pipeline with
++// conservative rasterization (tier 1), which Metal does not have. The vertex
++// shader runs in the object stage; the mesh stage runs the geometry shader,
++// if there is one, and draws all pixels a triangle touches in its place
++// (airconv's SM50CompileConservativeRaster*). Draws go the way of DXMT's
++// mesh pipelines for geometry shaders, ExecuteIndirect that of
++// d3d12_command_list_conservative.inc. What cannot be drawn conservatively
++// fails here: nothing falls back to ordinary rasterization.
++
++class MTLD3D12ConservativePipelineStateImpl : public MTLD3D12GeometryGraphicsPipelineStateImpl {
++public:
++  MTLD3D12ConservativePipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice) {}
++
++  virtual HRESULT
++  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    auto refuse = [](const char *what, HRESULT hr) {
++      ERR("CreatePipelineState: conservative rasterization ", what);
++      return hr;
++    };
++    if (!RuxnKosmHasMesh())
++      return refuse("needs Kosmodrom with mesh stages on the Mac", E_NOTIMPL);
++    if (pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode)
++      return refuse("with tessellation is not supported", E_NOTIMPL);
++    if (pDesc->StreamOutput.NumEntries)
++      return refuse("with stream output is not supported", E_NOTIMPL);
++    if (pDesc->RasterizerState.FillMode != D3D12_FILL_MODE_SOLID)
++      return refuse("is only defined for solid triangles", E_INVALIDARG);
++    if (!pDesc->GS.pShaderBytecode && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
++      return refuse("is not defined for points and lines", E_INVALIDARG);
++    if (pDesc->RasterizerState.ForcedSampleCount > 1 &&
++        pDesc->RasterizerState.ForcedSampleCount != pDesc->SampleDesc.Count)
++      return refuse("with a forced sample count is not supported", E_NOTIMPL);
++    if (!pDesc->VS.pShaderBytecode)
++      return E_INVALIDARG;
++
++    HRESULT hr;
++    SM50Shader shader_vs, shader_gs, shader_ps;
++    SM50Error sm50_err;
++    auto metal = device_->GetMTLDevice();
++    WMT::Reference<WMT::Error> err;
++
++    if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
++      return hr;
++    if (pDesc->GS.pShaderBytecode) {
++      if (FAILED(hr = InitializeShader(pDesc->GS, &shader_gs, &ref_gs)))
++        return hr;
++      if (ref_gs.GeometryShader.Primitive == microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ)
++        conservative_adjacency = D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ;
++      else if (ref_gs.GeometryShader.Primitive == microsoft::D3D10_SB_PRIMITIVE_TRIANGLE_ADJ)
++        conservative_adjacency = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
++    }
++    strip_cuts = pDesc->IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
++    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++      return hr;
++
++    WMTMeshRenderPipelineInfo info;
++    WMT::InitializeMeshRenderPipelineInfo(info);
++    bool dual_source_blending = false;
++    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
++      return hr;
++    // ICBs are not used for these (d3d12_command_list_conservative.inc)
++    info.support_indirect_command_buffers = false;
++
++    SM50_SHADER_COMMON_DATA common;
++    common.flags = {};
++    common.type = SM50_SHADER_COMMON;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
++    common.next = nullptr;
++
++    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
++    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
++    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_DYNAMIC;
++    std::vector<SM50_IA_INPUT_ELEMENT> elements(pDesc->InputLayout.NumElements);
++    if (FAILED(hr = ExtractMTLInputLayoutElements(
++                   device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
++                   pDesc->InputLayout.NumElements, elements.data(), &data_ia_layout.num_elements
++               )))
++      return hr;
++    elements.resize(data_ia_layout.num_elements);
++    data_ia_layout.elements = elements.data();
++    slot_mask = 0;
++    for (auto &element : elements)
++      slot_mask |= (1 << element.slot);
++    data_ia_layout.slot_mask = slot_mask;
++
++    // The arguments of one stage: the root signature from the pipeline or
++    // else from the stage's own shader.
++    auto root_signature = [&](const D3D12_SHADER_BYTECODE &shader, void *next) {
++      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
++      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
++      if (pDesc->pRootSignature) {
++        rootsig.bytecode_length =
++            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
++      } else {
++        rootsig.bytecode = shader.pShaderBytecode;
++        rootsig.bytecode_length = shader.BytecodeLength;
++      }
++      rootsig.next = next;
++      return rootsig;
++    };
++    SM50_SHADER_CONSERVATIVE_RASTER_DATA conservative_data;
++    conservative_data.type = SM50_SHADER_CONSERVATIVE_RASTER;
++    conservative_data.sample_count = std::max(1u, pDesc->SampleDesc.Count);
++    conservative_data.depth_clip = pDesc->RasterizerState.DepthClipEnable;
++    conservative_data.geometry_shader = shader_gs;
++    conservative_data.pixel_shader = shader_ps;
++
++    auto function = [&](auto compile, sm50_shader_t shader, void *args, const char *name) -> WMT::Reference<WMT::Function> {
++      SM50ShaderBitcode bitcode;
++      if (compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)args, name, &bitcode, &sm50_err)) {
++        ERR("CreatePipelineState: ", name, ": ", SM50GetErrorMessageString(sm50_err));
++        return {};
++      }
++      SM50_COMPILED_BITCODE compiled;
++      SM50GetCompiledBitcode(bitcode, &compiled);
++      auto lib = metal.newLibrary(WMT::MakeDispatchData(compiled.Data, compiled.Size), err);
++      return lib ? lib.newFunction(name) : WMT::Reference<WMT::Function>{};
++    };
++
++    // With one sample the pixel shader is as in any other pipeline. With more
++    // it, or else one made for this, leaves out what only the outer samples
++    // reach.
++    bool multisampled = conservative_data.sample_count > 1;
++    auto pixel_data = conservative_data;
++    pixel_data.geometry_shader = {};
++    pixel_data.pixel_shader = {};
++    WMT::Reference<WMT::Function> ps_func;
++    if (pDesc->PS.pShaderBytecode) {
++      std::string ps_name = "ps_main" + Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)
++                                            .string()
++                                            .substr(0, 8);
++      SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
++      data_ps.dual_source_blending = dual_source_blending;
++      data_ps.disable_depth_output = false;
++      data_ps.unorm_output_reg_mask = 0;
++      data_ps.sample_mask = pDesc->SampleMask;
++      data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
++      data_ps.next = &common;
++      memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
++      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
++        data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info.colors[i].pixel_format);
++      auto rootsig_ps = root_signature(pDesc->PS, &data_ps);
++      pixel_data.next = &rootsig_ps;
++      ps_func = function(SM50Compile, shader_ps, multisampled ? (void *)&pixel_data : &rootsig_ps, ps_name.c_str());
++    } else if (multisampled) {
++      pixel_data.next = &common;
++      ps_func = function(SM50CompileConservativeRasterFragment, shader_vs, &pixel_data, "conservative_fragment");
++    }
++    if (!ps_func && (pDesc->PS.pShaderBytecode || multisampled))
++      return E_FAIL;
++
++    data_ia_layout.next = &common;
++    auto rootsig_vs = root_signature(pDesc->VS, &data_ia_layout);
++    auto rootsig_gs = root_signature(pDesc->GS.pShaderBytecode ? pDesc->GS : pDesc->VS, &common);
++    // Strips with adjacency aren't supported. Their draws are left out
++    // (LeavesOutConservativeDraw), those of lists are not.
++    for (bool strip : {false, true}) {
++      if (strip && conservative_adjacency)
++        break;
++      SM50_SHADER_PSO_GEOMETRY_SHADER_DATA topology;
++      topology.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
++      topology.strip_topology = strip;
++      topology.next = &rootsig_vs;
++      conservative_data.next = &topology;
++      auto object = function(SM50CompileConservativeRasterObject, shader_vs, &conservative_data, "conservative_object");
++      topology.next = &rootsig_gs;
++      auto mesh = function(SM50CompileConservativeRasterMesh, shader_vs, &conservative_data, "conservative_mesh");
++      if (!object || !mesh)
++        return E_FAIL;
++      info.object_function = object.handle;
++      info.mesh_function = mesh.handle;
++      info.fragment_function = ps_func.handle;
++      auto &state = strip ? pso_gs_strip : pso;
++      state = metal.newRenderPipelineState(info, err);
++      if (!state) {
++        ERR("CreatePipelineState: conservative rasterization: ",
++            err ? err.description().getUTF8String() : "the pipeline was not made");
++        return E_FAIL;
++      }
++    }
++
++    InitializeDSSO(pDesc);
++    InitializeRasterizerState(pDesc);
++    // The mesh function clips. The plane's depth at the pixels beside the
++    // clipped edge is outside of the range, and is to be clamped there.
++    depth_clip_mode = WMTDepthClipModeClamp;
++    is_geometry = true;
++    conservative = true;
++    return S_OK;
++  }
++};
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 49fba8c..222658b 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1003,6 +1003,7 @@ public:
+ #ifdef DXMT_PVG
+ #include "d3d12_pipeline_gs_compute.inc"
+ #include "d3d12_pipeline_ts_native.inc"
++#include "d3d12_pipeline_conservative.inc"
+ #endif
+ 
+ class MTLD3D12TessellationGraphicsPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
+@@ -1238,6 +1239,9 @@ CreateGraphicsPipelineState(
+   InitReturnPtr(ppPipelineState);
+   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
+ #ifdef DXMT_PVG
++  if (pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON)
++    pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12ConservativePipelineStateImpl(pDevice));
++  else
+   // No mesh stage on the paravirtual device: a geometry shader goes into the
+   // ordinary pipeline, folded into the vertex shader (or refused there).
+   if (pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode && !pDesc->StreamOutput.NumEntries) {

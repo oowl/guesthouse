@@ -1,5 +1,5 @@
 //! The screen and the app windows as two modes of one machine: what each does about the other.
-use super::windows_tests::{Rig, rig};
+use super::windows_tests::{Rig, is_a_helper_stop, rig};
 use super::*;
 use crate::app_windows::modes::{self, Ending, ScreenMark};
 use crate::app_windows::viewer_lock::{self, ViewerLock};
@@ -58,10 +58,8 @@ fn a_viewer_is_ended_and_waited_for_and_then_the_helper_is_stopped() {
     assert!(!viewer_lock::held(&rig.context, crate::slots::first()).unwrap());
     let requests = rig.agent.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0].2, "$helperName = 'app-windows'\n$helperSeconds = 10\nscript",
-        "the helper in the guest is ended"
-    );
+    let (_, _, asked) = &requests[0];
+    assert!(is_a_helper_stop(asked), "with the viewer gone its helper in the guest goes too: {asked}");
 }
 
 #[test]

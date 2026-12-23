@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
 mod hardening;
+#[cfg(target_os = "linux")]
+mod linux;
 mod services;
 
 use super::*;
@@ -510,7 +512,7 @@ int main(void) {
 }
 "#;
     std::fs::write(&src, c_code).expect("write C probe");
-    let cc = Command::new("/usr/bin/clang")
+    let cc = Command::new(if cfg!(target_os = "macos") { "/usr/bin/clang" } else { "cc" })
         .args(["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I"])
         .arg(&inc)
         .arg(&src)

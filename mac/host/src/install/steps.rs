@@ -34,6 +34,8 @@ pub trait MachineControl {
     /// Inspect the UDF image before creating the disk. Language is optional.
     fn windows_language(&mut self, image: &Path) -> Result<Option<String>, String>;
     fn windows_helper(&mut self, id: &str) -> Result<u64, String>;
+    /// Whether the clipboard's helper answers over its own port.
+    fn windows_clipboard(&mut self, id: &str) -> bool;
     fn windows_tools(&mut self, id: &str) -> Option<crate::guest_channel::health::Tools>;
     /// Express needs networking for OOBE and serial for the guest agent.
     fn windows_virtio(
@@ -848,6 +850,15 @@ impl RealSteps<'_> {
                     }
                     // Its driver's version and its start-time task, as it reported them.
                     driver_update::note_install(&folder, &said);
+                    // Windows has started again since the helper went in, so its port is tried and
+                    // not judged by then. One that stays closed is told of under Display, with the
+                    // way to repair it: the rest of Windows is up.
+                    let heard = driver_update::report::parse(&said, false);
+                    if driver_update::clipboard_parts::is_in_with_port_closed(&heard.parts)
+                        && self.control.windows_clipboard(&self.setup.id)
+                    {
+                        driver_update::clipboard_parts::keep_port_open(&folder);
+                    }
                     if info.windows_express {
                         let mut checked = info.clone();
                         // Run keys can fire after FirstStart. Give Explorer one grace period.

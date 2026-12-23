@@ -3,7 +3,8 @@
 //!
 //! `GUESTHOUSE_APP_PREVIEW` also takes the names of the questions this page asks, each about the
 //! first machine, off: `grow`, `add-disk`, `remove-disk`, `take-snapshot`, `go-back`,
-//! `delete-snapshot`, `duplicate`, and on Linux `grow-extra`, `add-drive` and `drive-access`.
+//! `delete-snapshot`, `duplicate`, and on Linux `grow-extra`, `add-drive`, `drive-access`,
+//! `start-drive`, `start-steps` and `switch-backend`.
 //! `storage-help` opens an explanation, `throwaway` has a machine that starts clean every time,
 //! `storage-empty` one with no snapshots, disks or drives, and on the Mac `disk-controller` gives the
 //! first machine's extra disk the choice a Linux guest's has.
@@ -11,9 +12,9 @@
 use guesthouse_ui::{
     MachineStatus, MachineVm,
     areas::storage::{
-        AutoSnapshotVm, CopiesVm, DiscVm, DiskControllerVm, DiskVm, DrivePartitionVm, DriveRowVm, DrivesVm,
-        EachStartVm, ExtraDiskVm, ExtraDisksVm, OfferedDriveVm, OfferedPartitionVm, SnapshotRowVm,
-        SnapshotsVm, StorageAsk,
+        AutoSnapshotVm, BackendVm, CopiesVm, DiscVm, DiskControllerVm, DiskVm, DrivePartitionVm, DriveRowVm,
+        DrivesVm, EachStartVm, ExtraDiskVm, ExtraDisksVm, OfferedDriveVm, OfferedPartitionVm, SnapshotRowVm,
+        SnapshotsVm, StartDriveVm, StartsFromVm, StorageAsk,
     },
 };
 
@@ -39,6 +40,22 @@ fn asked(state: &str, mac: bool, folder: &str, extra: &str) -> Option<StorageAsk
                 .to_owned(),
             command: format!(
                 "sudo guesthouse-vm drive-access {DRIVE}\nsudo udevadm control --reload\nsudo udevadm trigger"
+            ),
+        },
+        "start-drive" if !mac => StorageAsk::StartDrive { offered: Some(start_drives()) },
+        "start-steps" if !mac => StorageAsk::StartDriveStep {
+            title: "Before Its First Start".to_owned(),
+            body: "Before its first start here, start this PC from the drive, and in that Windows:\n1. Run \
+                   powercfg /hibernate off as administrator, which turns Fast Startup off too."
+                .to_owned(),
+            copy: "made-up-token".to_owned(),
+        },
+        "switch-backend" if !mac => StorageAsk::SwitchBackend {
+            native: true,
+            cost: Some(
+                "Its disk is written again for the other backend, which takes up to 41.3 GiB and can take some \
+                 minutes. The one it has now stays, and the machine can go back to it."
+                    .to_owned(),
             ),
         },
         "take-snapshot" => StorageAsk::TakeSnapshot { name: "Before the driver update".to_owned() },
@@ -96,6 +113,20 @@ fn offered() -> Vec<OfferedDriveVm> {
     ]
 }
 
+/// The same drives, as Choose Drive offers them to start a machine from.
+fn start_drives() -> Vec<StartDriveVm> {
+    let drives = offered().into_iter();
+    drives
+        .map(|drive| StartDriveVm {
+            id: drive.id,
+            title: drive.title,
+            subtitle: drive.subtitle,
+            can_pick: drive.can_pick,
+            needs_access: false,
+        })
+        .collect()
+}
+
 /// Fills the area as the Mac app does where `mac`, else as the Linux app does.
 pub fn dress(m: &mut MachineVm, mac: bool) {
     let state = std::env::var("GUESTHOUSE_APP_PREVIEW").unwrap_or_default();
@@ -134,6 +165,12 @@ pub fn dress(m: &mut MachineVm, mac: bool) {
         } else {
             "It can only grow while the VM is off."
         }),
+    });
+    area.starts_from = (!mac && m.is_windows).then(|| StartsFromVm {
+        subtitle: "Its disk image".to_owned(),
+        can_change: off,
+        why_not: first("Shut the VM down to change it."),
+        ..StartsFromVm::default()
     });
     area.snapshots = Some(snapshots(mac, off, m.is_windows, empty, throwaway));
     area.extra_disks = Some(extra_disks(mac, off, m.is_windows && state != "disk-controller", &extra, empty));
@@ -186,6 +223,12 @@ pub fn dress(m: &mut MachineVm, mac: bool) {
              and restarts Windows."
                 .to_owned()
         }),
+    });
+    area.backend = (!mac).then(|| BackendVm {
+        subtitle: "Runs on QEMU".to_owned(),
+        can_change: off,
+        why_not: first("Shut the VM down first."),
+        ..BackendVm::default()
     });
     area.asking = asking;
 }

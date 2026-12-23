@@ -213,7 +213,7 @@ mod tests {
     /// The width above is the agent's own.
     #[test]
     fn the_answer_width_is_the_agents() {
-        let agent = include_str!("../../../guest/windows/app/src/agent.rs");
-        assert!(agent.contains(&format!("Out-String -Width {AGENT_ANSWER_WIDTH}")));
+        let agent = include_str!("../../../guest/windows/app/src/agent/shell.rs");
+        assert!(agent.contains(&format!("Out-String -Stream -Width {AGENT_ANSWER_WIDTH}")));
     }
 }

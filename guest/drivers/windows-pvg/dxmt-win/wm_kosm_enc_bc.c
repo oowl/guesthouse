@@ -394,6 +394,74 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 	return cmd;
 }
 
+// Checked here as the Mac checks it, which gives up the whole context for a
+// record it refuses. A slot not prepared draws nothing, so DXMT looks at the
+// same limits before it chooses this way (d3d12_command_list_multi_draw.inc)
+// and draws one by one what is past them.
+_Static_assert(WMT_MULTI_DRAW_SLOTS == KOSM_MULTI_SLOTS && WMT_MULTI_DRAW_MOST == KOSM_MULTI_COUNT_MOST &&
+	       WMT_MULTI_DRAW_WAITING_MOST == KOSM_MULTI_COMMIT_MOST &&
+	       WMT_MULTI_DRAW_STRIDE_MOST == KOSM_MULTI_STRIDE_MOST, "the limits DXMT keeps to");
+static void prepare_multi_draw(struct wm_kosm_enc *e, const struct wmtcmd_compute_prepare_multi_draw *c)
+{
+	struct wm_kosm_cb *cb = e->cb;
+	const bool indexed = c->index_buffer != 0;
+	const uint32_t size = indexed ? 20 : 16;
+	uint64_t args = 0, args_left = 0, count = 0, count_left = 0, index = 0, index_left = 0;
+	uint32_t max = c->max_count;
+
+	// What an earlier prepare left in the slot is not to be drawn. It stays
+	// in multi_total, which so is never less than what the Mac counts.
+	if (cb->multi_waiting && c->slot < KOSM_MULTI_SLOTS)
+		cb->multi_waiting[c->slot] = 0;
+	if (!wm_kosm_multi_draw() || c->slot >= KOSM_MULTI_SLOTS || !max || max > KOSM_MULTI_COUNT_MOST ||
+	    c->stride < size || c->stride > KOSM_MULTI_STRIDE_MOST || (c->stride & 3) ||
+	    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &args, &args_left, NULL) ||
+	    args_left < size || (args & 3))
+		return;
+	if (c->count_buffer &&
+	    (!wm_kosm_buf_info(c->count_buffer, c->count_offset, NULL, &count, &count_left, NULL) ||
+	     count_left < 4 || (count & 3)))
+		return;
+	if (indexed &&
+	    (!wm_kosm_buf_info(c->index_buffer, c->index_buffer_offset, NULL, &index, &index_left, NULL) ||
+	     (index & (c->index_type ? 3 : 1))))
+		return;
+	// an application may ask for more than its buffer holds
+	if ((uint64_t)(max - 1) * c->stride > args_left - size)
+		max = (uint32_t)((args_left - size) / c->stride) + 1;
+	if (!cb->multi_waiting && !(cb->multi_waiting = calloc(KOSM_MULTI_SLOTS, sizeof(*cb->multi_waiting)))) {
+		wm_kosm_fail_cb(cb, "no memory for the indirect draws");
+		return;
+	}
+	if (max > KOSM_MULTI_COMMIT_MOST - cb->multi_total) {
+		static bool said;
+		if (!said)
+			pvg_log("kosm: too many indirect draws wait in one command buffer; %u left out", max);
+		said = true;
+		return;
+	}
+	if (!e->concurrent && e->sub_ops > e->multi_ops)
+		wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
+	struct kosm_s_multi_prepare *p = wm_kosm_stream_emit(cb, sizeof(*p));
+	if (!p)
+		return;
+	p->hdr = KOSM_HDR(KOSM_OP_S_MULTI_PREPARE, KOSM_WORDS(*p), c->slot);
+	p->flags = KOSM_DRAW_ARG(c->primitive_type, indexed ? c->index_type & 1u : 0, 0) |
+		   (indexed ? KOSM_MULTI_INDEXED : 0);
+	p->args = kosm_u64_make(args);
+	p->count = kosm_u64_make(count);
+	p->stride = c->stride;
+	p->max_count = max;
+	p->first = count ? c->first : 0;
+	p->index_address = kosm_u64_make(index);
+	p->index_length = kosm_u64_make(index_left);
+	cb->multi_waiting[c->slot] = max;
+	cb->multi_total += max;
+	e->has_pipeline = false;	// the Mac's encoder has none after
+	e->sub_ops++;
+	e->multi_ops++;
+}
+
 static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
 {
 	struct wm_kosm_cb *cb = e->cb;
@@ -501,6 +569,9 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		e->sub_ops++;
 		break;
 	}
+	case WMTComputeCommandPrepareMultiDraw:
+		prepare_multi_draw(e, (const void *)cmd);
+		break;
 	case WMTComputeCommandMemoryBarrier:
 		wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
 		break;

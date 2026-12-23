@@ -22,12 +22,16 @@ pub struct GuestDriver {
 }
 
 const NVIDIA_DISC_FOLDER: &str = "nvidia";
-pub(crate) const NVIDIA_STORE_FOLDER: &str = "nv_dispi.inf_amd64_gpupv";
+pub(crate) const NVIDIA_STORE_FOLDER: &str = nvidia_store_folder_for_arch(cfg!(target_arch = "aarch64"));
 const AMD_DISC_FOLDER: &str = "amd";
 pub(crate) const AMD_STORE_FOLDER: &str = "amdxc.inf_amd64_gpupv";
 const INTEL_DISC_FOLDER: &str = "intel";
 pub(crate) const INTEL_STORE_FOLDER: &str = "iigd_dch.inf_amd64_gpupv";
 const NOT_WINDOWS: &str = "Only a Windows machine is given a GPU driver.";
+
+const fn nvidia_store_folder_for_arch(is_arm64: bool) -> &'static str {
+    if is_arm64 { "nv_dispi.inf_arm64_gpupv" } else { "nv_dispi.inf_amd64_gpupv" }
+}
 
 /// The driver for this machine's guest, or why there is none yet.
 pub fn guest_driver(context: &Context, machine: &Machine) -> Result<GuestDriver, &'static str> {
@@ -56,7 +60,16 @@ mod tests {
     use super::*;
     use crate::setup::intel::write_intel_setup;
     use crate::testing::{Scratch, scratch_context};
+    use guesthouse_backend_nvidia::profile::GuestArch;
     use std::fs;
+
+    #[test]
+    fn nvidia_store_follows_the_windows_guest_architecture() {
+        assert_eq!(nvidia_store_folder_for_arch(false), "nv_dispi.inf_amd64_gpupv");
+        assert_eq!(nvidia_store_folder_for_arch(true), "nv_dispi.inf_arm64_gpupv");
+        let arm64 = GuestArch::for_host() == GuestArch::Aarch64;
+        assert_eq!(NVIDIA_STORE_FOLDER, nvidia_store_folder_for_arch(arm64));
+    }
 
     #[test]
     fn a_machine_on_nvidia_gets_setups_driver_and_one_on_amd_gets_amds() {
@@ -92,7 +105,8 @@ mod tests {
     #[test]
     fn the_store_folders_are_the_ones_the_daemons_name() {
         let backends = [
-            (NVIDIA_STORE_FOLDER, "backend-nvidia/src/answers/registry.rs"),
+            (nvidia_store_folder_for_arch(false), "backend-nvidia/src/answers/registry.rs"),
+            (nvidia_store_folder_for_arch(true), "backend-nvidia/src/answers/registry.rs"),
             (AMD_STORE_FOLDER, "backend-amd/src/protocol/guest_driver.rs"),
             (INTEL_STORE_FOLDER, "backend-intel/src/protocol/guest_driver.rs"),
         ];
@@ -109,7 +123,8 @@ mod tests {
         let path = format!("{}/../../guest/windows/setup.ps1", env!("CARGO_MANIFEST_DIR"));
         let script = fs::read_to_string(path).unwrap();
         let folders = [
-            (NVIDIA_DISC_FOLDER, NVIDIA_STORE_FOLDER),
+            // The script has no ARM64 Windows yet.
+            (NVIDIA_DISC_FOLDER, nvidia_store_folder_for_arch(false)),
             (AMD_DISC_FOLDER, AMD_STORE_FOLDER),
             (INTEL_DISC_FOLDER, INTEL_STORE_FOLDER),
         ];

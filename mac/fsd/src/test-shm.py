@@ -4,6 +4,7 @@ python3 -IB test-shm.py [--expect-poison] /path/to/guesthouse-fsd
 """
 
 import ctypes
+import fcntl
 import importlib.util
 import mmap
 import os
@@ -49,29 +50,31 @@ GHFS_DB_FLAG_FORGET = 1 << 1
 POSIX_SPAWN_CLOEXEC_DEFAULT = 0x4000
 F_DUPFD_CLOEXEC = 67
 
-libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
-libc.shm_open.restype = ctypes.c_int
-libc.shm_unlink.argtypes = [ctypes.c_char_p]
-libc.shm_unlink.restype = ctypes.c_int
-libc.fcntl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-libc.fcntl.restype = ctypes.c_int
-libc.posix_spawnattr_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-libc.posix_spawnattr_setflags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_short]
-libc.posix_spawnattr_destroy.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-libc.posix_spawn_file_actions_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
-libc.posix_spawn_file_actions_adddup2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
-libc.posix_spawn_file_actions_addinherit_np.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
-libc.posix_spawn_file_actions_destroy.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-libc.posix_spawn.argtypes = [
-    ctypes.POINTER(ctypes.c_int),
-    ctypes.c_char_p,
-    ctypes.POINTER(ctypes.c_void_p),
-    ctypes.POINTER(ctypes.c_void_p),
-    ctypes.POINTER(ctypes.c_char_p),
-    ctypes.POINTER(ctypes.c_char_p),
-]
+MAC = sys.platform == "darwin"
+if MAC:
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+    libc.shm_open.restype = ctypes.c_int
+    libc.shm_unlink.argtypes = [ctypes.c_char_p]
+    libc.shm_unlink.restype = ctypes.c_int
+    libc.fcntl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    libc.fcntl.restype = ctypes.c_int
+    libc.posix_spawnattr_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    libc.posix_spawnattr_setflags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_short]
+    libc.posix_spawnattr_destroy.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    libc.posix_spawn_file_actions_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    libc.posix_spawn_file_actions_addchdir_np.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
+    libc.posix_spawn_file_actions_adddup2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
+    libc.posix_spawn_file_actions_addinherit_np.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+    libc.posix_spawn_file_actions_destroy.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    libc.posix_spawn.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+    ]
 
 
 def load_service_module():
@@ -86,6 +89,10 @@ SVC = load_service_module()
 
 
 def move_fd_above(fd, min_fd):
+    if not MAC:
+        duped = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, min_fd)
+        os.close(fd)
+        return duped
     duped = libc.fcntl(fd, F_DUPFD_CLOEXEC, min_fd)
     err = ctypes.get_errno()
     os.close(fd)
@@ -95,11 +102,14 @@ def move_fd_above(fd, min_fd):
 
 
 def create_pshm(size):
-    name = f"/kfst_{secrets.token_hex(8)}".encode()
-    fd = libc.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-    if fd < 0:
-        raise OSError(ctypes.get_errno(), "shm_open failed")
-    libc.shm_unlink(name)
+    if MAC:
+        name = f"/kfst_{secrets.token_hex(8)}".encode()
+        fd = libc.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "shm_open failed")
+        libc.shm_unlink(name)
+    else:
+        fd = os.memfd_create("kfst")
     fd = move_fd_above(fd, GHFS_CTRL_FD + 1)
     os.ftruncate(fd, size)
     mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
@@ -121,6 +131,32 @@ def write_exact(fd, data):
     while view:
         n = os.write(fd, view)
         view = view[n:]
+
+
+def spawn(args, fds):
+    """Starts args with fds as stdin, stdout, GHFS_SHM_FD and GHFS_CTRL_FD, and nothing else but stderr."""
+    targets = (0, 1, GHFS_SHM_FD, GHFS_CTRL_FD)
+    if not MAC:
+        actions = [(os.POSIX_SPAWN_DUP2, fd, target) for fd, target in zip(fds, targets)]
+        return os.posix_spawn(args[0], args, {}, file_actions=actions)
+    argv = (ctypes.c_char_p * (len(args) + 1))(*args, None)
+    envp = (ctypes.c_char_p * 1)(None)
+    attr = ctypes.c_void_p()
+    fa = ctypes.c_void_p()
+    assert libc.posix_spawnattr_init(ctypes.byref(attr)) == 0
+    assert libc.posix_spawnattr_setflags(ctypes.byref(attr), POSIX_SPAWN_CLOEXEC_DEFAULT) == 0
+    assert libc.posix_spawn_file_actions_init(ctypes.byref(fa)) == 0
+    assert libc.posix_spawn_file_actions_addchdir_np(ctypes.byref(fa), b"/") == 0
+    for fd, target in zip(fds, targets):
+        assert libc.posix_spawn_file_actions_adddup2(ctypes.byref(fa), fd, target) == 0
+    assert libc.posix_spawn_file_actions_addinherit_np(ctypes.byref(fa), 2) == 0
+    pid = ctypes.c_int(-1)
+    rc = libc.posix_spawn(ctypes.byref(pid), args[0], ctypes.byref(fa), ctypes.byref(attr), argv, envp)
+    libc.posix_spawn_file_actions_destroy(ctypes.byref(fa))
+    libc.posix_spawnattr_destroy(ctypes.byref(attr))
+    if rc != 0:
+        raise OSError(rc, "posix_spawn guesthouse-fsd failed")
+    return pid.value
 
 
 class ShmSession:
@@ -145,36 +181,19 @@ class ShmSession:
         rep_r = move_fd_above(rep_r, GHFS_CTRL_FD + 1)
         rep_w = move_fd_above(rep_w, GHFS_CTRL_FD + 1)
 
-        args = [str(helper).encode(), b"--shm", option.encode(), str(root).encode()]
+        args = SVC.service(helper, "--shm", option, root)
         if cache_ms is not None:
-            args.append(str(cache_ms).encode())
-        argv = (ctypes.c_char_p * (len(args) + 1))(*args, None)
-        envp = (ctypes.c_char_p * 1)(None)
-
-        attr = ctypes.c_void_p()
-        fa = ctypes.c_void_p()
-        assert libc.posix_spawnattr_init(ctypes.byref(attr)) == 0
-        assert libc.posix_spawnattr_setflags(ctypes.byref(attr), POSIX_SPAWN_CLOEXEC_DEFAULT) == 0
-        assert libc.posix_spawn_file_actions_init(ctypes.byref(fa)) == 0
-        assert libc.posix_spawn_file_actions_addchdir_np(ctypes.byref(fa), b"/") == 0
-        assert libc.posix_spawn_file_actions_adddup2(ctypes.byref(fa), req_r, 0) == 0
-        assert libc.posix_spawn_file_actions_adddup2(ctypes.byref(fa), rep_w, 1) == 0
-        assert libc.posix_spawn_file_actions_addinherit_np(ctypes.byref(fa), 2) == 0
-        assert libc.posix_spawn_file_actions_adddup2(ctypes.byref(fa), self.data_fd, GHFS_SHM_FD) == 0
-        assert libc.posix_spawn_file_actions_adddup2(ctypes.byref(fa), self.ctrl_fd, GHFS_CTRL_FD) == 0
-
-        pid = ctypes.c_int(-1)
-        rc = libc.posix_spawn(ctypes.byref(pid), args[0], ctypes.byref(fa), ctypes.byref(attr), argv, envp)
-        libc.posix_spawn_file_actions_destroy(ctypes.byref(fa))
-        libc.posix_spawnattr_destroy(ctypes.byref(attr))
-        os.close(req_r)
-        os.close(rep_w)
-        if rc != 0:
+            args.append(cache_ms)
+        try:
+            self.pid = spawn([str(arg).encode() for arg in args], (req_r, rep_w, self.data_fd, self.ctrl_fd))
+        except OSError:
             os.close(req_w)
             os.close(rep_r)
-            raise OSError(rc, "posix_spawn guesthouse-fsd failed")
+            raise
+        finally:
+            os.close(req_r)
+            os.close(rep_w)
 
-        self.pid = pid.value
         self.tx = req_w
         self.rx = rep_r
         self.cache_ms = cache_ms or 0
@@ -284,6 +303,8 @@ def run_service_suite_over_shm(helper, expect_poison):
         ("--sandbox-quarantine-rw", 35),
         ("--sandbox-project-quarantine-rw", 35),
     ]
+    if not MAC:
+        modes = [mode for mode in modes if "quarantine" not in mode[0]]
     for option, minor in modes:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "Shared Files"

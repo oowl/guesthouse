@@ -3,6 +3,8 @@
 //! Turing, Ampere and Ada only store 40 physical address bits for USERD, so host pages mapped
 //! through an IOMMU fail channel creation once IOVAs move above 40 bits. Allocating a small
 //! video-memory slab and mapping it for CPU access keeps USERD addresses well under 40 bits.
+//! On a unified GPU there is no such mapping. Both kinds of channel keep
+//! USERD in their already-pinned system area, as discrete Blackwell does.
 
 use crate::rm::Handle;
 
@@ -124,6 +126,38 @@ mod tests {
         match &channel.control {
             ControlBlock::InVideo(slot) => slot.ptr,
             ControlBlock::InArea => panic!("expected video-memory USERD"),
+        }
+    }
+
+    #[test]
+    fn unified_channels_use_their_area_even_when_the_generation_normally_needs_a_slab() {
+        use crate::channel::Seat;
+        use crate::profile::MemoryArchitecture;
+        for in_context in [false, true] {
+            let (mut device, space) = device();
+            device.set_memory_architecture(MemoryArchitecture::unified(8 << 30, None).unwrap());
+            device.rm.refuse_class = Some(MEMORY_LOCAL_USER);
+            let channel = if in_context {
+                Channel::new_in_context(
+                    &mut device,
+                    &ADA,
+                    &HOST_615,
+                    &space,
+                    place(0x900_0000),
+                    1,
+                    Seat::Drawing,
+                )
+            } else {
+                Channel::new(&mut device, &ADA, &HOST_615, &space, place(0x900_0000), Engine::Graphics)
+            }
+            .unwrap();
+            assert!(matches!(channel.control, ControlBlock::InArea));
+            let params = channel_params_for(&device, ADA.channel_class);
+            assert_eq!(word_in(params, CHANNEL_PARAM_CONTROL_MEMORY), channel.memory);
+            assert_eq!(long_in(params, CHANNEL_PARAM_CONTROL_OFFSET), CONTROL_BLOCK as u64);
+            assert!(!device.rm.calls.iter().any(|call| matches!(call, Call::MapMemory { .. })));
+            channel.advance(&mut device, 7);
+            assert_eq!(channel.area().load(CONTROL_BLOCK + GP_PUT), 7);
         }
     }
 

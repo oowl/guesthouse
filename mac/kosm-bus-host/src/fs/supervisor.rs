@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process `FsdSupervisor` hosting `guesthouse-fsd` spawning/respawning,
-//! host-private `CtrlShmRegion`, and native macOS `FSEvents` (`FsEventWatcher`)
-//! so `guesthouse-vmm` never executes `posix_spawn` or opens `com.apple.FSEvents`.
+//! host-private `CtrlShmRegion`, and filesystem notifications via FSEvents or inotify.
 
 use super::child::{FsdChild, FsdProcess, FsdSpawnSpec, resolve_spawn_spec};
-use super::limiter::{FsKqueue, RestartDecision, RestartLimiter};
+use super::limiter::{RestartDecision, RestartLimiter};
 use super::shm::{
     CtrlShmRegion, GHFS_CTRL_FD, GHFS_DB_FLAG_FULL_INVAL, GHFS_MAX_CACHE_MS, canonicalize_share_path,
     move_fd_above,
@@ -16,6 +15,7 @@ use super::supervisor_proto::{
 };
 use super::watcher::{FsEventWatcher, InvalEvent, InvalQueue};
 use crate::FsConfig;
+use crate::os_poll::Poller;
 use crate::shm::{PipePair, UnixStreamListener};
 use guesthouse_kosm_bus_proto::{KOSM_BUS_BAR4_FS_SIZE, KOSM_FS_INVAL_PATH_MAX, KOSM_FS_INVAL_RING};
 use std::collections::VecDeque;
@@ -44,6 +44,140 @@ pub struct FsdSupervisorConfig {
     /// Shared folder configuration (`share_path`, `fsd_bin`, `writable`, `project`, `noflush`,
     /// `quarantine`, `cache_ms`, `tag`).
     pub fs: FsConfig,
+}
+
+/// Pre-bound out-of-process `FsdSupervisor` ready to enter Landlock/seccomp while
+/// still single-threaded before calling [`Self::start`] or [`Self::start_single_session`].
+pub struct BoundFsdSupervisor {
+    socket_path: PathBuf,
+    stop_pipe: Arc<PipePair>,
+    spawn_count: Arc<AtomicU64>,
+    current_fsd_pid: Arc<AtomicI32>,
+    vmm_connected: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    fatal_ctrunc: Arc<AtomicBool>,
+    #[cfg(test)]
+    active_ctrl_shm: Arc<Mutex<Option<Arc<CtrlShmRegion>>>>,
+    loop_state: SupervisorLoop,
+}
+
+impl BoundFsdSupervisor {
+    /// Validates `cfg.socket_path`, canonicalizes `cfg.fs.share_path`, resolves the
+    /// `guesthouse-fsd` spawn specification, and binds the `0600` Unix stream listener
+    /// with **zero background threads spawned**.
+    pub fn bind(cfg: FsdSupervisorConfig) -> io::Result<Self> {
+        reject_symlink_socket_path(&cfg.socket_path, true)?;
+
+        let cache_ms = cfg.fs.cache_ms.min(GHFS_MAX_CACHE_MS);
+        let canonical_share = if cfg.fs.share_path.as_os_str().is_empty() {
+            None
+        } else {
+            // A Linux launcher that supplied a share must not silently get a dry
+            // session if the confined supervisor can no longer open that directory.
+            #[cfg(target_os = "linux")]
+            {
+                Some(canonicalize_share_path(&cfg.fs.share_path)?)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                canonicalize_share_path(&cfg.fs.share_path).ok()
+            }
+        };
+        let spawn_spec = resolve_spawn_spec(&cfg.fs, canonical_share.as_deref(), cache_ms)?;
+
+        let listener = UnixStreamListener::bind(cfg.socket_path.clone())?;
+        let _ = set_sock_nosigpipe(listener.as_raw_fd());
+
+        let stop_pipe = Arc::new(PipePair::new()?);
+        let inval_pipe = Arc::new(PipePair::new()?);
+        let inval_queue = Arc::new(Mutex::new(InvalQueue::default()));
+        let spawn_count = Arc::new(AtomicU64::new(0));
+        let current_fsd_pid = Arc::new(AtomicI32::new(0));
+        let vmm_connected = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let fatal_ctrunc = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let active_ctrl_shm = Arc::new(Mutex::new(None));
+
+        let kq = Poller::new()?;
+        kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
+        kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
+        kq.add_read(inval_pipe.read_fd(), TAG_INVAL)?;
+
+        let loop_state = SupervisorLoop {
+            kq,
+            listener,
+            stop_pipe: Arc::clone(&stop_pipe),
+            inval_pipe,
+            inval_queue,
+            canonical_share,
+            project: cfg.fs.project,
+            spawn_spec,
+            spawn_count: Arc::clone(&spawn_count),
+            current_fsd_pid: Arc::clone(&current_fsd_pid),
+            vmm_connected: Arc::clone(&vmm_connected),
+            fatal_ctrunc: Arc::clone(&fatal_ctrunc),
+            #[cfg(test)]
+            active_ctrl_shm: Arc::clone(&active_ctrl_shm),
+            limiter: RestartLimiter::new(),
+            exit_on_session_end: false,
+            should_exit: false,
+            active: None,
+            inval_batch: Vec::with_capacity(64),
+        };
+
+        Ok(Self {
+            socket_path: cfg.socket_path,
+            stop_pipe,
+            spawn_count,
+            current_fsd_pid,
+            vmm_connected,
+            finished,
+            fatal_ctrunc,
+            #[cfg(test)]
+            active_ctrl_shm,
+            loop_state,
+        })
+    }
+
+    /// Returns a thread-safe closure that wakes and stops the supervisor cleanly.
+    pub fn stop_notifier(&self) -> impl Fn() + Send + Sync + 'static {
+        let pipe = Arc::clone(&self.stop_pipe);
+        move || pipe.kick()
+    }
+
+    /// Spawns the background supervisor thread keeping the listener active across sessions.
+    pub fn start(self) -> io::Result<FsdSupervisor> {
+        self.start_inner(false)
+    }
+
+    /// Spawns the background supervisor thread with single-session exit enabled.
+    pub fn start_single_session(self) -> io::Result<FsdSupervisor> {
+        self.start_inner(true)
+    }
+
+    fn start_inner(mut self, exit_on_session_end: bool) -> io::Result<FsdSupervisor> {
+        self.loop_state.exit_on_session_end = exit_on_session_end;
+        let loop_state = self.loop_state;
+        let worker_finished = Arc::clone(&self.finished);
+        let worker = thread::Builder::new().name("kosm-fs-sup".to_owned()).spawn(move || {
+            loop_state.run();
+            worker_finished.store(true, Ordering::Release);
+        })?;
+
+        Ok(FsdSupervisor {
+            socket_path: self.socket_path,
+            stop_pipe: self.stop_pipe,
+            spawn_count: self.spawn_count,
+            current_fsd_pid: self.current_fsd_pid,
+            vmm_connected: self.vmm_connected,
+            finished: self.finished,
+            fatal_ctrunc: self.fatal_ctrunc,
+            #[cfg(test)]
+            active_ctrl_shm: self.active_ctrl_shm,
+            worker: Some(worker),
+        })
+    }
 }
 
 /// Out-of-process `guesthouse-fsd` & `FSEvents` supervisor running in an unconfined host
@@ -75,81 +209,14 @@ impl FsdSupervisor {
     /// Starts the supervisor with single-session exit enabled: as soon as an authenticated
     /// VMM session (that completed `HELLO`) disconnects, or if `MSG_CTRUNC` occurs, the
     /// supervisor loop terminates immediately, reaps `guesthouse-fsd`, and unlinks
-    /// `cfg.socket_path`.
+    /// `cfg.socket_path`. On Linux the launcher can supply the canonical share
+    /// and explicit fsd executable before restricting filesystem access.
     pub fn start_single_session(cfg: FsdSupervisorConfig) -> io::Result<Self> {
         Self::start_inner(cfg, true)
     }
 
     fn start_inner(cfg: FsdSupervisorConfig, exit_on_session_end: bool) -> io::Result<Self> {
-        reject_symlink_socket_path(&cfg.socket_path, true)?;
-
-        let cache_ms = cfg.fs.cache_ms.min(GHFS_MAX_CACHE_MS);
-        let canonical_share = if cfg.fs.share_path.as_os_str().is_empty() {
-            None
-        } else {
-            canonicalize_share_path(&cfg.fs.share_path).ok()
-        };
-        let spawn_spec = resolve_spawn_spec(&cfg.fs, canonical_share.as_deref(), cache_ms)?;
-
-        let listener = UnixStreamListener::bind(cfg.socket_path.clone())?;
-        let _ = set_sock_nosigpipe(listener.as_raw_fd());
-
-        let stop_pipe = Arc::new(PipePair::new()?);
-        let inval_pipe = Arc::new(PipePair::new()?);
-        let inval_queue = Arc::new(Mutex::new(InvalQueue::default()));
-        let spawn_count = Arc::new(AtomicU64::new(0));
-        let current_fsd_pid = Arc::new(AtomicI32::new(0));
-        let vmm_connected = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
-        let fatal_ctrunc = Arc::new(AtomicBool::new(false));
-        #[cfg(test)]
-        let active_ctrl_shm = Arc::new(Mutex::new(None));
-
-        let kq = FsKqueue::new()?;
-        kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
-        kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
-        kq.add_read(inval_pipe.read_fd(), TAG_INVAL)?;
-
-        let loop_state = SupervisorLoop {
-            kq,
-            listener,
-            stop_pipe: Arc::clone(&stop_pipe),
-            inval_pipe,
-            inval_queue,
-            canonical_share,
-            project: cfg.fs.project,
-            spawn_spec,
-            spawn_count: Arc::clone(&spawn_count),
-            current_fsd_pid: Arc::clone(&current_fsd_pid),
-            vmm_connected: Arc::clone(&vmm_connected),
-            fatal_ctrunc: Arc::clone(&fatal_ctrunc),
-            #[cfg(test)]
-            active_ctrl_shm: Arc::clone(&active_ctrl_shm),
-            limiter: RestartLimiter::new(),
-            exit_on_session_end,
-            should_exit: false,
-            active: None,
-            inval_batch: Vec::with_capacity(64),
-        };
-
-        let worker_finished = Arc::clone(&finished);
-        let worker = thread::Builder::new().name("kosm-fs-sup".to_owned()).spawn(move || {
-            loop_state.run();
-            worker_finished.store(true, Ordering::Release);
-        })?;
-
-        Ok(Self {
-            socket_path: cfg.socket_path,
-            stop_pipe,
-            spawn_count,
-            current_fsd_pid,
-            vmm_connected,
-            finished,
-            fatal_ctrunc,
-            #[cfg(test)]
-            active_ctrl_shm,
-            worker: Some(worker),
-        })
+        BoundFsdSupervisor::bind(cfg)?.start_inner(exit_on_session_end)
     }
 
     /// Returns a thread-safe closure that wakes and stops the supervisor cleanly.
@@ -283,7 +350,7 @@ impl ActiveSession {
 }
 
 struct SupervisorLoop {
-    kq: FsKqueue,
+    kq: Poller,
     listener: UnixStreamListener,
     stop_pipe: Arc<PipePair>,
     inval_pipe: Arc<PipePair>,
@@ -306,8 +373,7 @@ struct SupervisorLoop {
 
 impl SupervisorLoop {
     fn run(mut self) {
-        // SAFETY: zeroed `kevent` array is valid output storage for `kevent`.
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 16];
+        let mut events = [crate::os_poll::Event::default(); 16];
 
         loop {
             let wait_budget = self.next_respawn_timeout();
@@ -315,13 +381,13 @@ impl SupervisorLoop {
                 break;
             }
 
-            let n = match self.kq.wait_timeout(&mut events, wait_budget) {
+            let n = match self.kq.wait_deadline(&mut events, wait_budget) {
                 Ok(n) => n,
                 Err(_) => break,
             };
 
             for ev in &events[..n] {
-                match ev.udata as usize {
+                match ev.tag {
                     TAG_STOP => {
                         self.stop_pipe.drain();
                         self.should_exit = true;

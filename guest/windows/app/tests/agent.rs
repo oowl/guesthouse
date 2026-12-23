@@ -1,190 +1,247 @@
-//! The agent as it runs in a guest: the program itself, asked over a socket as the host asks it, with
-//! Windows' own PowerShell for its scripts. It serves on this PC's loopback, with a port and a token
-//! file of the test's. Only on Windows, where CI runs it.
+//! The agent as the host meets it: the program itself on a port of this PC, with Windows PowerShell.
+//! Only on Windows, where CI runs it; src/agent/tests.rs has what needs no Windows.
 #![cfg(windows)]
 
 use guesthouse_basics::text::base64_encode;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-const NEXT_TOKEN: &str = "fedcba9876543210fedcba9876543210";
-/// PowerShell takes a while to start on a busy PC.
+const PROGRAM: &str = "guesthouse-guest.exe";
+/// PowerShell's first start on a busy PC.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// The agent looks at its files every second.
-const NOTICED: Duration = Duration::from_secs(20);
 
-/// The program's folder in a guest, with a copy of the program and a token, and the agent in it. Both
-/// go when this does.
-struct Guest {
+/// A copy of the program running as the agent in a folder of the test's own.
+struct Agent {
     folder: PathBuf,
-    port: u16,
-    agent: Child,
+    address: SocketAddr,
+    process: Child,
 }
 
-impl Guest {
-    fn new(copy: &str, more: &[&str]) -> Self {
-        let guest = Self::with_host("127.0.0.1", copy, more);
-        assert_eq!(guest.ask(TOKEN, "'up'"), "up");
-        guest
+impl Agent {
+    fn start(more: &[&str]) -> Self {
+        Self::start_as(PROGRAM, more)
     }
 
-    /// An agent that listens, for a host at this address.
-    fn with_host(host: &str, copy: &str, more: &[&str]) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let folder =
-            std::env::temp_dir().join(format!("guesthouse-agent-test-{}-{number}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_guesthouse-guest"), folder.join(copy)).unwrap();
-        std::fs::write(folder.join("token.txt"), format!("{TOKEN}\r\n")).unwrap();
-        // Free a moment ago, which is as near as a port to give another program gets.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        let agent = Command::new(folder.join(copy))
-            .args(["agent", "--any-machine", "--host-address", host, "--listen-address", "127.0.0.1"])
-            .args(["--port", &port.to_string(), "--port-path", "", "--token-file"])
-            .arg(folder.join("token.txt"))
-            .args(more)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut guest = Self { folder, port, agent };
+    fn start_as(name: &str, more: &[&str]) -> Self {
+        let folder = folder();
+        fs::copy(env!("CARGO_BIN_EXE_guesthouse-guest"), folder.join(name)).unwrap();
+        fs::write(folder.join("token.txt"), format!("\u{feff}{TOKEN}\r\n")).unwrap();
+        let port = free_port();
+        let process = command(&folder, name, port).args(more).spawn().unwrap();
+        let agent = Self { folder, address: (Ipv4Addr::LOCALHOST, port).into(), process };
         let until = Instant::now() + PATIENCE;
-        while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
-            assert!(guest.agent.try_wait().unwrap().is_none(), "the agent ended before it listened");
-            assert!(Instant::now() < until, "the agent never listened");
-            std::thread::sleep(Duration::from_millis(100));
+        while TcpStream::connect(agent.address).is_err() {
+            assert!(Instant::now() < until, "it doesn't listen");
+            sleep(Duration::from_millis(50));
         }
-        guest
+        agent
     }
 
-    fn file(&self, name: &str) -> PathBuf {
-        self.folder.join(name)
-    }
-
-    /// What the agent answers, without the space around it; nothing where it takes no notice, and either
-    /// closes or cuts the connection off.
-    fn ask(&self, token: &str, script: &str) -> String {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(self.address).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        let mut answer = Vec::new();
-        let done = writeln!(stream, "{token} {}", base64_encode(script.as_bytes()))
-            .and_then(|()| stream.take(8 << 20).read_to_end(&mut answer));
-        if let Err(error) = done {
-            let cut = [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted].contains(&error.kind());
-            assert!(cut, "the agent closes once it has answered: {error}");
-        }
-        String::from_utf8_lossy(&answer).trim().to_owned()
+        stream
     }
 
-    /// The agent's exit code, once it ends by itself.
-    fn ended(&mut self) -> Option<i32> {
-        let until = Instant::now() + NOTICED;
-        while Instant::now() < until {
-            if let Some(status) = self.agent.try_wait().unwrap() {
-                return status.code();
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        None
+    /// The answer to a script. A connection that is reset has none.
+    fn ask(&self, token: &str, script: &str) -> String {
+        let mut stream = self.connect();
+        let _ = stream.write_all(format!("{token} {}\n", base64_encode(script.as_bytes())).as_bytes());
+        let mut said = Vec::new();
+        let _ = stream.read_to_end(&mut said);
+        String::from_utf8(said).unwrap()
+    }
+
+    fn code(&mut self, within: Duration) -> Option<i32> {
+        ended(&mut self.process, within)
     }
 }
 
-impl Drop for Guest {
+impl Drop for Agent {
     fn drop(&mut self) {
-        let _ = self.agent.kill();
-        let _ = self.agent.wait();
-        let _ = std::fs::remove_dir_all(&self.folder);
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        // Its PowerShell, which ends a moment later, has the folder open.
+        for _ in 0..50 {
+            if fs::remove_dir_all(&self.folder).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(100));
+        }
     }
 }
 
-fn quoted(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "''"))
+fn folder() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let name =
+        format!("guesthouse-agent-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let folder = std::env::temp_dir().join(name);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
+}
+
+fn command(folder: &Path, name: &str, port: u16) -> Command {
+    let mut command = Command::new(folder.join(name));
+    command
+        .args(["agent", "--any-machine", "--listen-address", "127.0.0.1", "--host-address", "127.0.0.1"])
+        .args(["--port", &port.to_string(), "--token-file"])
+        .arg(folder.join("token.txt"));
+    command
+}
+
+fn ended(process: &mut Child, within: Duration) -> Option<i32> {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if let Some(status) = process.try_wait().unwrap() {
+            return status.code();
+        }
+        sleep(Duration::from_millis(50));
+    }
+    None
 }
 
 #[test]
-fn a_script_runs_with_the_token_and_not_without() {
-    let guest = Guest::new("guesthouse-guest.exe", &[]);
-    assert_eq!(guest.ask(TOKEN, "'ran it'"), "ran it");
-    assert_eq!(guest.ask(NEXT_TOKEN, "'ran it'"), "");
+fn the_right_token_runs_a_script_and_a_wrong_one_nothing() {
+    let agent = Agent::start(&[]);
+    assert_eq!(agent.ask(TOKEN, "'é ✓'; Write-Host 'noise'; [Console]::Write('noise')"), "é ✓\r\n");
+    let file = agent.folder.join("ran");
+    let script = format!("Set-Content -LiteralPath '{}' 1; 'ran'", file.display());
+    assert_eq!(agent.ask(&TOKEN.replace('f', "e"), &script), "");
+    assert_eq!(agent.ask("", &script), "");
+    assert!(!file.exists());
+    assert_eq!(agent.ask(TOKEN, "'before'; throw 'broke'"), "ERROR: broke");
+    let wide = agent.ask(TOKEN, "'x' * 300");
+    assert_eq!(wide.lines().map(str::len).collect::<Vec<_>>(), [300], "text comes as it is");
 }
 
-/// The firewall lets only the host's address in, and so does the agent, token or not.
 #[test]
 fn a_caller_that_is_not_the_host_gets_nothing() {
-    let guest = Guest::with_host("127.0.0.2", "guesthouse-guest.exe", &[]);
-    assert_eq!(guest.ask(TOKEN, "'ran it'"), "");
-}
-
-/// The host gives a guest a new token by a script that writes the file, and asks with the new one next.
-#[test]
-fn a_new_token_counts_from_the_next_request() {
-    let guest = Guest::new("guesthouse-guest.exe", &[]);
-    let file = quoted(&guest.file("token.txt"));
-    let said = guest.ask(TOKEN, &format!("Set-Content -LiteralPath {file} -Value '{NEXT_TOKEN}'; 'changed'"));
-    assert_eq!(said, "changed");
-    assert_eq!(guest.ask(NEXT_TOKEN, "'ran it'"), "ran it");
-    assert_eq!(guest.ask(TOKEN, "'ran it'"), "", "the old one is nobody's now");
+    let agent = Agent::start(&["--host-address", "127.0.0.2"]);
+    assert_eq!(agent.ask(TOKEN, "'said'"), "");
 }
 
 #[test]
-fn callers_that_say_nothing_hold_nobody_up() {
-    let guest = Guest::new("guesthouse-guest.exe", &[]);
-    let silent: Vec<TcpStream> =
-        (0..3).map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, guest.port)).unwrap()).collect();
-    let asked = Instant::now();
-    assert_eq!(guest.ask(TOKEN, "'ran it'"), "ran it");
-    assert!(asked.elapsed() < Duration::from_secs(5), "it waited {:?} behind them", asked.elapsed());
-    drop(silent);
-}
-
-/// A file goes to the guest inside a script, in Base64.
-#[test]
-fn a_request_of_megabytes_is_taken_whole() {
-    let guest = Guest::new("guesthouse-guest.exe", &[]);
-    let text = "a".repeat(3 << 20);
-    assert_eq!(guest.ask(TOKEN, &format!("'{text}'.Length")), text.len().to_string());
-}
-
-/// The service starts the agent again once it ends itself, so a program sent anew is the one that runs.
-/// The one that runs can't be written over: guest-tools.ps1 renames it and puts the new one in its place.
-#[test]
-fn an_agent_ends_for_its_new_program_when_the_service_asked_it_to() {
-    for (more, code) in [(&["--restart-on-change"][..], Some(0)), (&[][..], None)] {
-        let mut guest = Guest::new("guesthouse-guest.exe", more);
-        let program = guest.file("guesthouse-guest.exe");
-        std::fs::rename(&program, guest.file("guesthouse-guest.exe.old-1")).unwrap();
-        std::fs::write(&program, "a new program").unwrap();
-        assert_eq!(guest.ended(), code, "{more:?}");
-        if code.is_none() {
-            assert_eq!(guest.ask(TOKEN, "'still here'"), "still here");
-        }
-    }
-}
-
-/// The service's own copy is the agent while the program is missing, and ends once a start has sent it.
-#[test]
-fn the_services_copy_gives_way_when_the_program_is_back() {
-    let mut guest = Guest::new("guesthouse-agent-0123456789ab.exe", &["--restart-on-change"]);
-    assert_eq!(guest.ask(TOKEN, "'ran it'"), "ran it");
-    std::fs::write(guest.file("guesthouse-guest.exe"), "the program").unwrap();
-    assert_eq!(guest.ended(), Some(0));
+fn a_script_can_change_the_token() {
+    let agent = Agent::start(&[]);
+    let file = agent.folder.join("token.txt");
+    let change = format!("Set-Content -LiteralPath '{}' -Value 'new'; 'changed'", file.display());
+    assert_eq!(agent.ask(TOKEN, &change), "changed\r\n");
+    assert_eq!(agent.ask("new", "'up'"), "up\r\n");
+    assert_eq!(agent.ask(TOKEN, "'up'"), "");
 }
 
 #[test]
-fn an_agent_with_no_token_says_so_and_ends() {
-    let mut guest = Guest::new("guesthouse-guest.exe", &[]);
-    let empty = guest.file("empty.txt");
-    std::fs::write(&empty, "\r\n").unwrap();
-    let _ = guest.agent.kill();
-    let status = Command::new(guest.file("guesthouse-guest.exe"))
-        .args(["agent", "--any-machine", "--port", &guest.port.to_string(), "--token-file"])
-        .arg(&empty)
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(2));
+fn silent_callers_hold_up_nobody() {
+    let agent = Agent::start(&[]);
+    assert_eq!(agent.ask(TOKEN, "'here'"), "here\r\n");
+    let _silent: Vec<TcpStream> = (0..3).map(|_| agent.connect()).collect();
+    let begun = Instant::now();
+    assert_eq!(agent.ask(TOKEN, "'here'"), "here\r\n");
+    assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+}
+
+#[test]
+fn a_long_script_comes_whole() {
+    let agent = Agent::start(&[]);
+    let long = "é".repeat(3 << 19);
+    let script = format!("$text = '{long}'; \"$($text.Length) $($text[-1] -ceq [char]0xe9)\"");
+    assert_eq!(agent.ask(TOKEN, &script), format!("{} True\r\n", 3 << 19));
+}
+
+#[test]
+fn one_powershell_runs_the_scripts_until_one_ends_it() {
+    let agent = Agent::start(&[]);
+    let first = agent.ask(TOKEN, "$PID");
+    assert!(first.trim().parse::<u32>().is_ok(), "{first:?}");
+    assert_eq!(agent.ask(TOKEN, "$PID"), first);
+    assert_eq!(agent.ask(TOKEN, "'lost'; exit"), "");
+    let second = agent.ask(TOKEN, "$PID");
+    assert!(second != first && second.trim().parse::<u32>().is_ok(), "{second:?}");
+}
+
+/// A connection the agent has closed is over, also with a program still running that was started while it
+/// was open.
+#[test]
+fn a_program_left_running_holds_no_connection() {
+    let agent = Agent::start(&[]);
+    let begun = Instant::now();
+    let script = "$null = Start-Process ping.exe '-n 30 127.0.0.1' -NoNewWindow; 'started'";
+    assert_eq!(agent.ask(TOKEN, script), "started\r\n");
+    assert_eq!(agent.ask(TOKEN, "exit"), "");
+    assert_eq!(agent.ask(TOKEN, "'next'"), "next\r\n");
+    assert!(begun.elapsed() < Duration::from_secs(25), "{:?}", begun.elapsed());
+}
+
+/// As guest-tools.ps1 changes the program: a running file can be renamed and not written to.
+fn change_program(agent: &Agent) {
+    let program = agent.folder.join(PROGRAM);
+    fs::rename(&program, agent.folder.join("old.exe")).unwrap();
+    let mut bytes = fs::read(env!("CARGO_BIN_EXE_guesthouse-guest")).unwrap();
+    bytes.push(0);
+    fs::write(&program, bytes).unwrap();
+}
+
+#[test]
+fn it_ends_for_a_new_program_and_takes_its_powershell_along() {
+    let mut agent = Agent::start(&["--restart-on-change"]);
+    let process = agent.ask(TOKEN, "$PID");
+    assert_eq!(agent.code(Duration::from_secs(3)), None);
+    change_program(&agent);
+    assert_eq!(agent.code(Duration::from_secs(20)), Some(0));
+    let look = format!("[bool](Get-Process -Id {} -ErrorAction SilentlyContinue)", process.trim());
+    let said = Command::new("powershell.exe").args(["-NoProfile", "-Command", &look]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&said.stdout).trim(), "False");
+}
+
+#[test]
+fn without_the_word_it_goes_on_with_a_new_program_there() {
+    let mut agent = Agent::start(&[]);
+    change_program(&agent);
+    assert_eq!(agent.code(Duration::from_secs(4)), None);
+    assert_eq!(agent.ask(TOKEN, "'here'"), "here\r\n");
+}
+
+#[test]
+fn the_services_copy_gives_way_once_the_program_is_there() {
+    let mut agent = Agent::start_as("guesthouse-agent-0123456789ab.exe", &["--restart-on-change"]);
+    assert_eq!(agent.ask(TOKEN, "'here'"), "here\r\n");
+    assert_eq!(agent.code(Duration::from_secs(3)), None);
+    fs::copy(env!("CARGO_BIN_EXE_guesthouse-guest"), agent.folder.join(PROGRAM)).unwrap();
+    assert_eq!(agent.code(Duration::from_secs(20)), Some(0));
+}
+
+#[test]
+fn it_does_not_start_without_what_it_needs() {
+    let folder = folder();
+    fs::copy(env!("CARGO_BIN_EXE_guesthouse-guest"), folder.join(PROGRAM)).unwrap();
+    let code = |command: &mut Command| ended(&mut command.spawn().unwrap(), PATIENCE);
+    fs::write(folder.join("token.txt"), "\r\n").unwrap();
+    assert_eq!(code(&mut command(&folder, PROGRAM, free_port())), Some(2));
+    fs::write(folder.join("token.txt"), TOKEN).unwrap();
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    assert_eq!(code(&mut command(&folder, PROGRAM, taken.local_addr().unwrap().port())), Some(1));
+    assert_eq!(code(command(&folder, PROGRAM, free_port()).arg("--no-such-word")), Some(64));
+    let _ = fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn half_a_line_is_no_request() {
+    let agent = Agent::start(&[]);
+    let mut stream = agent.connect();
+    stream.write_all(format!("{TOKEN} {}", base64_encode(b"'said'")).as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut said = Vec::new();
+    let _ = stream.read_to_end(&mut said);
+    assert!(said.is_empty());
 }

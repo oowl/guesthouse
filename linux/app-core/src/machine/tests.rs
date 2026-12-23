@@ -643,3 +643,22 @@ fn a_machine_with_its_kind_s_own_icon_writes_none_and_a_picked_one_comes_back() 
     assert_eq!(read.icon.as_deref(), Some("gamepad"));
     assert_eq!(read.icon_color.as_deref(), Some("mauve"));
 }
+
+#[test]
+fn vmm_backend_defaults_to_qemu_and_is_omitted_until_changed() {
+    use crate::vmm_backend::VmmBackend;
+    let default_text = serde_json::to_string(&sample()).unwrap();
+    assert!(!default_text.contains("vmm_backend"), "the default stays out: {default_text}");
+    assert_eq!(serde_json::from_str::<Machine>(&default_text).unwrap().vmm_backend, VmmBackend::Qemu);
+    for backend in [VmmBackend::Native, VmmBackend::Auto] {
+        let machine = Machine { vmm_backend: backend, ..sample() };
+        let text = serde_json::to_string(&machine).unwrap();
+        let read: Machine = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.vmm_backend, backend);
+    }
+    // Existing saved machine JSON fixtures continue to load with `VmmBackend::Qemu`.
+    let intel = load_text(FROM_INTEL_TEST_BUILD, "arc-vmm").unwrap();
+    assert_eq!(intel.vmm_backend, VmmBackend::Qemu);
+    let radeon = load_text(FROM_RELEASE_0_6_1, "radeon-vmm").unwrap();
+    assert_eq!(radeon.vmm_backend, VmmBackend::Qemu);
+}

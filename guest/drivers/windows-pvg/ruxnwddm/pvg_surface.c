@@ -49,6 +49,9 @@ static BOOLEAN pages_fit(PMDL mdl, ULONG64 bytes)
 
 static void free_surface_pages(PMDL mdl)
 {
+	// A blt into a CPU target read the pages at a system address.
+	if (mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA)
+		MmUnmapLockedPages(mdl->MappedSystemVa, mdl);
 	MmFreePagesFromMdl(mdl);
 	ExFreePool(mdl);
 }

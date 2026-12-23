@@ -164,7 +164,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
             }
             DevicesSwitch::Tso | DevicesSwitch::MemoryGiveBack if !entry.is_installing() => {
                 let set = if sw == DevicesSwitch::Tso {
-                    store::set_tso(&dir, &id, !entry.machine.tso)
+                    store::set_tso(&dir, &id, Some(!entry.machine.tso))
                 } else {
                     store::set_memory_give_back(&dir, &id, !entry.machine.memory_give_back)
                 };

@@ -415,6 +415,7 @@ int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 bool pvg_kosm_surfaces(struct pvg_device *pvg);
 u32 pvg_kosm_fp16_pitch_align(struct pvg_device *pvg);
 int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
+int pvg_kosm_surface_pieces(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_kosm_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 extern const struct attribute_group *pvg_kosm_groups[];
 int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);

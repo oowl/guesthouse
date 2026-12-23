@@ -289,6 +289,23 @@ pub struct BlitSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotEncodable(pub &'static str);
 
+/// A pre-Xe2 copy of whole pages, as `emit_xy_fast_copy` in `xe_migrate.c` writes it. A row
+/// holds one page of 32-bit pixels. The cache index fields are reserved on these cards.
+pub(crate) fn fast_copy_pages(
+    source: u64,
+    target: u64,
+    length: u64,
+) -> Result<[u32; FAST_COPY_DWORDS], NotEncodable> {
+    const PITCH: u32 = 0x1000;
+    let pitch = u64::from(PITCH);
+    if !length.is_multiple_of(pitch) {
+        return Err(NotEncodable("a length that isn't whole pages"));
+    }
+    let rows = u32::try_from(length / pitch).map_err(|_| NotEncodable("too many rows for one fast copy"))?;
+    let side = |address| BlitSide { address, pitch: PITCH, tiling: Tiling::Linear, x: 0, y: 0 };
+    fast_copy(&side(source), &side(target), PITCH / FAST_COPY_PIXEL_BYTES, rows, None)
+}
+
 /// Copies a rectangle of `width` by `height` 32-bit pixels from one surface to another, either of
 /// them in rows or in tiles, the engine untiling or tiling as it goes: `XY_FAST_COPY_BLT`. Each
 /// side is given from its surface's start with the rectangle's corner as coordinates, so a tiled

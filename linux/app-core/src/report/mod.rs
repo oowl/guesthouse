@@ -76,11 +76,25 @@ pub fn before_sending(collection: &Collection, kind: ProblemKind) -> Option<Stri
     )
 }
 
-/// What takes this PC's names out of a report, and every machine's ID, with `about` as `<machine>`.
+/// The drives this PC has now, but for their partitions, and those its machines are set to, plugged in or
+/// not.
+fn drive_names(context: &Context) -> Vec<String> {
+    let is_partition =
+        |name: &String| name.rsplit_once("-part").is_some_and(|(_, number)| number.parse::<u32>().is_ok());
+    let here = sorted_names(&context.drive_ids).into_iter().filter(|name| !is_partition(name));
+    let (machines, _) = crate::machine::load_all(context);
+    let set = machines.iter().flat_map(crate::machine::Machine::every_drive).map(|drive| drive.id);
+    here.chain(set).collect()
+}
+
+/// What takes this PC's names out of a report, its drives' too, and every machine's ID, with `about` as
+/// `<machine>`.
 pub fn scrubber_for(context: &Context, about: Option<&str>) -> Scrubber {
     let ids: Vec<String> =
         sorted_names(&context.paths.machines).into_iter().filter(|name| valid_id(name)).collect();
-    let scrubber = Scrubber::for_this_pc(&context.paths.home).with_machines(about, &ids);
+    let scrubber = Scrubber::for_this_pc(&context.paths.home)
+        .with_machines(about, &ids)
+        .with_drives(&drive_names(context));
     match about.and_then(|id| crate::machine::load(context, id).ok()) {
         Some(machine) => scrubber.with_guest_account(&machine.user),
         None => scrubber,
@@ -128,6 +142,27 @@ mod tests {
             None,
             "no machine, nothing to say"
         );
+    }
+
+    #[test]
+    fn no_drives_name_reaches_a_report_plugged_in_or_only_set() {
+        use crate::host_drives::system_drive::tests::{DRIVE, chosen, pc_with_windows};
+        let scratch = Scratch::new();
+        let context = pc_with_windows(&scratch);
+        let unplugged = crate::machine::Drive::new("usb-Quillons_Stick_77");
+        let machine = crate::machine::Machine {
+            system_drive: chosen(),
+            drives: vec![unplugged],
+            ..crate::machine::Machine::new("w11", "W11", "/d.qcow2", "/v.fd")
+        };
+        machine.save(&context).unwrap();
+        let said = format!("the drive {DRIVE} is mounted at {DRIVE}-part2, usb-Quillons_Stick_77 is missing");
+        for about in [Some("w11"), None] {
+            assert_eq!(
+                scrubber_for(&context, about).scrub(&said),
+                "the drive <drive> is mounted at <drive>-part2, <drive> is missing"
+            );
+        }
     }
 
     #[test]

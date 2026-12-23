@@ -1,7 +1,7 @@
 use super::*;
 use crate::carry::Reader;
 use crate::library::{NewMachine, create};
-use crate::machine::{Drive, Kind};
+use crate::machine::{Drive, ExtraDisk, Kind};
 use crate::network::{Forward, Protocol};
 use crate::remote_access::Access;
 use crate::testing::{Scratch, scratch_context};
@@ -106,6 +106,28 @@ fn an_export_carries_what_the_guest_needs_and_none_of_this_pcs_paths() {
     assert!(!text[..settings_end].contains(&home), "no path of this PC's: {}", &text[..settings_end]);
 }
 
+/// What belongs to a drive it was set to start from once stays here, the token of that Windows with it.
+#[test]
+fn an_export_and_a_copy_leave_out_what_belongs_to_a_drive_of_this_pc() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = exportable(&scratch, &context);
+    let own = format!("{}/system-drive/11", machine.folder(&context).display());
+    scratch.write(&format!("{own}/guest.token"), "fedcba9876543210fedcba9876543210\n");
+    scratch.write(&format!("{own}/vars.fd"), "the drive's firmware settings");
+    let to = scratch.path("image.guesthouse");
+    exported(&context, &machine, &to).unwrap();
+    let names = names_in(&to);
+    assert!(!names.iter().any(|name| name.starts_with("system-drive")), "{names:?}");
+    assert!(crate::duplicate::NOT_COPIED.contains(&"system-drive"));
+
+    let on_a_drive = Machine { system_drive: crate::host_drives::system_drive::tests::chosen(), ..machine };
+    assert_eq!(settings_to_carry(&context, &on_a_drive).system_drive, None);
+    let refused = exported(&context, &on_a_drive, &scratch.path("drive.guesthouse")).unwrap_err();
+    assert!(refused.0.starts_with("It can't be exported, as this machine starts from a drive"), "{refused}");
+    assert!(!scratch.path("drive.guesthouse").exists());
+}
+
 #[test]
 fn a_throwaway_goes_with_its_clean_notes_and_not_its_last_runs() {
     let scratch = Scratch::new();
@@ -135,6 +157,23 @@ fn a_throwaway_goes_with_its_clean_notes_and_not_its_last_runs() {
         [("gpu-identity.json".to_owned(), "as installed".to_owned())],
         "which folders Defender leaves out is asked of the guest where it lands"
     );
+}
+
+#[test]
+fn an_export_says_that_extra_disks_stay_behind() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = exportable(&scratch, &context);
+    let to = scratch.path("out.guesthouse");
+    let says = |disks: &[&str]| {
+        let extra_disks = disks.iter().map(|disk| ExtraDisk::attached((*disk).to_owned())).collect();
+        plan_export(&context, &Machine { extra_disks, ..machine.clone() }, &to).unwrap().cost_text()
+    };
+    assert!(!says(&[]).contains("extra"), "{}", says(&[]));
+    assert!(
+        says(&["/d/2.raw"]).ends_with("The machine's extra disk doesn't go in it. Copy that one by itself.")
+    );
+    assert!(says(&["/d/2.raw", "/d/3.raw"]).contains("2 extra disks don't go in it"));
 }
 
 #[test]

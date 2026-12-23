@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared-memory regions (file-backed and anonymous unlinked FDs), non-blocking
-//! wake FIFOs, pipes, Unix domain socket listeners, and macOS `kqueue` helpers.
+//! wake FIFOs, pipes, Unix domain socket listeners, and queue doorbells.
+
+mod doorbell;
 
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_HDR_OFF, KOSM_BUS_PAGE_SIZE, KOSM_NET_HDR_OFF, KosmAdminPage, KosmAudioHeader, KosmNetHeader,
@@ -15,8 +17,22 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+pub(crate) use doorbell::{Doorbell, doorbell_fds, drain_doorbell_fd, kick_doorbell_fd};
+pub use doorbell::{PipePair, WakeFifo};
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn mkostemp(template: *mut libc::c_char, oflags: libc::c_int) -> libc::c_int;
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is writable, CLOCK_MONOTONIC is a Linux system clock.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 pub(crate) fn c_path(path: &Path) -> io::Result<CString> {
@@ -36,6 +52,7 @@ pub(crate) fn bump_private_epoch(epoch: &AtomicU32) -> u32 {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Generates 64 bits of CSPRNG randomness via macOS `getentropy(2)`.
 pub(crate) fn csprng_u64() -> io::Result<u64> {
     let mut bytes = [0u8; 8];
@@ -46,6 +63,7 @@ pub(crate) fn csprng_u64() -> io::Result<u64> {
     Ok(u64::from_ne_bytes(bytes))
 }
 
+#[cfg(target_os = "macos")]
 /// Formats a Darwin-valid (`<= 31` byte `PSHMNAMLEN`) POSIX SHM name from `prefix`
 /// and 64 bits of CSPRNG entropy.
 pub(crate) fn format_random_pshm_name(prefix: &str, rand_u64: u64) -> String {
@@ -62,15 +80,62 @@ pub(crate) fn format_random_pshm_name(prefix: &str, rand_u64: u64) -> String {
     if tag.is_empty() { format!("/kb_{rand_u64:016x}") } else { format!("/kb_{tag}_{rand_u64:016x}") }
 }
 
-/// Verifies that the peer connected on an `AF_UNIX` socket has effective UID
-/// equal to `expected_uid` using macOS `getpeereid(3)`.
-pub(crate) fn verify_peer_uid(fd: RawFd, expected_uid: libc::uid_t) -> io::Result<libc::uid_t> {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `fd` is an open connected AF_UNIX socket and `euid`/`egid` are writable pointers.
+#[cfg(target_os = "linux")]
+pub(crate) fn csprng_u64() -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    let mut remaining = &mut bytes[..];
+    while !remaining.is_empty() {
+        // SAFETY: remaining is a writable slice, flags 0 requests the initialized kernel RNG.
+        let n = unsafe { libc::getrandom(remaining.as_mut_ptr().cast(), remaining.len(), 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty getrandom result"));
+        }
+        remaining = &mut remaining[n as usize..];
+    }
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(fd: RawFd) -> io::Result<libc::uid_t> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred and len are writable and len is the exact size of cred.
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) }
+        < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != size_of::<libc::ucred>() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SO_PEERCRED length"));
+    }
+    if cred.pid == 0 {
+        return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_uid(fd: RawFd) -> io::Result<libc::uid_t> {
+    let mut euid = 0;
+    let mut egid = 0;
+    // SAFETY: getpeereid writes to the two scalar output arguments.
     if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(euid)
+}
+
+/// Verifies that the peer connected on an `AF_UNIX` socket has effective UID
+/// equal to the expected uid.
+pub(crate) fn verify_peer_uid(fd: RawFd, expected_uid: libc::uid_t) -> io::Result<libc::uid_t> {
+    let euid = peer_uid(fd)?;
     if euid != expected_uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -220,6 +285,22 @@ pub(crate) fn set_nonblock(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(target_os = "macos")]
+pub(crate) const SEND_FLAGS: libc::c_int = 0;
+#[cfg(target_os = "linux")]
+pub(crate) const RECV_FD_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+pub(crate) const RECV_FD_FLAGS: libc::c_int = 0;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_nosigpipe(_fd: RawFd) -> io::Result<()> {
+    // Linux sockets use MSG_NOSIGNAL per send.
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn set_nosigpipe(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fd` is a valid pipe/socket/FIFO descriptor on macOS.
     if unsafe { libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1) } < 0 {
@@ -245,7 +326,26 @@ pub(crate) fn write_wake_byte(fd: RawFd, byte: u8) {
     }
 }
 
-/// 16 KiB-aligned POSIX shared-memory slice mapped with `MAP_SHARED`.
+#[cfg(target_os = "linux")]
+pub(crate) fn sealed_memfd(name: &std::ffi::CStr, size: usize) -> io::Result<OwnedFd> {
+    // SAFETY: name is NUL terminated. This creates a fresh anonymous file.
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is newly allocated and exclusively owned.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: raw is our writable memfd, and the seals allow shared writable mappings.
+    if unsafe { libc::ftruncate(raw, size as libc::off_t) } < 0
+        || unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, seals) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// 16 KiB-sized shared-memory slice mapped with `MAP_SHARED`.
 pub struct ShmRegion {
     fd: OwnedFd,
     base: NonNull<u8>,
@@ -280,6 +380,10 @@ impl ShmRegion {
             return Err(err);
         }
 
+        Self::map_sized_fd(fd, size, unlink_path)
+    }
+
+    fn map_sized_fd(fd: OwnedFd, size: usize, unlink_path: Option<PathBuf>) -> io::Result<Self> {
         // SAFETY: `fd` is truncated to `size` bytes; `MAP_SHARED` mapping is unmapped in Drop.
         let ptr = unsafe {
             libc::mmap(
@@ -327,6 +431,16 @@ impl ShmRegion {
         Self::map_fd(fd, size, Some(path))
     }
 
+    /// Linux anonymous slices have a fixed size even when sent to an external helper.
+    #[cfg(target_os = "linux")]
+    pub fn create_anonymous_unlinked(_dir: &Path, prefix: &str, size: usize) -> io::Result<Self> {
+        Self::validate_size(size)?;
+        let name = CString::new(prefix)?;
+        let fd = sealed_memfd(&name, size)?;
+        Self::map_sized_fd(fd, size, None)
+    }
+
+    #[cfg(target_os = "macos")]
     /// Creates an anonymous unlinked `0600` SHM slice backed by anonymous POSIX SHM
     /// (`shm_open` + immediate `shm_unlink`) with a CSPRNG random name and `FD_CLOEXEC`,
     /// avoiding APFS `vnode_pager` dirty-page writeback (`PERF-04`). Falls back to
@@ -339,6 +453,7 @@ impl ShmRegion {
         Self::create_anonymous_mkostemp(dir, prefix, size)
     }
 
+    #[cfg(target_os = "macos")]
     fn try_create_pshm_fd(prefix: &str) -> io::Result<OwnedFd> {
         let mut last_err = None;
         for _ in 0..16 {
@@ -374,6 +489,7 @@ impl ShmRegion {
         Err(last_err.unwrap_or_else(|| io::Error::other("shm_open failed")))
     }
 
+    #[cfg(target_os = "macos")]
     fn create_anonymous_mkostemp(dir: &Path, prefix: &str, size: usize) -> io::Result<Self> {
         let mut buf = c_path(&dir.join(format!(".{prefix}-XXXXXX")))?.into_bytes_with_nul();
         // SAFETY: `buf` is a mutable NUL-terminated template ending in `XXXXXX`;
@@ -500,166 +616,7 @@ impl Drop for ShmRegion {
     }
 }
 
-/// Non-blocking `0600` FIFO opened `O_RDWR | O_NONBLOCK | O_CLOEXEC` so kqueue never
-/// spins on `EV_EOF` when peer writers disconnect and writes never fail with `ENXIO`.
-pub struct WakeFifo {
-    fd: OwnedFd,
-    path: PathBuf,
-}
-
-impl WakeFifo {
-    pub fn create(path: PathBuf) -> io::Result<Self> {
-        let _ = std::fs::remove_file(&path);
-        let c_p = c_path(&path)?;
-        // SAFETY: `c_p` is NUL-terminated.
-        if unsafe { libc::mkfifo(c_p.as_ptr(), 0o600) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `c_p` is the FIFO just created; O_RDWR avoids ENXIO and EOF storms.
-        let raw_fd = unsafe {
-            libc::open(c_p.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        };
-        if raw_fd < 0 {
-            let err = io::Error::last_os_error();
-            let _ = std::fs::remove_file(&path);
-            return Err(err);
-        }
-        // SAFETY: `raw_fd` was just returned by `open`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        // Verify opened FD is a FIFO owned by `geteuid()` with no group/other access.
-        // SAFETY: zero-initialized `stat` filled by `fstat`.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
-            let err = io::Error::last_os_error();
-            let _ = std::fs::remove_file(&path);
-            return Err(err);
-        }
-        // SAFETY: `geteuid` is always safe to call.
-        let my_uid = unsafe { libc::geteuid() };
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO || st.st_uid != my_uid || (st.st_mode & 0o077) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("wake FIFO {} failed ownership/type check", path.display()),
-            ));
-        }
-        let _ = set_nosigpipe(fd.as_raw_fd());
-        Ok(Self { fd, path })
-    }
-
-    #[inline]
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    /// Drains all currently queued bytes from the FIFO, returning how many were read.
-    pub fn drain(&self) -> usize {
-        let mut sink = [0u8; 64];
-        let mut total = 0usize;
-        loop {
-            // SAFETY: `sink` is writable for `sink.len()` bytes; fd is non-blocking.
-            let n = unsafe { libc::read(self.fd.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) };
-            if n > 0 {
-                total = total.saturating_add(n as usize);
-                continue;
-            }
-            if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return total;
-        }
-    }
-
-    /// Reads up to `buf.len()` bytes in one non-blocking call (retrying `EINTR`).
-    /// Returns `0` when no bytes are currently available (`EAGAIN`).
-    pub fn read_some(&self, buf: &mut [u8]) -> usize {
-        loop {
-            // SAFETY: `buf` is writable for `buf.len()` bytes; fd is non-blocking.
-            let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                return n as usize;
-            }
-            if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return 0;
-        }
-    }
-
-    #[inline]
-    pub fn write_byte(&self, byte: u8) {
-        write_wake_byte(self.fd.as_raw_fd(), byte);
-    }
-}
-
-impl Drop for WakeFifo {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Non-blocking `CLOEXEC` pipe pair used for doorbell kicks, VDEC IRQs, and thread shutdown.
-///
-/// Coalesces concurrent/burst [`PipePair::kick`] calls with a Dekker-ordered `pending` flag
-/// cleared by [`PipePair::drain`] after emptying the pipe and before the consumer re-checks
-/// shared ring state, eliminating redundant `libc::write` syscalls with zero lost wakeups.
-pub struct PipePair {
-    read_end: OwnedFd,
-    write_end: OwnedFd,
-    pending: AtomicBool,
-}
-
-impl PipePair {
-    pub fn new() -> io::Result<Self> {
-        let mut fds = [-1 as libc::c_int; 2];
-        // SAFETY: `fds` points to 2 `c_int` slots.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were returned by `pipe`.
-        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: `fds[1]` is the write end returned by `pipe`.
-        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_cloexec(read_end.as_raw_fd())?;
-        set_cloexec(write_end.as_raw_fd())?;
-        set_nonblock(read_end.as_raw_fd())?;
-        set_nonblock(write_end.as_raw_fd())?;
-        set_nosigpipe(write_end.as_raw_fd())?;
-        Ok(Self { read_end, write_end, pending: AtomicBool::new(false) })
-    }
-
-    #[inline]
-    pub fn read_fd(&self) -> RawFd {
-        self.read_end.as_raw_fd()
-    }
-
-    #[inline]
-    pub fn write_fd(&self) -> RawFd {
-        self.write_end.as_raw_fd()
-    }
-
-    /// Consumes this `PipePair` and returns its `(read_end, write_end)` owned descriptors.
-    #[inline]
-    pub fn into_fds(self) -> (OwnedFd, OwnedFd) {
-        (self.read_end, self.write_end)
-    }
-
-    #[inline]
-    pub fn kick(&self) {
-        if !self.pending.swap(true, Ordering::SeqCst) {
-            write_wake_byte(self.write_end.as_raw_fd(), 1);
-        }
-    }
-
-    /// Drains all queued wake bytes from the read end and clears the coalescing flag before
-    /// the caller re-checks ring state. Returns `true` if any wake was observed.
-    pub fn drain(&self) -> bool {
-        let got = drain_pipe_fd(self.read_end.as_raw_fd()).0;
-        let was_pending = self.pending.swap(false, Ordering::SeqCst);
-        got || was_pending
-    }
-}
-
-/// Non-blocking `0600` Unix stream socket listener that verifies peer effective UID
+/// Non-blocking 0600 Unix stream socket listener that verifies peer effective UID
 /// on `accept()` and removes its path on Drop.
 pub struct UnixStreamListener {
     fd: OwnedFd,
@@ -831,95 +788,10 @@ impl Drop for UnixStreamListener {
     }
 }
 
-/// Thin RAII wrapper around a macOS `kqueue` descriptor.
-pub struct Kqueue {
-    fd: OwnedFd,
-}
-
-impl Kqueue {
-    pub fn new() -> io::Result<Self> {
-        // SAFETY: `kqueue` takes no arguments and returns a new fd or -1.
-        let raw = unsafe { libc::kqueue() };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` was just returned by `kqueue`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_cloexec(fd.as_raw_fd())?;
-        Ok(Self { fd })
-    }
-
-    fn apply_change(&self, fd: RawFd, filter: i16, flags: u16, tag: usize) -> io::Result<()> {
-        let kev = libc::kevent {
-            ident: fd as libc::uintptr_t,
-            filter,
-            flags,
-            fflags: 0,
-            data: 0,
-            udata: tag as *mut libc::c_void,
-        };
-        // SAFETY: `kev` is a valid 1-element change list; null event list/timeout returns immediately.
-        let rc =
-            unsafe { libc::kevent(self.fd.as_raw_fd(), &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub fn enable_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub fn disable_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_READ, libc::EV_DISABLE, tag)
-    }
-
-    pub fn delete_read(&self, fd: RawFd) {
-        let _ = self.apply_change(fd, libc::EVFILT_READ, libc::EV_DELETE, 0);
-    }
-
-    pub fn add_write(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub fn delete_write(&self, fd: RawFd) {
-        let _ = self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
-    }
-
-    /// Blocks until at least one event arrives, retrying `EINTR`.
-    pub fn wait(&self, events: &mut [libc::kevent]) -> io::Result<usize> {
-        loop {
-            // SAFETY: `events` is a valid mutable slice of `kevent` structs.
-            let n = unsafe {
-                libc::kevent(
-                    self.fd.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    std::ptr::null(),
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os_poll::Poller;
     use std::sync::Arc;
     use std::thread;
 
@@ -943,7 +815,7 @@ mod tests {
         assert_eq!(n2, 1);
         assert!(pipe.drain());
 
-        // Concurrent producer/consumer stress with kqueue blocking: zero lost wakeups.
+        // Concurrent producer/consumer stress with blocking waits: zero lost wakeups.
         const TARGET: u64 = 5_000;
         let shared_pipe = Arc::new(PipePair::new().unwrap());
         let counter = Arc::new(AtomicU64::new(0));
@@ -959,17 +831,17 @@ mod tests {
             }
         });
 
-        let kq = Kqueue::new().unwrap();
+        let kq = Poller::new().unwrap();
         kq.add_read(shared_pipe.read_fd(), 1).unwrap();
-        // SAFETY: zeroed kevent output slot.
-        let mut ev = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
+
+        let mut ev = [crate::os_poll::Event::default(); 4];
         let mut wakes = 0u64;
         loop {
             shared_pipe.drain();
             if counter.load(Ordering::Acquire) >= TARGET {
                 break;
             }
-            let n = kq.wait(&mut ev).unwrap();
+            let n = kq.wait(&mut ev, None).unwrap();
             assert!(n >= 1);
             wakes += 1;
         }
@@ -979,6 +851,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn mkostemp_fallback_sets_cloexec_atomically_and_unlinks() {
         let dir = PathBuf::from(format!("/tmp/kb-mkostemp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

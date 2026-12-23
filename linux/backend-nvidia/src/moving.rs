@@ -71,7 +71,7 @@ impl<R: Rm> NvidiaBackend<R> {
             return Err(memory_error(error));
         }
         let piece = Piece { source, target: window, size };
-        let finished = self.run_piece(piece) || self.run_piece_again(host, piece);
+        let finished = self.run_piece(piece) || self.run_piece_again(piece);
         self.unmap_windows(&space, (from, source), (to, window), length)?;
         Ok(finished)
     }
@@ -89,14 +89,14 @@ impl<R: Rm> NvidiaBackend<R> {
     /// under way runs again ahead of it, and it runs once more. If that doesn't end either, that
     /// channel goes too, and the copy that was under way with it fails at its next poll. Counts one
     /// fault toward the guest's limit, as `poll_copy` does for a copy that stops answering.
-    fn run_piece_again(&mut self, host: &mut dyn HostServices, piece: Piece) -> bool {
+    fn run_piece_again(&mut self, piece: Piece) -> bool {
         let Some(copier) = self.copier.as_ref() else { return false };
         log::warn!(
             "a move's copy did not end in time, so the copy channel is replaced: {}",
             copier.channel.state()
         );
         self.faults.push_back(copier.space);
-        match self.replace_copy_channel(host) {
+        match self.replace_copy_channel() {
             Ok(unfinished) => {
                 self.run_again(unfinished);
             }
@@ -110,7 +110,7 @@ impl<R: Rm> NvidiaBackend<R> {
         }
         let state = self.copier.as_ref().map(|copier| copier.channel.state()).unwrap_or_default();
         log::warn!("the move did not end on a new channel either, so that channel is closed too: {state}");
-        match self.replace_copy_channel(host) {
+        match self.replace_copy_channel() {
             Ok(unfinished) => self.copy_lost |= !unfinished.is_empty(),
             Err(error) => {
                 // What the closed channel still had is gone with it.
@@ -244,7 +244,7 @@ mod tests {
         let targets: Vec<u64> = rm.engine.copies.iter().map(|copy| copy.target).collect();
         assert_eq!(targets, [frame.slot_address, WINDOW], "the frame, then the move");
         assert!(window_faults(rm).is_empty(), "{:?}", rm.engine.faults);
-        assert_eq!(backend.poll_copy(&mut host, Instant::now()), Some(Status::SUCCESS));
+        assert_eq!(backend.poll_copy(Instant::now()), Some(Status::SUCCESS));
     }
 
     #[test]
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(backend.take_fault(), Some(space));
         assert_eq!(backend.take_fault(), None, "one move, one fault, however it ends");
         // The third channel is idle, which would read as the frame copy done.
-        assert_eq!(backend.poll_copy(&mut host, Instant::now()), Some(Status::UNSUCCESSFUL));
+        assert_eq!(backend.poll_copy(Instant::now()), Some(Status::UNSUCCESSFUL));
         backend.device_mut().rm.run_engine();
         let rm = &backend.device().rm;
         assert!(rm.engine.copies.is_empty(), "both hung channels were closed: {:?}", rm.engine.copies);

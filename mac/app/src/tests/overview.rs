@@ -65,6 +65,8 @@ fn the_memory_card_waits_for_a_reading_and_follows_the_machine_s_state() {
         running: held.is_some(),
         allocated_memory_mb: 4096,
         resident_memory_bytes: held,
+        guest_ram_resident_bytes: None,
+        phys_footprint_bytes: None,
         graphics_memory_bytes: None,
         frames_published: None,
     };
@@ -150,4 +152,22 @@ fn a_slow_start_and_a_slow_shutdown_are_said_on_the_page_and_not_in_the_log_too(
     assert_eq!(now("starting", Duration::from_secs(13)), ["slow_boot"]);
     assert_eq!(now("stopping", Duration::ZERO), Vec::<String>::new());
     assert_eq!(now("stopping_stalled", Duration::ZERO), ["stopping_stalled"]);
+}
+
+#[test]
+fn resource_monitor_shows_the_guest_s_ram_and_says_so_where_it_has_only_the_process_s() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "lin", "Fedora", "linux");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.gpu_info = Some(crate::shell::MetalGpuInfo::default());
+    let mut snapshot = guesthouse_core::telemetry::collect(&app.machines_dir()).unwrap();
+    let reading =
+        |app: &crate::app::App| app.build_model().machines.remove(0).resource_monitor.unwrap().pvg_memory;
+    snapshot.machines[0].running = true;
+    snapshot.machines[0].resident_memory_bytes = Some(3 << 30);
+    snapshot.machines[0].phys_footprint_bytes = Some(6 << 30);
+    app.telemetry = Some(snapshot);
+    assert_eq!(reading(&app).as_deref(), Some("3072 MB VM RSS"));
+    app.telemetry.as_mut().unwrap().machines[0].guest_ram_resident_bytes = Some(2 << 30);
+    assert_eq!(reading(&app).as_deref(), Some("2048 MB guest RAM"));
 }

@@ -1,19 +1,20 @@
 //! QEMU's arguments, in the order the guest has already seen.
 
-use super::disk_node::{Cache, DiskOptions, disk_node};
+use super::disk_node::Cache;
 use super::qemu_jail::{GLOBAL_SOCKET, PID_FILE, TPM_SOCKET, VGPU_SOCKET};
 use super::{Boot, DISPLAY_SOCKET, Sound, VmPlan};
-use crate::firmware::format_of;
+use crate::firmware::{format_of, settings_format};
 use crate::guest_memory::WINDOW_GIB;
 use crate::share::Access;
 use crate::text::qemu_value;
 use guesthouse_daemon::handover::Part;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HYPERV_FEATURES: &str = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-time,hv-synic,\
                                hv-stimer,hv-stimer-direct,hv-frequencies,hv-reset,hv-ipi,hv-tlbflush";
 /// With Secure Boot and a TPM Windows would turn on memory integrity if it could, and that puts its
-/// own hypervisor under the guest, between GPU-PV and QEMU. It needs these CPU features.
+/// own hypervisor under the guest, between GPU-PV and QEMU. It needs these CPU features. A Windows that
+/// starts this PC too often has it on already.
 const NO_NESTED_VIRTUALIZATION: &str = ",-svm,-vmx";
 /// The instance our virtual GPU has on the bus.
 const VGPU_INSTANCE: &str = "7a1e2f30-4c55-4d6e-9f10-0123456789ab";
@@ -37,9 +38,7 @@ pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
 /// The `p2` and `p3` in `XHCI` and in macos.rs, which a test holds equal. The USB stream relay is told it.
 pub const XHCI_PORTS: u8 = 7;
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
-/// Blockdev node name attached to the primary guest disk device.
-pub(super) const SYSTEM_NODE: &str = "hd0";
-/// The disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
+/// The machine's disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
 const SATA_DISK: &str = "ide-hd,bus=ahci.0,drive=hd0,bootindex=1";
 /// QEMU's NVMe controller needs a serial number. Each machine has its own controller, so one for all
 /// is enough, and it never changes under a guest.
@@ -77,13 +76,14 @@ impl VmPlan {
     fn firmware_drives(&self) -> Vec<String> {
         let code = if self.tpm.is_some() { &self.firmware.code_secure } else { &self.firmware.code };
         let format = format_of(code);
+        let vars_format = settings_format(code, Path::new(&self.vars));
         words(&[
             "-global",
             "driver=cfi.pflash01,property=secure,value=on",
             "-drive",
             &format!("if=pflash,format={format},unit=0,readonly=on,file={}", code.display()),
             "-drive",
-            &format!("if=pflash,format={format},unit=1,file={}", qemu_value(&self.vars)),
+            &format!("if=pflash,format={vars_format},unit=1,file={}", qemu_value(&self.vars)),
         ])
     }
 
@@ -104,7 +104,7 @@ impl VmPlan {
 
     fn common_arguments(&self) -> Vec<String> {
         let mut hyperv = HYPERV_FEATURES.replace(' ', "");
-        if self.tpm.is_some() {
+        if self.tpm.is_some() || self.system_drive.is_some() {
             hyperv += NO_NESTED_VIRTUALIZATION;
         }
         let (width, height) = self.screen_size();
@@ -127,6 +127,7 @@ impl VmPlan {
             &self.ram,
         ]);
         arguments.extend(self.firmware_drives());
+        arguments.extend(self.no_sleep_arguments());
         arguments.extend(words(&[
             "-rtc",
             "base=utc,driftfix=slew",
@@ -155,17 +156,16 @@ impl VmPlan {
         }
         arguments.extend(self.serial_arguments("serial.log"));
         arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
-        let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
-        arguments
-            .extend(words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)]));
-        let device = if self.virtio_disk {
+        // Each of the devices below names its drive hd0.
+        arguments.extend(self.system_node("hd0"));
+        let controller = if self.virtio_disk {
             VIRTIO_DISK
         } else if self.nvme {
             NVME_DISK
         } else {
             SATA_DISK
         };
-        arguments.extend(words(&["-device", &format!("{device}{}", self.disk_sectors)]));
+        arguments.extend(words(&["-device", &(controller.to_owned() + &self.disk_sectors)]));
         if let Some(scratch) = &self.scratch_disk {
             let node = format!(
                 "driver=raw,node-name={SCRATCH_NODE},read-only=on,file.driver=file,file.filename={}",

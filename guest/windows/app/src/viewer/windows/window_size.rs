@@ -1,13 +1,9 @@
-//! In place of window-size.ps1: runs in the user's session, with the user's ordinary rights, while a
-//! viewer that sizes the screen to its window is open. It only answers: on loopback, and only a caller
-//! that shows it has the key its start wrote it first, which is new at each start. A request is a
-//! width, a height, a rate and the driver's list of modes. A size the driver's monitor doesn't list
-//! has to be added to those, which makes the driver show Windows the monitor again, and only an
-//! administrator may tell the driver: so the helper answers with the modes to give it, the agent
-//! (window-size-ask.ps1) gives them, and asks again with `listed` after the modes, when the helper
-//! waits for Windows to list the size and switches to it. While an app has the screen in fullscreen,
-//! the screen is left alone: a game whose resolution changes under it can close, so the size waits
-//! until the app leaves fullscreen.
+//! Sizes the guest's screen to the viewer's window. It runs in the user's session with the user's
+//! ordinary rights, as only a program there can change that screen.
+//!
+//! Windows only takes a size the monitor lists, and our monitor lists the modes its driver was given,
+//! which only an administrator may do. So a new size takes two asks: this answers the first with the
+//! modes the driver should have, the agent's script gives it those, and asks again with `listed`.
 
 use super::{read_key, serve};
 use std::fmt;
@@ -20,20 +16,20 @@ mod tests;
 
 const PORT: u16 = 8768;
 const LONGEST_REQUEST: usize = 4096;
+const NO_DISPLAY: &str = "no driver display";
 /// The monitor is away for about a tenth of a second. This is for a Windows that is busy.
 const LIST_WAIT: Duration = Duration::from_millis(4000);
+/// How long a whole connection may take, that wait among it.
+const CONNECTION_TIME: Duration = Duration::from_secs(10);
 
 pub fn run() -> i32 {
     let Some(key) = read_key() else { return 1 };
     let mut sizer = Sizer::new(LIST_WAIT);
-    // The request, Windows' four seconds at most and the answer.
-    serve(SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), &key, Duration::from_secs(10), |link| {
-        // A request that makes no sense gets no answer, and the next one is heard.
-        let Some(request) = link.read_line(LONGEST_REQUEST).and_then(|line| Request::parse(&line)) else {
-            return;
-        };
-        let answer = sizer.size(&mut screen::Windows, &request);
-        link.send(&answer);
+    serve(SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), &key, CONNECTION_TIME, |link| {
+        let request = link.read_line(LONGEST_REQUEST).and_then(|line| Request::parse(&line));
+        if let Some(request) = request {
+            link.send(&sizer.size(&mut screen::Windows, &request));
+        }
     })
 }
 
@@ -50,25 +46,26 @@ impl fmt::Display for Mode {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// What is asked for: `WIDTH HEIGHT RATE MODES`, and `listed` after it once the driver has the mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub mode: Mode,
-    /// The driver's modes, as the host sent them.
+    /// The modes the host wants the driver to have, `WxHxR` with commas between, or nothing.
     pub modes: String,
-    /// Whether the agent has just given the driver the modes.
     pub listed: bool,
 }
 
 impl Request {
-    /// Four words, or five with `listed` last; numbers as PowerShell read them.
-    pub fn parse(line: &str) -> Option<Request> {
-        let parts: Vec<&str> = line.split(' ').collect();
-        let listed = parts.len() == 5 && parts[4].eq_ignore_ascii_case("listed");
-        if parts.len() != 4 && !listed {
-            return None;
-        }
-        let mode = Mode { width: to_int(parts[0])?, height: to_int(parts[1])?, rate: to_int(parts[2])? };
-        Some(Request { mode, modes: parts[3].to_owned(), listed })
+    pub fn parse(line: &str) -> Option<Self> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (&[width, height, rate, modes], last) = words.split_first_chunk()?;
+        let listed = match last {
+            [] => false,
+            [word] if word.eq_ignore_ascii_case("listed") => true,
+            _ => return None,
+        };
+        let mode = Mode { width: to_int(width)?, height: to_int(height)?, rate: to_int(rate)? };
+        Some(Self { mode, modes: modes.to_owned(), listed })
     }
 }
 
@@ -114,66 +111,76 @@ pub trait Screen {
     fn pause(&mut self);
 }
 
+/// Answers the requests, and remembers what it needs from one to the next.
 pub struct Sizer {
-    /// The size before this one stays in the list, so that Windows comes back to it, and not to some
-    /// other size first, when the monitor returns.
-    before: String,
     list_wait: Duration,
+    /// The last mode the driver was given for a request. The driver's list has to keep it: when the
+    /// monitor comes back with a new list, Windows then goes on with this size, and not another first.
+    last: Option<Mode>,
 }
 
 impl Sizer {
+    /// `list_wait` is for how long a mode the driver was just given may take to be listed.
     pub fn new(list_wait: Duration) -> Self {
-        Sizer { before: String::new(), list_wait }
+        Self { list_wait, last: None }
     }
 
-    /// The answer to a request.
+    /// Does what is asked, if it can be done now; the answer. The host goes by its first word.
     pub fn size(&mut self, screen: &mut impl Screen, request: &Request) -> String {
         let mode = request.mode;
-        let mut display = screen.find();
-        if request.listed {
-            // The driver was just given the modes, and its monitor is away for a moment.
-            let clock = Instant::now();
-            while !display.as_deref().is_some_and(|display| screen.lists(display, mode))
-                && clock.elapsed() < self.list_wait
-            {
-                screen.pause();
-                display = screen.find();
-            }
-            let Some(display) = display.as_deref() else { return "no driver display".into() };
-            if !screen.lists(display, mode) {
-                return "not listed".into();
-            }
-            self.before = mode.to_string();
+        let found = if request.listed {
+            self.wait_until_listed(screen, mode)
+        } else {
+            screen.find().ok_or(NO_DISPLAY)
+        };
+        let display = match found {
+            Ok(display) => display,
+            Err(why) => return why.to_owned(),
+        };
+        let done = format!("set {}x{}", mode.width, mode.height);
+        if screen.is(&display, mode) {
+            return done;
         }
-        let Some(display) = display.as_deref() else { return "no driver display".into() };
-        let set = format!("set {}x{}", mode.width, mode.height);
-        if screen.is(display, mode) {
-            return set;
-        }
+        // A game can close when the mode under it changes.
         if screen.app_fullscreen() {
-            return "held by a fullscreen app".into();
+            return "held by a fullscreen app".to_owned();
         }
-        if !screen.lists(display, mode) {
-            return format!(
-                "modes {}",
-                with_modes(&request.modes, [self.before.as_str(), &mode.to_string()])
-            );
+        if !screen.lists(&display, mode) {
+            return format!("modes {}", self.modes_for(request));
         }
-        match screen.set(display, mode) {
-            0 => set,
-            result => format!("refused {result}"),
+        match screen.set(&display, mode) {
+            0 => done,
+            number => format!("refused {number}"),
         }
     }
-}
 
-/// The host's modes with those of the more that aren't among them yet, once each.
-fn with_modes(modes: &str, more: [&str; 2]) -> String {
-    let mut all = vec![modes];
-    for mode in more {
-        let listed = modes.split(',').any(|listed| listed.eq_ignore_ascii_case(mode));
-        if !mode.is_empty() && !listed && !all[1..].contains(&mode) {
-            all.push(mode);
+    /// The display, once it lists the mode. The monitor goes away for a moment when its driver gets new
+    /// modes, so the display is looked for anew each time.
+    fn wait_until_listed(&mut self, screen: &mut impl Screen, mode: Mode) -> Result<Vec<u16>, &'static str> {
+        let end = Instant::now() + self.list_wait;
+        loop {
+            let display = screen.find();
+            let is_there = display.is_some();
+            if let Some(display) = display.filter(|display| screen.lists(display, mode)) {
+                self.last = Some(mode);
+                return Ok(display);
+            }
+            if Instant::now() >= end {
+                return Err(if is_there { "not listed" } else { NO_DISPLAY });
+            }
+            screen.pause();
         }
     }
-    all.join(",")
+
+    /// The host's modes as they came, and what is missing among them of the last one and the new one.
+    fn modes_for(&self, request: &Request) -> String {
+        let mut modes = request.modes.clone();
+        for mode in self.last.into_iter().chain([request.mode]) {
+            let mode = mode.to_string();
+            if !modes.split(',').any(|listed| listed.eq_ignore_ascii_case(&mode)) {
+                modes = format!("{modes},{mode}");
+            }
+        }
+        modes
+    }
 }

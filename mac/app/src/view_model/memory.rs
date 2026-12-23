@@ -49,7 +49,7 @@ fn held(m: &MachineTelemetry) -> Option<u64> {
     if !m.running {
         return Some(0);
     }
-    Some(m.resident_memory_bytes?.saturating_add(m.graphics_memory_bytes.unwrap_or(0)))
+    Some(m.held_bytes()?.saturating_add(m.graphics_memory_bytes.unwrap_or(0)))
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -72,6 +72,8 @@ mod tests {
             running,
             allocated_memory_mb: 16 * CARD,
             resident_memory_bytes: resident,
+            guest_ram_resident_bytes: None,
+            phys_footprint_bytes: None,
             graphics_memory_bytes: graphics,
             frames_published: None,
         }
@@ -101,6 +103,14 @@ mod tests {
         let expected =
             MemoryShareVm { total: 48 * CARD, host: 11 * CARD, others: 5 * CARD, machine: 12 * CARD };
         assert_eq!(share, expected);
+    }
+
+    #[test]
+    fn guest_ram_counted_once_goes_before_the_process_counter() {
+        let mut own = machine("a", true, Some(20 * GB), Some(GB));
+        own.guest_ram_resident_bytes = Some(10 * GB);
+        let share = share(&reading(48 * GB, 28 * GB, vec![own]), "a", None).unwrap();
+        assert_eq!((share.machine, share.host), (11 * CARD, 9 * CARD));
     }
 
     #[test]

@@ -543,10 +543,14 @@ impl App {
         let running: Vec<_> = self
             .machines
             .iter()
-            .filter(|m| m.is_running() && !m.is_installing())
-            .map(|m| (m.machine.id.clone(), m.machine.on_close))
+            // One that starts may be a guest that restarts, and one that stops may be restarting for
+            // the user. That one is going already, so it is no reason to ask.
+            .filter(|m| matches!(m.state.as_str(), "running" | "starting" | "stopping" | "stopping_stalled"))
+            .filter(|m| !m.is_installing())
+            .map(|m| (m.machine.id.clone(), m.machine.on_close, m.state.starts_with("stopping")))
             .collect();
-        let defaults = running.iter().filter(|(_, action)| *action == OnClose::Default).count();
+        let defaults =
+            running.iter().filter(|(_, action, stops)| *action == OnClose::Default && !stops).count();
         let mut shutdown = self.prefs.quit_behavior == QuitBehavior::ShutDownAll;
         if defaults > 0 && self.prefs.quit_behavior == QuitBehavior::Ask {
             let remember;
@@ -561,7 +565,7 @@ impl App {
                 self.prefs.save(&self.support_dir, self.shell.as_ref(), self.custom_support_dir);
             }
         }
-        for (machine, action) in running {
+        for (machine, action, _) in running {
             if action == OnClose::Keep || (action == OnClose::Default && !shutdown) {
                 continue;
             }
@@ -739,7 +743,16 @@ impl App {
                     } else {
                         st.state != "starting" && self.restarting.remove(&st.machine)
                     };
-                    if !was_on && !restarted && st.state == "running" && self.at_login {
+                    // One that runs on after all has not started, and its guest is not set up anew. Why
+                    // is told once, which may be while it is still asked to shut down.
+                    let runs_on = st.state == "running" && st.reason.is_some();
+                    if (runs_on || st.state == "stopping")
+                        && let Some(why) = &st.reason
+                        && before.as_ref().is_none_or(|before| before.reason.is_none())
+                    {
+                        self.set_toast(why.clone(), true);
+                    }
+                    if !was_on && !restarted && !runs_on && st.state == "running" && self.at_login {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
@@ -754,6 +767,7 @@ impl App {
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
                         && !restarted
+                        && !runs_on
                         && !self.at_login
                         && self.selected.as_deref() == Some(id.as_str())
                         && self.install_states.get(&id).is_some_and(|info| {

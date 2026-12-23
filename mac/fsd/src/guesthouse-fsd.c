@@ -1,11 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* VirtIO-FS for a directory selected on the Mac. The dispatcher
+/* The file service for a directory selected on the host. The dispatcher
  * owns all mutations and handle state. Workers read from duplicated descriptors. */
 #include <dirent.h>
-#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -21,6 +19,7 @@
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+#include "fsd-platform.h"
 #include "fsd-sandbox.h"
 #include "wire.h"
 
@@ -269,7 +268,7 @@ static void submit_pipe(const struct ghfs_request *r)
         respond_pipe(pipe_reply, h->unique, -9);
         return;
     }
-    if (job.in.size > MAX_READ || job.in.offset > INT64_MAX - job.in.size) {
+    if (job.in.size > MAX_READ || job.in.offset > (uint64_t)INT64_MAX - job.in.size) {
         respond_pipe(pipe_reply, h->unique, -22);
         return;
     }
@@ -407,39 +406,6 @@ static void submit_shm(const struct ghfs_doorbell *db)
         return;
     }
     dispatch_group_async_f(group, workers[copy->worker_idx], copy, run_job_shm);
-}
-
-/* Before opening the export, require only the two anonymous pipes, stderr for
- * startup diagnostics, and (in --shm mode) the inherited data SHM fd (3) and
- * host-private control SHM fd (4). Check one extra slot to catch overflow. */
-static bool service_pipes(bool expect_shm)
-{
-    struct proc_fdinfo fds[6];
-    int expected = expect_shm ? 5 : 3;
-    int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, sizeof(fds));
-    if (bytes != expected * (int)sizeof(*fds)) {
-        return false;
-    }
-    bool saw_in = false, saw_out = false, saw_err = false;
-    bool saw_shm = false, saw_ctrl = false;
-    for (int i = 0; i < expected; i++) {
-        int fd = fds[i].proc_fd;
-        uint32_t type = fds[i].proc_fdtype;
-        if (fd == STDIN_FILENO && type == PROX_FDTYPE_PIPE) {
-            saw_in = true;
-        } else if (fd == STDOUT_FILENO && type == PROX_FDTYPE_PIPE) {
-            saw_out = true;
-        } else if (fd == STDERR_FILENO) {
-            saw_err = true;
-        } else if (expect_shm && fd == GHFS_SHM_FD && type == PROX_FDTYPE_PSHM) {
-            saw_shm = true;
-        } else if (expect_shm && fd == GHFS_CTRL_FD && type == PROX_FDTYPE_PSHM) {
-            saw_ctrl = true;
-        } else {
-            return false;
-        }
-    }
-    return saw_in && saw_out && saw_err && (!expect_shm || (saw_shm && saw_ctrl));
 }
 
 static int run_pipe_loop(void)
@@ -623,7 +589,7 @@ int main(int argc, char **argv)
     }
     signal(SIGPIPE, SIG_IGN);
     struct stat st;
-    int fd = open(path_arg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    int fd = open_exact(path_arg, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0 || fstat(fd, &st) || st.st_uid != getuid()) {
         return 1;
     }

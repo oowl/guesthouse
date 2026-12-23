@@ -1,8 +1,9 @@
-//! `disk`: manage extra virtual disks (`qcow2`) on a machine that is off.
+//! `disk`: manage extra virtual disks on a machine that is off.
 
 use super::args::DiskChange;
 use crate::context::Context;
 use crate::disk_image::disk_size_gib;
+use crate::disk_image::format::DiskFormat;
 use crate::extra_disks::{add_virtual_disk, attach_virtual_disk, grow_virtual_disk, remove_virtual_disk};
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
@@ -26,7 +27,7 @@ pub(super) fn run(
                 return Ok(writeln!(out, "{} has no extra virtual disks.", machine.name)?);
             }
             for disk in &machine.extra_disks {
-                match disk_size_gib(&disk.path) {
+                match disk_size_gib(&disk.path, DiskFormat::of(&machine, &disk.path)) {
                     Ok(size) => writeln!(out, "{} ({size} GiB)", disk.path)?,
                     Err(_) => writeln!(out, "{} (missing)", disk.path)?,
                 }

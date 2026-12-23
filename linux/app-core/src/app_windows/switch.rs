@@ -8,6 +8,7 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
 use crate::settings::write_json;
+use crate::system_drive::needs_image;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
@@ -28,9 +29,10 @@ fn switch_file(context: &Context, machine: &Machine) -> PathBuf {
 }
 
 /// Whether app windows is on for the machine. A file that cannot be read is off, which leaves the
-/// machine as it is.
+/// machine as it is. A machine that starts from a drive of this PC has none: the helper needs a rule in
+/// Windows' firewall, and that one is left alone.
 pub fn is_on(context: &Context, machine: &Machine) -> bool {
-    if machine.kind != Kind::Windows {
+    if machine.kind != Kind::Windows || machine.starts_from_drive() {
         return false;
     }
     let text = fs::read_to_string(switch_file(context, machine)).unwrap_or_default();
@@ -42,6 +44,7 @@ pub fn set_on(context: &Context, machine: &Machine, on: bool) -> Result<()> {
     if machine.kind != Kind::Windows {
         return Err(Failure(format!("{SETTING} is only for a Windows machine with GPU-PV.")));
     }
+    needs_image(machine, "App windows can't be turned on or off")?;
     if !on {
         return match fs::remove_file(switch_file(context, machine)) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
@@ -53,6 +56,9 @@ pub fn set_on(context: &Context, machine: &Machine, on: bool) -> Result<()> {
 
 /// What a command says to a machine that has it off.
 pub fn off_text(machine: &Machine) -> String {
+    if let Err(why) = needs_image(machine, "Its app windows can't be shown") {
+        return why.0;
+    }
     format!(
         "App windows is off for {}. guesthouse-vm set {} {SETTING} on turns it on, and the machine \
          gets what it needs at its next start.",

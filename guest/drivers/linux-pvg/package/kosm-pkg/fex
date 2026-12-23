@@ -4,16 +4,19 @@
 # Usage: fex on|off. "on" gives every x86-64 program FEX runs Kosmodrom's
 # Vulkan driver, with no word from the program or its launcher: FEX's
 # system-wide configuration, /usr/share/fex-emu/Config.json, puts
-# VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d into the environment of
-# each program it starts. That folder has Kosmodrom's driver file for
-# x86-64 (kosmickrisp_mesa_icd.x86_64.json: the driver built for x86-64 in
-# /opt/kosm-mesa/x86_64/lib64, loaded by the program's own x86-64 Vulkan
-# loader, with FEX's rootfs' Mesa and Zink over it for GL) beside the
-# aarch64 one, so that a program of this machine's own which such a program
-# starts, and which inherits the variable, finds Kosmodrom too; each loader
-# passes over the file of the other architecture. It holds in Steam's
-# container as well (pressure-vessel hands the variable on, and /opt is the
-# same there). A game or tool installed later needs no entry of its own.
+# VK_DRIVER_FILES with Kosmodrom's two driver files, for x86-64 and for
+# aarch64, into the environment of each program it starts. The files are
+# named and not their folder: a Vulkan loader takes either, but Steam's
+# container (pressure-vessel) opens each entry as a file.
+#
+# The x86-64 file (kosmickrisp_mesa_icd.x86_64.json) names the driver built
+# for x86-64 in /opt/kosm-mesa/x86_64/lib64, loaded by the program's own
+# x86-64 Vulkan loader, with FEX's rootfs' Mesa and Zink over it for GL. The
+# aarch64 one is for a program of this machine's own which such a program
+# starts, and which inherits the variable; each loader passes over the file
+# of the other architecture. It holds in Steam's container as well
+# (pressure-vessel hands the variable on, and /opt is the same there). A game
+# or tool installed later needs no entry of its own.
 #
 # FEX's Vulkan thunk is not used for this: with it an x86-64 program on
 # Wayland falls at once and Steam's window never comes. A program may
@@ -21,32 +24,87 @@
 # naming the aarch64 file here), as Counter-Strike 2 is on some machines.
 #
 # A Config.json that is there and is not ours is left alone, with a line
-# that says what to add. "off" takes ours away.
+# that says what to add. Ours from an older kosm-mesa, which named the
+# folder, is known as ours: "on" writes it anew and "off" takes it away.
 set -eu
 conf=/usr/share/fex-emu/Config.json
-rule='{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}'
 x86=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json
+arm=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+icd_files="$x86:$arm"
+rule="{\"Config\":{\"Env\":\"VK_DRIVER_FILES=$icd_files\"}}"
+old_rule='{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}'
+
+# Sets state to what $conf is: missing, current, legacy (ours, naming the
+# folder) or other. A link, or anything else that is no plain file, is not
+# ours. Fails when the file is there and cannot be read.
+inspect_conf() {
+	if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
+		state=missing
+		return 0
+	fi
+	if [ -L "$conf" ] || [ ! -f "$conf" ]; then
+		state=other
+		return 0
+	fi
+	if ! cur=$(cat "$conf" 2>/dev/null); then
+		echo "kosm-mesa: cannot read $conf, so it stays as it is" >&2
+		return 1
+	fi
+	if [ "$cur" = "$rule" ]; then
+		state=current
+	elif [ "$cur" = "$old_rule" ]; then
+		state=legacy
+	else
+		state=other
+	fi
+}
+
+# Written beside the file and renamed into place, so FEX never reads half of
+# one, and nothing stays behind when this is interrupted.
+write_rule() {
+	dir=${conf%/*}
+	mkdir -p "$dir"
+	tmp=$(mktemp "${conf}.XXXXXX")
+	trap 'rm -f "${tmp:-}"' EXIT
+	trap 'rm -f "${tmp:-}"; trap - HUP; kill -HUP $$' HUP
+	trap 'rm -f "${tmp:-}"; trap - INT; kill -INT $$' INT
+	trap 'rm -f "${tmp:-}"; trap - TERM; kill -TERM $$' TERM
+	printf '%s\n' "$rule" > "$tmp"
+	chmod 0644 "$tmp"
+	mv -f "$tmp" "$conf"
+	tmp=
+	trap - EXIT HUP INT TERM
+	if command -v restorecon >/dev/null 2>&1; then
+		restorecon "$conf" 2>/dev/null || true
+	fi
+}
 
 case ${1:-} in
 on)
+	inspect_conf || exit 1
 	# A package made without the x86-64 driver has nothing in that folder
 	# for FEX's programs, and the rule would only take their own drivers
 	# from them: none is written, and ours from an earlier package goes.
-	if [ ! -e "$x86" ]; then
-		if [ -f "$conf" ] && [ "$(cat "$conf")" = "$rule" ]; then
+	if [ ! -f "$x86" ]; then
+		if [ "$state" = current ] || [ "$state" = legacy ]; then
 			rm -f "$conf"
 		fi
 		exit 0
 	fi
-	if [ ! -e "$conf" ]; then
-		mkdir -p "${conf%/*}"
-		printf '%s\n' "$rule" > "$conf"
-	elif [ "$(cat "$conf")" != "$rule" ]; then
-		echo "kosm-mesa: $conf is not ours and stays; for x86-64 programs on Kosmodrom add to its Config: \"Env\": \"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d\"" >&2
-	fi
+	case $state in
+	missing | legacy)
+		write_rule
+		;;
+	current)
+		;;
+	*)
+		echo "kosm-mesa: $conf is not ours and stays; for x86-64 programs on Kosmodrom add to its Config: \"Env\": \"VK_DRIVER_FILES=$icd_files\"" >&2
+		;;
+	esac
 	;;
 off)
-	if [ -f "$conf" ] && [ "$(cat "$conf")" = "$rule" ]; then
+	inspect_conf || exit 1
+	if [ "$state" = current ] || [ "$state" = legacy ]; then
 		rm -f "$conf"
 	fi
 	;;

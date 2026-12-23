@@ -292,7 +292,7 @@ struct kosm_pieces {
 struct pvg_kosm_region {
 	struct kref ref;		/* the table, mappings, the helper */
 	struct pvg_kosm_ctx *ctx;	/* holds a reference on ctx */
-	struct drm_gem_object *obj;	/* SURFACE: the buffer, held */
+	struct drm_gem_object *obj;	/* a buffer's region: the buffer, held */
 	struct page *pages;		/* GUEST */
 	dma_addr_t dma;
 	struct kosm_pieces pieces;	/* PAGES */

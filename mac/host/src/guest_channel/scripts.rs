@@ -113,6 +113,9 @@ do {
 "#
 );
 
+/// Sent through `report`, which every Windows helper has, so an installed one needs no update.
+pub const WIN_LOCK_SCRIPT: &str = include_str!("Get-GuesthouseLock.ps1");
+
 /// Sent to helper 1 through apply_lean. A separate SYSTEM task owns both swap and rollback.
 pub const WIN_HELPER_UPDATE_SCRIPT: &str = include_str!("Update-GuesthouseHelper.ps1");
 
@@ -474,10 +477,16 @@ function Active-DesktopDir {
             $out = @()
             foreach ($p in @('C:\Windows\Temp\guesthouse-driver.log', 'C:\ProgramData\Guesthouse\agent.log')) {
                 if (Test-Path $p) {
-                    $txt = (Get-Content -Raw -ErrorAction SilentlyContinue $p)
+                    # Get-Content's strings carry properties, which ConvertTo-Json writes out as an object.
+                    # A log that is still being written to is read all the same.
+                    $reader = $null
+                    $txt = try {
+                        $reader = New-Object IO.StreamReader ([IO.File]::Open($p, 'Open', 'Read', 'ReadWrite'))
+                        $reader.ReadToEnd()
+                    } catch { '' } finally { if ($reader) { $reader.Dispose() } }
                     if ($txt) {
                         if ($txt.Length -gt 65536) { $txt = $txt.Substring($txt.Length - 65536) }
-                        $out += @{ name = (Split-Path $p -Leaf); text = $txt }
+                        $out += @{ name = [string](Split-Path $p -Leaf); text = [string]$txt }
                     }
                 }
             }
@@ -727,6 +736,14 @@ mod tests {
     }
 
     #[test]
+    fn windows_logs_are_plain_strings_and_read_while_they_are_written() {
+        let logs = WIN_AGENT_SCRIPT.split("'logs' {").nth(1).unwrap().split("'report' {").next().unwrap();
+        assert!(logs.contains("[IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')"));
+        assert!(logs.contains("text = [string]$txt"));
+        assert!(!logs.contains("Get-Content -Raw"));
+    }
+
+    #[test]
     fn windows_agent_falls_back_to_kosm_stream_devices_and_handles_idle_eof() {
         assert!(WIN_AGENT_SCRIPT.contains(r"$kosmPortName = '\\.\KosmAgent'"));
         assert!(WIN_AGENT_SCRIPT.contains("[GhVioPort]::OpenAny(@($portName, $kosmPortName))"));
@@ -749,5 +766,18 @@ mod tests {
         assert!(read_line.contains("pending.Clear();"));
         assert!(read_line.contains("Thread.Sleep(100);"));
         assert!(!read_line.contains("virtio-serial port closed"));
+    }
+
+    #[test]
+    fn the_lock_script_asks_windows_for_the_sessions_and_changes_nothing() {
+        // Its answers are the ones `power` reads, and a session with nobody in it is not locked.
+        assert!(WIN_LOCK_SCRIPT.contains("{ 'guesthouse: locked' } else { 'guesthouse: not locked' }"));
+        assert!(WIN_LOCK_SCRIPT.contains("Marshal.ReadInt16(data, 86) != 0"));
+        assert!(WIN_LOCK_SCRIPT.contains("$flags -contains 0 -and $flags -notcontains 1"));
+        // LogonUI is there as well while Windows shows which program holds a shutdown up.
+        assert!(!WIN_LOCK_SCRIPT.contains("LogonUI"));
+        for word in ["shutdown", "Stop-", "Set-", "Remove-", "logoff"] {
+            assert!(!WIN_LOCK_SCRIPT.contains(word), "{word}");
+        }
     }
 }

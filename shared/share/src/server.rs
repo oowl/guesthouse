@@ -61,6 +61,13 @@ const CLOSE: [(&str, &str); 1] = [("Connection", "close")];
 
 /// Runs the stdin/stdout WebDAV server configured by `SHARE`, `SHARE_KEY`, and `SHARE_ACCESS`.
 pub fn run_stdio() -> ExitCode {
+    run_stdio_confined(|_, _| Ok(()))
+}
+
+/// The same, and calls `confine` with the folder and what the guest may do to it once everything the
+/// server needs is open, before it reads the guest's first byte. The guest is served nothing if that
+/// fails.
+pub fn run_stdio_confined(confine: impl FnOnce(&Path, Access) -> io::Result<()>) -> ExitCode {
     // Before the first word to it: QEMU's user network gives the command the guest's connection
     // as standard error too, where a message would land in the middle of an answer.
     if keep_errors_off_the_connection().is_err() {
@@ -86,6 +93,7 @@ pub fn run_stdio() -> ExitCode {
     // serve_inner flushes each response and Request::read flushes 100 Continue.
     let writer = io::BufWriter::with_capacity(TRANSFER_BUFFER, io::stdout().lock());
     match Share::new(folder.as_ref(), &key, access).and_then(|share| {
+        confine(folder.as_ref(), access)?;
         share
             .with_quarantine(quarantine)
             .with_drive_status(env::var_os("SHARE_DRIVE_STATUS").map(Into::into))

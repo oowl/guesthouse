@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-const OWNER_WRITES: u32 = 0o200;
+pub(crate) const OWNER_WRITES: u32 = 0o200;
 
 /// Copies `from` to `to`, in place of any copy made before, and lets this user write the new one.
 pub fn copy_writable(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {

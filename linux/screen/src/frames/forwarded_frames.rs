@@ -2,11 +2,12 @@
 
 use super::ring::file_size;
 use super::{FrameSource, SlotFrame};
+use guesthouse_app_core::own_socket::{self, Full};
 use guesthouse_app_core::vm_args::FRAMES_PREFIX;
 use guesthouse_frame_socket::{Colour, Descriptor, Format};
 use rustix::io::{pread, pwrite};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, ErrorKind, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
@@ -83,11 +84,9 @@ pub struct ForwardedFrames {
 
 impl ForwardedFrames {
     pub fn connect(run_folder: &Path) -> io::Result<Self> {
-        let shared = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(run_folder.join(format!("{FRAMES_PREFIX}.display")))?;
-        let socket = UnixStream::connect(run_folder.join(format!("{FRAMES_PREFIX}.sock")))?;
+        let shared = own_socket::open_file(&run_folder.join(format!("{FRAMES_PREFIX}.display")))?;
+        let socket = run_folder.join(format!("{FRAMES_PREFIX}.sock"));
+        let (socket, _) = own_socket::connect(&socket, Full::Wait)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
@@ -191,5 +190,33 @@ impl FrameSource for ForwardedFrames {
 
     fn alive(&self) -> bool {
         self.alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn frames_come_from_this_vm_s_own_socket_and_page() {
+        let folder = std::env::temp_dir().join(format!("gh-forwarded-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let at = |name: &str| folder.join(name);
+        let _theirs = UnixListener::bind(at("theirs.sock")).unwrap();
+        std::fs::write(at("theirs.display"), [0; 256]).unwrap();
+        let place = |ending: &str, linked: bool| {
+            let (from, to) = (at(&format!("theirs.{ending}")), at(&format!("{FRAMES_PREFIX}.{ending}")));
+            let _ = std::fs::remove_file(&to);
+            if linked { symlink(from, to).unwrap() } else { std::fs::hard_link(from, to).unwrap() }
+        };
+        for (page, socket) in [(true, false), (false, true), (false, false)] {
+            place("display", page);
+            place("sock", socket);
+            assert_eq!(ForwardedFrames::connect(&folder).is_ok(), !page && !socket, "{page} {socket}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

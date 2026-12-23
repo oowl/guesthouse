@@ -2279,15 +2279,15 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-account-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-answers-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-app"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-app-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-app-mac"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "flume",
  "guesthouse-basics",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-app-windows"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-control",
@@ -2398,14 +2398,14 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-backend"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-messages",
 ]
 
 [[package]]
 name = "guesthouse-backend-amd"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-messages",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-backend-intel"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-standin",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-backend-nvidia"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-nvidia",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-backend-standin"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-messages",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-basics"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-card-check"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-nvidia",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-carry-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2477,11 +2477,11 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-catalog-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-clipboard-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "png 0.18.1",
@@ -2492,14 +2492,14 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-clock-helper"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "guesthouse-control"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-basics",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-standin",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-daemon"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-amd",
@@ -2548,28 +2548,28 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-daemon-shell"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "guesthouse-download-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
 ]
 
 [[package]]
 name = "guesthouse-drive-layout"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "crc32fast",
 ]
 
 [[package]]
 name = "guesthouse-frame-socket"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-frames-core",
  "rustix",
@@ -2577,11 +2577,15 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-frames-core"
-version = "0.22.0"
+version = "0.24.0"
+
+[[package]]
+name = "guesthouse-gpu-worker-proto"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-guest"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "sha2",
@@ -2590,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-guest-app"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "futures",
  "gpui",
@@ -2604,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-guest-names-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "serde_json",
@@ -2612,15 +2616,16 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-guest-scripts"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-remote-view-core",
  "guesthouse-update-check",
+ "sha2",
 ]
 
 [[package]]
 name = "guesthouse-guest-share"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-p9",
  "windows-sys 0.61.2",
@@ -2628,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-hcs"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-vm-control-core",
  "serde",
@@ -2638,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-hcs-boot"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-hcs",
  "guesthouse-host-windows",
@@ -2647,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-helper-mac"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-jail",
  "libc",
@@ -2655,7 +2660,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-host-mac"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
@@ -2685,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-host-windows"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
@@ -2705,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-hvf-sys"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-jail",
  "libc",
@@ -2713,21 +2718,21 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-idle-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
 ]
 
 [[package]]
 name = "guesthouse-install-steps-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-serial-words-core",
 ]
 
 [[package]]
 name = "guesthouse-installer-windows"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -2742,11 +2747,11 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-iscsi-target"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-jail"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2754,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-kosm-bus-host"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-jail",
  "guesthouse-kosm-bus-proto",
@@ -2764,11 +2769,11 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-kosm-bus-proto"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-kosm-panel"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "fontdue",
  "gpui",
@@ -2784,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-mcp-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "base64",
  "guesthouse-basics",
@@ -2797,26 +2802,26 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-messages"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-nbd-server"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-nvapi-shim"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "guesthouse-p9"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-plugins-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "flate2",
  "guesthouse-basics",
@@ -2830,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-presenter"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-frames-core",
  "libc",
@@ -2838,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-pvg-host"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-daemon-shell",
@@ -2848,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-recipes-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-answers-core",
  "guesthouse-basics",
@@ -2860,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-relay"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-remote-view-core",
  "libc",
@@ -2871,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-remote-view-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "rcgen",
@@ -2882,7 +2887,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-replay"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-standin",
@@ -2894,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-report-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "regex",
@@ -2904,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-screen"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "ash",
  "calloop",
@@ -2932,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-screen-helper"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-frames-core",
  "windows-sys 0.61.2",
@@ -2940,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-screen-mac"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-host-mac",
@@ -2953,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-screen-windows"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-frames-core",
@@ -2966,18 +2971,18 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-sensors"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "guesthouse-serial-words-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-service"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-catalog-core",
@@ -2998,11 +3003,11 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-settings-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-share-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "jiff 1.1.1",
@@ -3012,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-snapshot-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "serde",
@@ -3021,11 +3026,11 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-start-checks-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-state-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3033,11 +3038,11 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-transport"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-ui"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "ashpd 0.13.13",
  "flume",
@@ -3059,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-update-check"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "ring",
@@ -3069,24 +3074,44 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-vdec-mac"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-helper-mac",
+ "guesthouse-kosm-bus-host",
+ "guesthouse-kosm-bus-proto",
  "libc",
 ]
 
 [[package]]
+name = "guesthouse-virgl-worker"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-frame-socket",
+ "guesthouse-gpu-worker-proto",
+ "guesthouse-jail",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "guesthouse-vm-control-core"
-version = "0.22.0"
+version = "0.24.0"
 
 [[package]]
 name = "guesthouse-vmm"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
+ "guesthouse-frame-socket",
+ "guesthouse-gpu-worker-proto",
  "guesthouse-hvf-sys",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
+ "guesthouse-nbd-server",
+ "guesthouse-transport",
+ "io-uring",
+ "kvm-bindings",
+ "kvm-ioctls",
  "libc",
  "serde",
  "serde_json",
@@ -3096,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "guesthouse-window-cells-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
  "serde",
@@ -3524,6 +3549,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "is-docker"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3749,6 +3785,27 @@ dependencies = [
  "euclid",
  "polycool",
  "smallvec",
+]
+
+[[package]]
+name = "kvm-bindings"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3819cba3d5b448587dbed4b186fb61b0a8d02c5eb88846c9463aa514afe61a8"
+dependencies = [
+ "vmm-sys-util",
+]
+
+[[package]]
+name = "kvm-ioctls"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7a59b7ac62625a405112180b56a99acb4498e1d18f5a7c0cd0916c79a076b0a"
+dependencies = [
+ "bitflags 2.13.2",
+ "kvm-bindings",
+ "libc",
+ "vmm-sys-util",
 ]
 
 [[package]]
@@ -6516,6 +6573,16 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vmm-sys-util"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "506c62fdf617a5176827c2f9afbcf1be155b03a9b4bf9617a60dbc07e3a1642f"
+dependencies = [
+ "bitflags 1.3.2",
+ "libc",
+]
 
 [[package]]
 name = "vswhom"

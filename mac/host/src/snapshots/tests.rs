@@ -192,7 +192,7 @@ fn deleting_removes_the_snapshot_and_its_files_and_is_allowed_while_running() {
 fn start_and_stopped_snapshot_exclude_each_other_until_the_pid_is_visible() {
     let scratch = Scratch::new();
     let machine = scratch.machine();
-    let starting = lock_stopped(&scratch.machines, &machine).unwrap();
+    let starting = lock_stopped(&scratch.machines, &machine, &asked_for).unwrap();
     // Another client reads the settings afresh, as guesthouse-vm does.
     let other = std::thread::scope(|scope| scope.spawn(|| scratch.take("During startup", 1)).join().unwrap());
     assert!(other.unwrap_err().contains("starting, stopping or taking a snapshot"));
@@ -201,10 +201,10 @@ fn start_and_stopped_snapshot_exclude_each_other_until_the_pid_is_visible() {
     drop(starting);
     assert_eq!(scratch.take("After startup", 2), Err("Shut Windows 11 down first.".into()));
     fs::remove_file(store::run_folder(&scratch.machines, "win").join(PID_FILE)).unwrap();
-    let copying = lock_stopped(&scratch.machines, &machine).unwrap();
-    assert!(lock_stopped(&scratch.machines, &machine).is_err());
+    let copying = lock_stopped(&scratch.machines, &machine, &asked_for).unwrap();
+    assert!(lock_stopped(&scratch.machines, &machine, &asked_for).is_err());
     let independent = Scratch::new();
-    assert!(lock_stopped(&independent.machines, &independent.machine()).is_ok());
+    assert!(lock_stopped(&independent.machines, &independent.machine(), &asked_for).is_ok());
     drop(copying);
     assert!(scratch.take("After exit", 3).is_ok());
 }
@@ -259,7 +259,7 @@ fn a_going_back_cut_short_after_the_mark_is_finished_before_a_start() {
     fs::copy(kept.join(FIRMWARE_VARS), scratch.vars()).unwrap();
     write_index(&scratch.snapshots(), &Index { going_back: Some(id), ..scratch.index() }).unwrap();
 
-    finish_going_back(&scratch.machine()).unwrap();
+    finish_going_back(&scratch.machine(), &asked_for).unwrap();
     assert!(scratch.disk_holds(0x11) && scratch.vars_say() == "first");
     assert!(!with_suffix(&scratch.disk(), GOING_BACK_SUFFIX).exists());
     assert_eq!(scratch.index().going_back, None);
@@ -273,7 +273,7 @@ fn a_going_back_cut_short_before_the_mark_leaves_the_machine_as_it_was() {
     for file in [scratch.disk(), scratch.vars()] {
         fs::write(with_suffix(&file, GOING_BACK_SUFFIX), "half made").unwrap();
     }
-    finish_going_back(&scratch.machine()).unwrap();
+    finish_going_back(&scratch.machine(), &asked_for).unwrap();
     assert!(scratch.disk_holds(0x22) && scratch.vars_say() == "first");
     for file in [scratch.disk(), scratch.vars()] {
         assert!(!with_suffix(&file, GOING_BACK_SUFFIX).exists());
@@ -283,7 +283,7 @@ fn a_going_back_cut_short_before_the_mark_leaves_the_machine_as_it_was() {
 #[test]
 fn a_machine_with_no_snapshots_starts_without_a_snapshots_folder_being_made() {
     let scratch = Scratch::new();
-    finish_going_back(&scratch.machine()).unwrap();
+    finish_going_back(&scratch.machine(), &asked_for).unwrap();
     assert!(!scratch.snapshots().exists());
 }
 
@@ -615,7 +615,7 @@ fn a_disk_detached_since_is_not_put_back_and_one_shared_with_another_machine_is_
     let mut index = read_index(&scratch.snapshots()).unwrap();
     index.going_back = Some(id);
     write_index(&scratch.snapshots(), &index).unwrap();
-    finish_going_back(&store::find(&scratch.machines, "win").unwrap()).unwrap();
+    finish_going_back(&store::find(&scratch.machines, "win").unwrap(), &asked_for).unwrap();
     assert!(scratch.extra_holds("extra.img", 0x33));
     assert_eq!(fs::read(&back).unwrap(), b"staged");
     let id = scratch.take("Shared", 2).unwrap();
@@ -638,7 +638,7 @@ fn a_going_back_cut_short_while_the_vtpm_folders_were_swapped_is_finished() {
     fs::rename(scratch.tpm(), with_suffix(&scratch.tpm(), OLD_SUFFIX)).unwrap();
     write_index(&scratch.snapshots(), &Index { going_back: Some(id), ..scratch.index() }).unwrap();
 
-    finish_going_back(&scratch.machine()).unwrap();
+    finish_going_back(&scratch.machine(), &asked_for).unwrap();
     assert_eq!(scratch.tpm_state(), "then");
     assert!(!back.exists() && !with_suffix(&scratch.tpm(), OLD_SUFFIX).exists());
     assert_eq!(scratch.index().going_back, None);

@@ -102,6 +102,9 @@ jobs:
       - name: Test
         run: |
           chown -R tester:tester "$GITHUB_WORKSPACE" /home/tester
-          runuser -u tester -- env HOME=/home/tester cargo test --locked --workspace
+          runuser -u tester -- env HOME=/home/tester cargo test --locked --workspace --exclude guesthouse-host-mac
+      # By itself, as its guesthouse-share would take the place of the Linux host's, which has tests.
+      - name: Test the Mac host's part on Linux
+        run: runuser -u tester -- env HOME=/home/tester cargo test --locked -p guesthouse-host-mac
       - name: Test the Windows live RAM preview on Linux
         run: runuser -u tester -- env HOME=/home/tester cargo test --locked -p guesthouse-app-core --features live-ram-preview --lib

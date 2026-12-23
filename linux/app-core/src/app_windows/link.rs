@@ -1,17 +1,19 @@
 //! The connection to one machine's helper, kept by a thread of its own so that nothing waits for it.
-//! The worker thread connects, completes mutual key authentication, waits
-//! for `hello`, passes on what the helper says, sends
-//! requests and matches their answers, and when the connection goes it connects again. A forward
+//! It connects, shows the helper that it has the key and sees that the helper has it too, and takes the
+//! helper's `hello`. From then on it carries requests one way and answers and news the other, and a
+//! connection that ends is made again. A forward
 //! through QEMU accepts a connection whether or not anything listens behind it, so "nothing is
 //! listening" and "wrong key" both close without replying. Either
 //! way the helper is started through the agent, no more often than [`Timing::start_cooldown`].
 //!
 //! [`super::Client`] is the end that the rest of the program holds. This is the thread behind it.
 
-use super::message::{Answer, parse_guest_line};
-use super::message::{GuestMessage, LineProblem, MOST_APPS_LINE_BYTES, MOST_LINE_BYTES, Request, SIDE_WORD};
+use super::message::{
+    Answer, GuestMessage, LineProblem, MOST_APPS_LINE_BYTES, MOST_LINE_BYTES, Request, SIDE_WORD,
+    parse_guest_line,
+};
 use crate::guest_end::GuestEnd;
-use crate::helper_key::{HelperKey, prove};
+use crate::helper_key::{self, HelperKey};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpStream};
@@ -110,12 +112,35 @@ impl Default for LinkSettings {
 pub struct LinkConfig {
     /// On this PC, where the machine's forward is.
     pub end: GuestEnd,
-    /// Per-start helper key, re-read on each reconnect.
+    /// Where the key of the helper's last start is kept. Every try reads it again, as each start of the
+    /// helper gives it a new one.
     pub key: HelperKey,
     /// A side connection, which does not take the helper's driving connection from the viewer.
     pub side: bool,
     pub starter: Option<Arc<dyn HelperStarter>>,
     pub timing: Timing,
+}
+
+impl LinkConfig {
+    /// A connection on which both ends have shown each other the key. Or why there is none, which is the
+    /// same few words whether the helper is gone or has another key.
+    fn open(&self) -> Result<TcpStream, String> {
+        // With no key kept there is nothing to show, and no helper to expect either.
+        let key = self.key.read().ok_or("it has no key, as nothing has started it yet")?;
+        let mut stream = self.end.connect(self.timing.connect).map_err(|error| error.to_string())?;
+        self.introduce(&mut stream, &key).map_err(|error| error.to_string())?;
+        Ok(stream)
+    }
+
+    /// The helper gets as long for its part of the proof as it later has for its `hello`. Reads wait
+    /// for ever after that: a helper with nothing new to say is quiet.
+    fn introduce(&self, stream: &mut TcpStream, key: &str) -> io::Result<()> {
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(self.timing.write))?;
+        stream.set_read_timeout(Some(self.timing.hello))?;
+        helper_key::prove(stream, key, if self.side { Some(SIDE_WORD) } else { None })?;
+        stream.set_read_timeout(None)
+    }
 }
 
 /// What the thread tells the client.
@@ -410,24 +435,9 @@ impl Link {
     }
 
     fn connect(&mut self) {
-        let timing = self.config.timing;
-        let Some(key) = self.config.key.read() else { return self.lost("no start of it gave it a key") };
-        let side = self.config.side.then_some(SIDE_WORD);
-        let opened = self.config.end.connect(timing.connect).and_then(|mut stream| {
-            stream.set_write_timeout(Some(timing.write))?;
-            stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(timing.hello))?;
-            prove(&mut stream, &key, side)?;
-            stream.set_read_timeout(None)?;
-            Ok(stream)
-        });
-        let stream = match opened {
+        let stream = match self.config.open() {
             Ok(stream) => stream,
-            Err(error) => {
-                let why = format!("{error}");
-                self.lost(&why);
-                return;
-            }
+            Err(why) => return self.lost(&why),
         };
         self.next_id += 1;
         let limit = Arc::new(AtomicUsize::new(MOST_LINE_BYTES));
@@ -440,7 +450,7 @@ impl Link {
             stream,
             limit,
             said_hello: false,
-            hello_by: Instant::now() + timing.hello,
+            hello_by: Instant::now() + self.config.timing.hello,
         });
     }
 

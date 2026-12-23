@@ -20,7 +20,8 @@
 //! ask, so `stop` and `cont` reach QEMU in the order they were asked. QMP takes one client per
 //! socket, so each is one short conversation (`control`), as every other use of it.
 
-use super::{Agent, Status, lock};
+use super::shutdown::By;
+use super::{Agent, POLL, Status, lock};
 use crate::control;
 use crate::state::{self, Event};
 use crate::{process, vmm};
@@ -62,16 +63,13 @@ impl Agent {
     /// Apply an automatic pause or shutdown only to the same running guest.
     /// Unlike a sleep hold, closing has no paired wake. Continue stays available
     /// across app and agent restarts. A concurrent quit and viewer close act once.
+    /// A machine that is to be shut down does not come back after this by a restart
+    /// under way either, of its guest or the user's.
     pub(super) fn close_machine(&self, id: &str, shutdown_by_default: bool) -> Result<(), String> {
         use crate::store::{self, OnClose};
-        let expected = {
-            let slots = lock(&self.shared.slots);
-            let Some(slot) = slots.get(id) else { return Ok(()) };
-            if slot.status() != Status::Running || slot.install.is_running() || slot.resume_pending {
-                return Ok(());
-            }
-            slot.ticket
-        };
+        if !lock(&self.shared.slots).contains_key(id) {
+            return Ok(());
+        }
         let event = match store::find(&self.shared.config.machines, id)?.on_close {
             OnClose::Default if shutdown_by_default => Event::ShutDown,
             OnClose::Default | OnClose::Keep => return Ok(()),
@@ -79,15 +77,55 @@ impl Agent {
             OnClose::Shutdown => Event::ShutDown,
         };
         let shutdown = event == Event::ShutDown;
-        if let Some(ticket) = self.change(id, event, Some(expected))? {
-            if shutdown {
-                self.begin_power_off(id, ticket, false);
-            } else {
-                let (agent, id) = (self.clone(), id.to_owned());
-                thread::spawn(move || agent.tell(&id, ticket, "stop"));
+        loop {
+            let expected = {
+                let mut slots = lock(&self.shared.slots);
+                let Some(slot) = slots.get_mut(id).filter(|slot| !slot.install.is_running()) else {
+                    return Ok(());
+                };
+                match slot.status() {
+                    Status::Running if !slot.resume_pending => slot.ticket,
+                    Status::Starting if shutdown && slot.pid.as_ref().is_some_and(process::is_running) => {
+                        drop(slots);
+                        self.close_once_up(id, shutdown_by_default);
+                        return Ok(());
+                    }
+                    Status::Starting if shutdown => break,
+                    Status::ShuttingDown { .. } if shutdown => {
+                        slot.again = None;
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                }
+            };
+            if let Some(ticket) = self.change(id, event.clone(), Some(expected))? {
+                if shutdown {
+                    self.begin_power_off(id, ticket, false, By::Button);
+                } else {
+                    let (agent, id) = (self.clone(), id.to_owned());
+                    thread::spawn(move || agent.tell(&id, ticket, "stop"));
+                }
+                return Ok(());
             }
+            // Something came in between, as a restart of the guest: look again.
         }
+        // There is no VMM yet that could be asked. Refused only if the start has failed since.
+        let _ = self.force_off(id);
         Ok(())
+    }
+
+    /// Closes a machine whose VMM runs but does not answer yet, as soon as it does: its guest may be
+    /// up already, and is asked like any other. Nothing if the start fails.
+    fn close_once_up(&self, id: &str, shutdown_by_default: bool) {
+        let (agent, id) = (self.clone(), id.to_owned());
+        thread::spawn(move || {
+            while lock(&agent.shared.slots).get(&id).is_some_and(|slot| slot.status() == Status::Starting) {
+                thread::sleep(POLL);
+            }
+            if let Err(why) = agent.close_machine(&id, shutdown_by_default) {
+                eprintln!("guesthouse-agent: {id}: close: {why}");
+            }
+        });
     }
 
     /// Applies a pause, continue or automatic shutdown and returns its ticket.
@@ -171,10 +209,15 @@ impl Agent {
         if !self.is_latest(id, ticket) {
             return false;
         }
-        if needs_cont && let Err(error) = self.continue_guest(id) {
-            eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
-            self.stall(id, ticket);
-            return false;
+        if needs_cont {
+            if let Err(error) = self.continue_guest(id) {
+                eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
+                self.stall(id, ticket);
+                return false;
+            }
+            if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.ticket == ticket) {
+                slot.resume_pending = false;
+            }
         }
         self.is_latest(id, ticket)
     }
@@ -441,6 +484,16 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_shutdown_is_not_tried_again_on_the_next_run() {
+        let (_dir, agent, heard) = agent_with(Status::Running, "powerdown");
+        assert_eq!(ask(&agent, "shutdown")["ok"], true);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+        // It went after all, and the user's restart has started it again meanwhile.
+        lock(&agent.shared.slots).get_mut("m").unwrap().ticket += 1;
+        assert!(heard.recv_timeout(AGAIN_AFTER * 3).is_err());
+    }
+
+    #[test]
     fn when_qemu_will_not_go_on_the_machine_stays_paused() {
         let (_dir, agent, heard) = agent_with(Status::Paused, "cont");
         assert_eq!(ask(&agent, "continue")["ok"], true);
@@ -457,6 +510,18 @@ pub(super) mod tests {
         assert_eq!(state(&agent), "stopping");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+    }
+
+    #[test]
+    fn a_held_guest_that_would_not_go_on_is_continued_by_the_next_shutdown() {
+        let (_dir, agent, heard) = agent_with(Status::Paused, "cont");
+        for _ in 0..2 {
+            assert_eq!(ask(&agent, "shutdown")["ok"], true);
+            for _ in 0..TRIES {
+                assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+            }
+            wait_for_state(&agent, "stopping_stalled");
+        }
     }
 
     #[test]

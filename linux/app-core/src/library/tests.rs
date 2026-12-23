@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::machine::load;
+use crate::made_for_native::is_made_for_native;
 use crate::monitor::stand_in::RecordingMonitor;
 use crate::processes::stand_in::fake_process;
 use crate::remote_access::read_access;
@@ -456,6 +457,37 @@ fn a_machine_whose_other_drive_is_gone_can_be_forgotten_whole() {
 }
 
 #[test]
+fn a_machine_whose_other_drive_is_gone_keeps_its_folder_while_a_vm_has_a_raw_disk_in_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let other = scratch.path("other-drive");
+    fs::create_dir_all(&other).unwrap();
+    let elsewhere = NewMachine { disk_place: other.display().to_string(), ..plain(&scratch, "Far", None) };
+    let made = create(&context, &elsewhere).unwrap();
+    let folder = made.folder(&context);
+    let extra = folder.join("data.raw");
+    fs::write(&extra, vec![0x33; 1 << 16]).unwrap();
+    let made = Machine {
+        disk: other.join("far/disk.raw").display().to_string(),
+        extra_disks: vec![crate::machine::ExtraDisk::attached(extra.display().to_string())],
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..made
+    };
+    made.save(&context).unwrap();
+    fs::remove_dir_all(&other).unwrap();
+    let before = sorted_names(&folder);
+    let vm = crate::disk_image::hold::tests::RawDiskUser::of(&extra);
+    assert_eq!(remove_entry(&context, &made).unwrap_err().0, crate::duplicate::DISK_IN_USE);
+    assert_eq!(sorted_names(&folder), before);
+    drop(vm);
+    assert!(will_stay_text(&context, &made, false).contains("data.raw"));
+    remove_entry(&context, &made).unwrap();
+    assert!(fs::read(&extra).unwrap() == [0x33; 1 << 16], "it stays, as was said");
+    assert!(left_behind(&context, &made).unwrap().contains("data.raw"));
+    assert!(!folder.join("machine.json").exists());
+}
+
+#[test]
 fn a_disk_place_that_is_taken_or_no_folder_is_refused() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -600,4 +632,105 @@ fn only_windows_is_made_lean_and_the_machine_keeps_the_choice() {
     let usual =
         create_with(&context, &NewMachine { name: "Win2".into(), ..new }, &Extras::default()).unwrap();
     assert!(!usual.folder(&context).join(crate::lean::LEAN_FILE).exists());
+}
+
+/// Its setup needs QEMU, and so does the first start after it.
+#[test]
+fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.install_room = Some(0);
+    fs::create_dir_all(crate::settings::driver_folder(&context)).unwrap();
+    let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine {
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        ..plain(&scratch, "Win", None)
+    };
+    let refused = create_with(&context, &new, &extras).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    crate::testing::with_native_backend(&scratch, &context);
+    let made = create_with(&context, &new, &extras).unwrap();
+    assert_eq!(load(&context, "win").unwrap(), made);
+    assert!(is_made_for_native(&context, &made) && made.disk.ends_with("/disk.qcow2"));
+    assert_eq!(made.vmm_backend, VmmBackend::Qemu);
+    crate::native_limits::check_install(&context, &made).unwrap();
+    let new = NewMachine { name: "Usual".into(), ..new };
+    let usual = create_with(&context, &new, &Extras::default()).unwrap();
+    assert!(!is_made_for_native(&context, &usual));
+    let more = |name: &String| !usual.folder(&context).join(name).exists();
+    let of_its_own: Vec<_> = sorted_names(&made.folder(&context)).into_iter().filter(more).collect();
+    assert_eq!(of_its_own, ["made-for-native", "virtio-disk-refused"], "the choice, and its disk's place");
+}
+
+#[test]
+fn ubuntu_is_not_made_on_the_native_backend() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.pci_devices = scratch.path("pci");
+    crate::testing::with_native_backend(&scratch, &context);
+    scratch.write("firmware/code.fd", "firmware");
+    let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = |name: &str| NewMachine { kind: Kind::Linux, ..plain(&scratch, name, None) };
+    let expected = crate::native_limits::NO_UBUNTU.to_owned();
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected.clone()));
+    assert_eq!(create_with(&context, &new("Before"), &extras).unwrap_err().0, expected);
+    let card = "0000:01:00.0";
+    crate::setup::cards::stand_in::fake_pci(&scratch, card, 0x2B85, "0x10de", "0x030000");
+    crate::linux::card::stand_in::fake_listed_card(&scratch, card, 0, 128);
+    assert_eq!(create_with(&context, &new("After"), &extras).unwrap_err().0, expected);
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected));
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    create_with(&context, &new("After"), &Extras::default()).unwrap();
+}
+
+/// What the native backend takes: a raw disk that is all holes, and raw firmware settings whatever the
+/// distribution's are.
+#[test]
+fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine { windows_disc: true, ..plain(&scratch, "Raw", None) };
+    let refused = create_with(&context, &new, &extras).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    crate::testing::with_native_backend(&scratch, &context);
+    let ubuntu = NewMachine { kind: Kind::Linux, windows_disc: false, ..new.clone() };
+    let refused = create_with(&context, &ubuntu, &extras).unwrap_err().0;
+    assert_eq!(refused, crate::native_limits::NO_UBUNTU);
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    let raw = scratch.write("firmware/keys.fd", vec![7; 1 << 16]);
+    let template = scratch.path("firmware/keys.qcow2");
+    let made = std::process::Command::new("qemu-img")
+        .args(["convert", "-f", "raw", "-O", "qcow2"])
+        .args([&raw, &template])
+        .status();
+    assert!(made.unwrap().success());
+    fs::set_permissions(&template, fs::Permissions::from_mode(0o444)).unwrap();
+    context.paths.firmware.vars_secure = template;
+    let machine = create_with(&context, &new, &extras).unwrap();
+    assert_eq!(load(&context, "raw").unwrap(), machine);
+    assert_eq!(machine.vmm_backend, VmmBackend::Native);
+    assert!(machine.disk.ends_with("/raw/disk.raw") && machine.owns_files(&context));
+    assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 2 << 30);
+    assert_eq!(fs::metadata(&machine.disk).unwrap().blocks(), 0);
+    assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
+    fs::write(&machine.vars, "the guest's own").unwrap();
+    // Made anew, as an install does, in one step and not while a VM has it.
+    fs::write(&machine.disk, "all the user has").unwrap();
+    let vm = crate::disk_image::hold::tests::RawDiskUser::of(Path::new(&machine.disk));
+    assert_eq!(make_disk(&context, &machine, 1).unwrap_err().0, DISK_IN_USE);
+    assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
+    assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
+    drop(vm);
+    make_disk(&context, &machine, 1).unwrap();
+    assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 1 << 30);
+    assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
+    let left = sorted_names(&machine.folder(&context));
+    assert_eq!(left, ["disk.raw", "machine.json", "vars.fd"]);
 }

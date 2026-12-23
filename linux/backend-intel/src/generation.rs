@@ -241,6 +241,11 @@ pub const XE_HPG: Generation = Generation {
     ],
 };
 
+/// DG2 predates GMD_ID, so xe can report a zero graphics IP for it.
+pub(crate) fn is_dg2(device: u16) -> bool {
+    XE_HPG.devices.contains(&device)
+}
+
 const KNOWN: [Generation; 6] = [XE2_LPG, XE2_HPG, XE3_LPG, XE_LPG_METEOR_LAKE, XE_LPG_ARROW_LAKE, XE_HPG];
 
 /// Every generation this build has a profile for.

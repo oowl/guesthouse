@@ -7,17 +7,19 @@ use super::helper_proto::{
     ASUP_HELLO_FDS, ASUP_MSG_BYTES, ASUP_REQ_HELLO, ASUP_REQ_MIXER_GET, ASUP_REQ_MIXER_SET, ASUP_REQ_RESET,
     ASUP_REQ_VM_STATE, AsupRepMsg, AsupReqMsg, RecvMsgOutcome, SendMsgOutcome, recv_msg_with_fds,
     reject_symlink_socket_path, resolve_socket_bind_path, send_msg_with_fds, set_sock_nosigpipe,
-    validate_pipe_fd, validate_pshm_fd,
+    validate_pshm_fd,
 };
 use super::manager::{
-    AudioKqueue, BackendPreference, ManagerRuntime, SILENCE_TIMEOUT_NS, TAG_DB_CAPTURE, TAG_DB_PLAYBACK,
-    TAG_MIC_CLIENT, TAG_MIC_LISTENER, TAG_PB_IRQ, TAG_STOP, handle_mic_client_event,
-    handle_mic_listener_event,
+    BackendPreference, ManagerRuntime, SILENCE_TIMEOUT_NS, TAG_DB_CAPTURE, TAG_DB_PLAYBACK, TAG_MIC_CLIENT,
+    TAG_MIC_LISTENER, TAG_PB_IRQ, TAG_STOP, handle_mic_client_event, handle_mic_listener_event,
 };
 use super::mic::MicIngest;
 use super::render::{AudioShm, MappedAudioShm, MonotonicClock, PlaybackRenderState, clamp_audio_rate};
+use crate::os_fd::{validate_doorbell_fd, validate_pipe_fd};
+use crate::os_poll::Poller;
 use crate::shm::{
-    PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe, write_wake_byte,
+    PipePair, UnixStreamListener, drain_doorbell_fd, set_cloexec, set_nonblock, set_nosigpipe,
+    write_wake_byte,
 };
 use crate::{HostCallbacks, RaiseMsixHandler};
 use guesthouse_kosm_bus_proto::{
@@ -75,7 +77,7 @@ impl AudioHelperStop {
 /// 3. `bound.run()?;`
 pub struct BoundAudioHelper {
     cfg: AudioHelperConfig,
-    kq: AudioKqueue,
+    kq: Poller,
     listener: UnixStreamListener,
     mic_ingest: Option<MicIngest>,
     stop_pipe: Arc<PipePair>,
@@ -210,7 +212,7 @@ impl AudioHelperServer {
         };
 
         let stop_pipe = Arc::new(PipePair::new()?);
-        let kq = AudioKqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(listener.as_raw_fd(), TAG_HELPER_LISTENER)?;
         if let Some(ref mic) = mic_ingest {
@@ -227,7 +229,7 @@ impl AudioHelperServer {
             mic_connected: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
             fatal_ctrunc: Arc::new(AtomicBool::new(false)),
-            backend_pref: BackendPreference::CoreAudioWithFallback,
+            backend_pref: BackendPreference::default(),
             silence_timeout_ns: SILENCE_TIMEOUT_NS,
         })
     }
@@ -324,7 +326,7 @@ impl ClientSession {
 
 struct HelperLoop {
     cfg: AudioHelperConfig,
-    kq: AudioKqueue,
+    kq: Poller,
     listener: UnixStreamListener,
     mic_ingest: Option<MicIngest>,
     stop_pipe: Arc<PipePair>,
@@ -356,8 +358,7 @@ impl HelperLoop {
     }
 
     fn run(mut self) {
-        // SAFETY: `libc::kevent` is a plain C struct safe to zero-initialize.
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 16];
+        let mut events = [crate::os_poll::Event::default(); 16];
 
         loop {
             let timeout =
@@ -373,7 +374,7 @@ impl HelperLoop {
             let mut db_eof = false;
 
             for ev in &events[..n] {
-                match ev.udata as usize {
+                match ev.tag {
                     TAG_STOP => {
                         self.stop_pipe.drain();
                         should_stop = true;
@@ -416,7 +417,7 @@ impl HelperLoop {
                         if let Some(active) = self.client.as_ref().and_then(|c| c.active.as_ref())
                             && active.pb_db_rd.as_raw_fd() as libc::uintptr_t == ev.ident
                         {
-                            let (_, eof) = drain_pipe_fd(active.pb_db_rd.as_raw_fd());
+                            let (_, eof) = drain_doorbell_fd(active.pb_db_rd.as_raw_fd());
                             if eof {
                                 db_eof = true;
                             } else {
@@ -428,7 +429,7 @@ impl HelperLoop {
                         if let Some(active) = self.client.as_ref().and_then(|c| c.active.as_ref())
                             && active.cap_db_rd.as_raw_fd() as libc::uintptr_t == ev.ident
                         {
-                            let (_, eof) = drain_pipe_fd(active.cap_db_rd.as_raw_fd());
+                            let (_, eof) = drain_doorbell_fd(active.cap_db_rd.as_raw_fd());
                             if eof {
                                 db_eof = true;
                             } else {
@@ -596,8 +597,8 @@ impl HelperLoop {
         let irq_wr = iter.next().expect("irq_wr");
 
         if validate_pshm_fd(shm_fd.as_raw_fd(), KOSM_BUS_BAR4_AUDIO_SIZE).is_err()
-            || validate_pipe_fd(pb_db_rd.as_raw_fd(), false).is_err()
-            || validate_pipe_fd(cap_db_rd.as_raw_fd(), false).is_err()
+            || validate_doorbell_fd(pb_db_rd.as_raw_fd()).is_err()
+            || validate_doorbell_fd(cap_db_rd.as_raw_fd()).is_err()
             || validate_pipe_fd(irq_wr.as_raw_fd(), true).is_err()
         {
             self.send_immediate_error(libc::EINVAL);

@@ -13,8 +13,9 @@ use super::helper_proto::{
     RecvMsgOutcome, SendMsgOutcome, poll_fd, recv_msg_with_fds_client, reject_symlink_socket_path,
     send_msg_with_fds, set_sock_nosigpipe,
 };
-use super::manager::AudioKqueue;
-use crate::shm::{PipePair, set_cloexec, set_nonblock, verify_peer_uid, write_wake_byte};
+use crate::os_poll::Poller;
+use crate::shm::{PipePair, kick_doorbell_fd, set_cloexec, set_nonblock, verify_peer_uid};
+use crate::worker::ServiceWorker;
 use crate::{AudioConfig, HostCallbacks};
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_NUM_QUEUES, KOSM_BUS_MSIX_AUDIO_CAPTURE, KOSM_BUS_MSIX_AUDIO_PLAYBACK,
@@ -24,7 +25,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,10 +70,9 @@ impl RpcConn {
 
 /// VMM-side handle to an out-of-process [`super::helper::AudioHelperServer`].
 pub(super) struct AudioHelperClient {
+    irq_worker: ServiceWorker,
     doorbell_wrs: [OwnedFd; KOSM_AUDIO_NUM_QUEUES as usize],
     rpc: Mutex<RpcConn>,
-    stop_pipe: Arc<PipePair>,
-    irq_worker: Option<JoinHandle<()>>,
 }
 
 impl AudioHelperClient {
@@ -135,8 +134,8 @@ impl AudioHelperClient {
         let my_uid = unsafe { libc::geteuid() };
         verify_peer_uid(sock.as_raw_fd(), my_uid)?;
 
-        let (pb_db_rd, pb_db_wr) = PipePair::new()?.into_fds();
-        let (cap_db_rd, cap_db_wr) = PipePair::new()?.into_fds();
+        let (pb_db_rd, pb_db_wr) = crate::shm::doorbell_fds()?;
+        let (cap_db_rd, cap_db_wr) = crate::shm::doorbell_fds()?;
         let (irq_rd, irq_wr) = PipePair::new()?.into_fds();
         let stop_pipe = Arc::new(PipePair::new()?);
 
@@ -169,14 +168,14 @@ impl AudioHelperClient {
 
         set_nonblock(sock.as_raw_fd())?;
 
-        let kq = AudioKqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_IRQ_STOP)?;
         kq.add_read(irq_rd.as_raw_fd(), TAG_IRQ_PIPE)?;
 
         let w_stop = Arc::clone(&stop_pipe);
-        let irq_worker = thread::Builder::new()
-            .name("kosm-audio-irq".to_owned())
-            .spawn(move || audio_irq_loop(kq, w_stop, irq_rd, callbacks))?;
+        let irq_worker = ServiceWorker::new("kosm-audio-irq", stop_pipe, move || {
+            audio_irq_loop(kq, w_stop, irq_rd, callbacks);
+        });
 
         Ok(Self {
             doorbell_wrs: [pb_db_wr, cap_db_wr],
@@ -186,9 +185,12 @@ impl AudioHelperClient {
                 cached_muted: cfg.initial_muted,
                 disconnected: false,
             }),
-            stop_pipe,
-            irq_worker: Some(irq_worker),
+            irq_worker,
         })
+    }
+
+    pub(super) fn start_workers(&self) -> io::Result<()> {
+        self.irq_worker.start()
     }
 
     #[inline]
@@ -199,7 +201,7 @@ impl AudioHelperClient {
     #[inline]
     pub(super) fn kick_doorbell(&self, queue_id: u32) {
         if let Some(fd) = self.doorbell_wrs.get(queue_id as usize) {
-            write_wake_byte(fd.as_raw_fd(), 1);
+            kick_doorbell_fd(fd.as_raw_fd());
         }
     }
 
@@ -231,15 +233,6 @@ impl AudioHelperClient {
     pub(super) fn reset(&self) {
         let mut conn = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
         let _ = conn.roundtrip(AsupReqMsg::reset());
-    }
-}
-
-impl Drop for AudioHelperClient {
-    fn drop(&mut self) {
-        self.stop_pipe.kick();
-        if let Some(handle) = self.irq_worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -301,9 +294,8 @@ fn recv_exact_reply(sock_fd: RawFd, deadline: Instant) -> io::Result<AsupRepMsg>
     Ok(rep)
 }
 
-fn audio_irq_loop(kq: AudioKqueue, stop_pipe: Arc<PipePair>, irq_rd: OwnedFd, callbacks: Arc<HostCallbacks>) {
-    // SAFETY: `libc::kevent` is a plain C struct safe to zero-initialize.
-    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
+fn audio_irq_loop(kq: Poller, stop_pipe: Arc<PipePair>, irq_rd: OwnedFd, callbacks: Arc<HostCallbacks>) {
+    let mut events = [crate::os_poll::Event::default(); 4];
     let mut buf = [0u8; 64];
 
     while let Ok(n) = kq.wait(&mut events, None) {
@@ -311,7 +303,7 @@ fn audio_irq_loop(kq: AudioKqueue, stop_pipe: Arc<PipePair>, irq_rd: OwnedFd, ca
         let mut saw_irq = false;
 
         for ev in &events[..n] {
-            match ev.udata as usize {
+            match ev.tag {
                 TAG_IRQ_STOP => {
                     stop_pipe.drain();
                     should_stop = true;
@@ -377,20 +369,20 @@ mod tests {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ctrl.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as libc::socklen_t;
+        msg.msg_controllen = cmsg_space as _;
         // SAFETY: writing `SCM_RIGHTS` control message and invoking `sendmsg`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = cmsg_len;
+            (*cmsg).cmsg_len = cmsg_len as _;
             std::ptr::copy_nonoverlapping(
                 fds.as_ptr().cast::<u8>(),
                 libc::CMSG_DATA(cmsg),
                 fd_bytes as usize,
             );
-            let n = libc::sendmsg(sock_fd, &msg, 0);
+            let n = libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS);
             if n == payload.len() as isize { Ok(()) } else { Err(io::Error::last_os_error()) }
         }
     }

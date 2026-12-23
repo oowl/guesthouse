@@ -7,7 +7,9 @@ use super::{act, app_with, machines};
 use crate::actions::new_machine::NewMachineMsg;
 use crate::actions::new_machine::setup::{SetupMsg, Step};
 use crate::app::{App, Message};
-use guesthouse_app_core::testing::Scratch;
+use guesthouse_app_core::machine::Kind;
+use guesthouse_app_core::testing::{Scratch, with_native_backend};
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineDialogVm, NewMachineField, SetupVm};
 use guesthouse_ui::{AppModel, TabId, TextFieldId, UiAction};
 use std::path::PathBuf;
@@ -166,6 +168,62 @@ fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
 }
 
 #[test]
+fn what_runs_the_machine_is_chosen_where_the_native_backend_is_there() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let Some(iso) = tiny_iso(&scratch) else {
+        eprintln!("no genisoimage here, so no disc is read");
+        return;
+    };
+    let backend_of_disc = |app: &mut App| {
+        act(app, UiAction::OpenNewMachine);
+        run(app, "new machine facts");
+        act(app, nm(NewMachineAction::Pick(4)));
+        act(app, nm(NewMachineAction::ChooseDisc));
+        let model = choose(app, iso.clone());
+        assert!(dialog(&model).details.as_ref().unwrap().backend.is_none(), "not before the disc is read");
+        run(app, "plan new machine");
+        dialog(&crate::view_model::build(app)).details.as_ref().unwrap().backend.clone()
+    };
+    assert_eq!(backend_of_disc(&mut app), None, "a build without it says nothing of it");
+    act(&mut app, UiAction::CloseModal);
+
+    with_native_backend(&scratch, &app.context);
+    scratch.write("firmware/code.fd", "firmware");
+    let backend = backend_of_disc(&mut app).unwrap();
+    assert!(
+        !backend.native && backend.can_choose && backend.note.contains("QEMU has everything"),
+        "{backend:?}"
+    );
+    let backend =
+        |app: &App| dialog(&crate::view_model::build(app)).details.as_ref().unwrap().backend.clone().unwrap();
+    act(&mut app, nm(NewMachineAction::ChooseNative(true)));
+    assert!(backend(&app).native && !backend(&app).note.contains("Windows"), "{:?}", backend(&app));
+
+    // Windows is told how it gets there, and Ubuntu why it can't.
+    let kind = |app: &mut App, kind| {
+        app.areas.new_machine.dialog.as_mut().unwrap().plan.as_mut().unwrap().iso.kind = kind;
+    };
+    kind(&mut app, Kind::Windows);
+    assert!(backend(&app).native && backend(&app).note.contains("Windows installs on QEMU"));
+    kind(&mut app, Kind::Linux);
+    let refused = backend(&app);
+    assert!(
+        !refused.native
+            && !refused.can_choose
+            && refused.note.contains("doesn't run Ubuntu")
+            && refused.note.contains("This one runs on QEMU."),
+        "{refused:?}"
+    );
+
+    kind(&mut app, Kind::Plain);
+    act(&mut app, nm(NewMachineAction::Create));
+    run(&mut app, "create tiny");
+    assert_eq!(app.toast, None);
+    assert_eq!(app.machines.last().unwrap().machine.vmm_backend, VmmBackend::Native);
+}
+
+#[test]
 fn macos_and_android_need_no_disc() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
@@ -174,9 +232,10 @@ fn macos_and_android_need_no_disc() {
     let model = act(&mut app, nm(NewMachineAction::Pick(3)));
     assert!(dialog(&model).details.as_ref().unwrap().disc.is_none());
     run(&mut app, "plan new machine");
+    app.areas.new_machine.dialog.as_mut().unwrap().facts.as_mut().unwrap().native = true;
     let model = crate::view_model::build(&app);
     let details = dialog(&model).details.as_ref().unwrap();
-    assert_eq!(details.name, "macOS");
+    assert!(details.name == "macOS" && details.backend.is_none(), "only QEMU runs it");
     assert_eq!(details.disk.value, 128);
     assert!(details.account.is_none() && details.image.is_none());
 

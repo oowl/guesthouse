@@ -48,6 +48,17 @@ ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a)
 	return kosm->dev->caps.recommended_working_set >> 1;
 }
 
+// Both stay 0 without a helper.
+void kosm_helper_caps(const RUXNWDDM_ADAPTER *a, unsigned int *version, unsigned int *features)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+
+	if (!kosm || kosm->stopping || !kosm->dev || kosm->dev->magic != KOSM_MAGIC || kosm_helper_gone(kosm))
+		return;
+	*version = kosm->helper_version;
+	*features = kosm->dev->caps.features;
+}
+
 // The surface's visible width is independent of Metal's row alignment.
 ULONG kosm_scanout_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height, ULONG format)
 {

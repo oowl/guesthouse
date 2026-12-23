@@ -36,6 +36,7 @@
 //   inputmask    dxmt only, explicit: VS and PS input components beyond UsageCompMask
 //   textures     BC1/3/7, a level view, a slice view, a cube: d3d12more_textures.c
 //   fenceorder, fencerefused, fencemany: fences without a drain, d3d12more_fence.c
+//   listnomem    explicit only: a list too large to record, d3d12more_fence.c
 //
 //   d3d12more system|warp|dxmt [test ...]   (all tests when none is named;
 //   warp: Microsoft's software adapter, to compare; RUXN_D3D12_DEBUG=1:
@@ -782,7 +783,8 @@ static int run_named(struct ctx *c, const char *name)
 		return check_device(c, TRUE) || test_placed_buffers(c, !strcmp(name, "placedupload"));
 	if (!strcmp(name, "placedwidth"))
 		return check_device(c, TRUE) || test_placed_widths(c);
-	if (!strcmp(name, "fenceorder") || !strcmp(name, "fencerefused") || !strcmp(name, "fencemany"))
+	if (!strcmp(name, "fenceorder") || !strcmp(name, "fencerefused") || !strcmp(name, "fencemany") ||
+	    !strcmp(name, "listnomem"))
 		return test_fences(c, more_mode, name);
 	printf("unknown test %s\n", name);
 	return 1;
@@ -810,7 +812,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, placedbuf, placedupload, placedwidth, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, listnomem, placedbuf, placedupload, placedwidth, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	for (i = 2; i < argc; i++) {

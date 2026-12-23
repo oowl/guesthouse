@@ -153,6 +153,13 @@ pub fn off_and_none(machine_name: &str) -> String {
     )
 }
 
+/// What the page says when the machine has to start again first and the launcher has none.
+pub fn restart_and_none(machine_name: &str) -> String {
+    format!(
+        "No program of {machine_name} is in the launcher yet. Restart it, and its programs are listed here."
+    )
+}
+
 /// What a look at the machine's helper came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {

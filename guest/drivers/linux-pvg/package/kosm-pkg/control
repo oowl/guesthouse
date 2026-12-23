@@ -2,7 +2,7 @@ Package: kosm-mesa
 Version: @VERSION@
 Architecture: arm64
 Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
-Depends: @DEPENDS@, pvg-dkms (= @VERSION@), libvulkan1, mesa-vulkan-drivers, libwayland-client0, fontconfig-config, python3, pkexec
+Depends: @DEPENDS@, pvg-dkms (= @VERSION@), libvulkan1, mesa-vulkan-drivers, libwayland-client0, fontconfig-config, libva2, libva-drm2, python3, pkexec
 Section: libs
 Priority: optional
 Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for programs that ask
@@ -21,5 +21,7 @@ Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for progra
  and changes Kosmodrom's settings: graphics.conf, FEX's rule and FEX's
  Vulkan thunk for one program. It draws with Vulkan itself, so the system's
  software Vulkan driver comes with it, for when Kosmodrom is not up.
+ Its VA-API driver, for the card's name pvg, has the Mac decode the video of
+ browsers and players (H.264, HEVC, VP9 and AV1, what the Mac can).
  .
  Built from @SOURCE@.

@@ -41,7 +41,8 @@ pub fn fill(app: &App, entry: &Entry, area: &mut NetworkArea) {
         area.advanced = Some(advanced_vm(state, machine, facts, off));
     }
     area.sharing = Some(sharing_vm(machine, facts, entry.status.state == State::Off, off));
-    if windows {
+    // On a drive, neither is put in the PC's own Windows.
+    if windows && !machine.starts_from_drive() {
         area.remote_access = facts.map(remote_access_vm);
         area.remote_view = remote::fill(state, entry, facts);
     }

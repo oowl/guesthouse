@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Dedicated `kqueue` worker (`kosm-fs-io`) bridging BAR 4 rings and `guesthouse-fsd --shm`
+//! Dedicated event loop (`kosm-fs-io`) bridging BAR 4 rings and `guesthouse-fsd --shm`
 //! (either directly in local mode or via an out-of-process `FsdSupervisor` over `fsd-sup.sock`).
 
 use super::backend::{ActivePipes, FsBackend};
 use super::child::FsdChild;
-use super::limiter::{FsKqueue, RestartDecision};
+use super::limiter::RestartDecision;
 use super::shm::{
     FUSE_BATCH_FORGET_OP, FUSE_FORGET_OP, FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, FsCtrlAuthority,
     FuseOutHeader, GHFS_DB_FLAG_FORGET, GHFS_DB_FLAG_JUMBO, GHFS_DB_NOTIFY, GHFS_DB_REP, GHFS_DB_REQ,
@@ -15,7 +15,8 @@ use super::supervisor_client::SupervisorEvent;
 use super::supervisor_proto::{RESPAWN_REASON_CRASH, RESPAWN_REASON_RESET};
 use super::tx::{TxFlushOutcome, flush_doorbell_queue};
 use crate::HostCallbacks;
-use crate::shm::PipePair;
+use crate::os_poll::Poller;
+use crate::shm::{Doorbell, PipePair};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_FS_NOTIFY, KOSM_BUS_MSIX_FS_REP, KOSM_FS_DEPTH, KOSM_FS_INVAL_RING,
     KOSM_FS_MAX_READ, KOSM_FS_NOTIFY_BYTES, KOSM_FS_NOTIFY_RING, KOSM_FS_NOTIFY_RING_OFF, KOSM_FS_NUM_QUEUES,
@@ -31,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
-// kqueue udata tags
+// Readiness event tags
 pub(super) const TAG_STOP: usize = 1;
 pub(super) const TAG_DB_REQ: usize = 2;
 pub(super) const TAG_DB_NOTIFY: usize = 3;
@@ -57,10 +58,10 @@ pub(super) struct FsWorkerTelemetry {
 }
 
 pub(super) struct FsWorker {
-    kq: FsKqueue,
+    kq: Poller,
     shm: Arc<PshmRegion>,
     ctrl_auth: FsCtrlAuthority,
-    doorbells: Arc<[PipePair; KOSM_FS_NUM_QUEUES as usize]>,
+    doorbells: Arc<[Doorbell; KOSM_FS_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     inval_pipe: Arc<PipePair>,
     reset_pending: Arc<AtomicBool>,
@@ -87,13 +88,22 @@ pub(super) struct FsWorker {
     restart_throttled: bool,
 }
 
+impl Drop for FsWorker {
+    fn drop(&mut self) {
+        // The prepared worker can own a local child or supervisor session even if
+        // the host never starts its threads, or spawning its I/O thread fails.
+        self.teardown_active_fsd();
+        self.backend.detach_supervisor(&self.kq);
+    }
+}
+
 impl FsWorker {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        kq: FsKqueue,
+        kq: Poller,
         shm: Arc<PshmRegion>,
         ctrl_auth: FsCtrlAuthority,
-        doorbells: Arc<[PipePair; KOSM_FS_NUM_QUEUES as usize]>,
+        doorbells: Arc<[Doorbell; KOSM_FS_NUM_QUEUES as usize]>,
         stop_pipe: Arc<PipePair>,
         inval_pipe: Arc<PipePair>,
         reset_pending: Arc<AtomicBool>,
@@ -133,8 +143,7 @@ impl FsWorker {
     }
 
     pub(super) fn run(mut self) {
-        // SAFETY: zeroed kevent array is valid storage for `kevent` output.
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
+        let mut events = [crate::os_poll::Event::default(); 32];
 
         loop {
             let wait_budget = if let Some(deadline) = self.respawn_at {
@@ -149,7 +158,7 @@ impl FsWorker {
                 None
             };
 
-            let n = match self.kq.wait_timeout(&mut events, wait_budget) {
+            let n = match self.kq.wait_deadline(&mut events, wait_budget) {
                 Ok(n) => n,
                 Err(_) => break,
             };
@@ -160,7 +169,7 @@ impl FsWorker {
 
             let mut should_stop = false;
             for ev in &events[..n] {
-                let tag = ev.udata as usize;
+                let tag = ev.tag;
                 match tag {
                     TAG_STOP => {
                         self.stop_pipe.drain();
@@ -218,10 +227,6 @@ impl FsWorker {
                 break;
             }
         }
-
-        // Clean shutdown: detach FDs and terminate local child without crash recovery.
-        let _ = self.teardown_active_fsd();
-        self.backend.detach_supervisor(&self.kq);
     }
 
     fn drain_req_ring(&mut self) {

@@ -15,7 +15,15 @@ pub struct MachineTelemetry {
     pub kind: String,
     pub running: bool,
     pub allocated_memory_mb: u64,
+    /// The guest's RAM that is in the Mac's memory, each page counted once. `None` for a VMM that
+    /// doesn't say, such as one started by an older app.
+    pub guest_ram_resident_bytes: Option<u64>,
+    /// The VMM process's resident memory. macOS counts a page of guest RAM once for the guest's
+    /// mapping and again for the process's own, so it can be more than the machine holds.
     pub resident_memory_bytes: Option<u64>,
+    /// The VMM process's footprint, which has compressed pages too and counts guest RAM the same way.
+    pub phys_footprint_bytes: Option<u64>,
+    /// The graphics process's footprint. It maps the guest's RAM too, and what it touched there is in it.
     pub graphics_memory_bytes: Option<u64>,
     pub frames_published: Option<u64>,
 }
@@ -26,8 +34,18 @@ pub struct TelemetrySnapshot {
     pub host_available_memory_bytes: u64,
     pub host_cpu_count: u32,
     pub total_guest_allocated_mb: u64,
+    /// What the running machines hold ([`MachineTelemetry::held_bytes`]), without their graphics
+    /// processes.
     pub total_guest_resident_bytes: u64,
     pub machines: Vec<MachineTelemetry>,
+}
+
+impl MachineTelemetry {
+    /// What the virtual machine holds of the Mac's memory: its guest's RAM, or the process's own
+    /// counter where that isn't known.
+    pub fn held_bytes(&self) -> Option<u64> {
+        self.guest_ram_resident_bytes.or(self.resident_memory_bytes)
+    }
 }
 
 fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
@@ -90,8 +108,10 @@ pub fn host_available_memory_bytes() -> u64 {
     pages.saturating_mul(page_size)
 }
 
-pub fn process_phys_footprint(pid: i32) -> Option<u64> {
+fn process_usage(pid: i32) -> Option<libc::rusage_info_v2> {
+    // SAFETY: the structure is plain numbers, for which zeroes are valid.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: `RUSAGE_INFO_V2` has the call fill in exactly this structure, which outlives it.
     let rc = unsafe {
         libc::proc_pid_rusage(
             pid as libc::c_int,
@@ -99,7 +119,17 @@ pub fn process_phys_footprint(pid: i32) -> Option<u64> {
             (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
         )
     };
-    (rc == 0).then_some(info.ri_phys_footprint)
+    (rc == 0).then_some(info)
+}
+
+pub fn process_phys_footprint(pid: i32) -> Option<u64> {
+    process_usage(pid).map(|info| info.ri_phys_footprint)
+}
+
+/// Asks the VMM in `run_dir`, if it has a control socket.
+fn guest_ram_resident_bytes(run_dir: &Path) -> Option<u64> {
+    let socket = crate::vmm::control_socket_for_run_dir(run_dir);
+    socket.exists().then(|| crate::vmm::NativeControl::new(socket).guest_ram_resident_bytes()).flatten()
 }
 
 fn live_pid(path: &Path) -> Option<i32> {
@@ -128,7 +158,10 @@ pub fn collect_except(machines_dir: &Path, paused: &[String]) -> Result<Telemetr
         let run_dir = store::run_folder(machines_dir, &m.id);
         let vm_pid = crate::vmm::live_pid(&run_dir).map(|pid| pid.pid);
         let running = vm_pid.is_some();
-        let resident_memory_bytes = vm_pid.and_then(process_phys_footprint);
+        let usage = vm_pid.and_then(process_usage);
+        let resident_memory_bytes = usage.as_ref().map(|info| info.ri_resident_size);
+        let phys_footprint_bytes = usage.as_ref().map(|info| info.ri_phys_footprint);
+        let guest_ram_resident_bytes = vm_pid.and_then(|_| guest_ram_resident_bytes(&run_dir));
         let graphics_memory_bytes = running
             .then(|| live_pid(&run_dir.join(HOST_PID_FILE)).and_then(process_phys_footprint))
             .flatten();
@@ -139,23 +172,24 @@ pub fn collect_except(machines_dir: &Path, paused: &[String]) -> Result<Telemetr
             .flatten()
             .and_then(|stats| stats.get("published").and_then(Value::as_u64));
 
-        if running {
-            total_guest_allocated_mb = total_guest_allocated_mb.saturating_add(m.memory_mb);
-            total_guest_resident_bytes = total_guest_resident_bytes
-                .saturating_add(resident_memory_bytes.unwrap_or(0))
-                .saturating_add(graphics_memory_bytes.unwrap_or(0));
-        }
-
-        machines.push(MachineTelemetry {
+        let machine = MachineTelemetry {
             id: m.id,
             name: m.name,
             kind: m.kind,
             running,
             allocated_memory_mb: m.memory_mb,
+            guest_ram_resident_bytes,
             resident_memory_bytes,
+            phys_footprint_bytes,
             graphics_memory_bytes,
             frames_published,
-        });
+        };
+        if running {
+            total_guest_allocated_mb = total_guest_allocated_mb.saturating_add(machine.allocated_memory_mb);
+            total_guest_resident_bytes =
+                total_guest_resident_bytes.saturating_add(machine.held_bytes().unwrap_or(0));
+        }
+        machines.push(machine);
     }
 
     Ok(TelemetrySnapshot {
@@ -189,7 +223,9 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
     let metal_gpu_percent = (machine.kind == crate::launch::WINDOWS && machine.launch.is_some())
         .then(|| probe::graphics_gpu_busy_percent(&run.join("control.sock")))
         .flatten();
-    let vmm_memory = crate::vmm::live_pid(&run).map(|pid| pid.pid).and_then(process_phys_footprint);
+    let vmm_memory = crate::vmm::live_pid(&run).and_then(|pid| {
+        guest_ram_resident_bytes(&run).or_else(|| process_usage(pid.pid).map(|usage| usage.ri_resident_size))
+    });
     let vmm_cpu_cores = if vmm_memory.is_some()
         && guest
             .as_ref()
@@ -301,6 +337,7 @@ mod tests {
 
         let me = process::identify(std::process::id() as i32).unwrap();
         process::write_file(&run_win.join(PID_FILE), &me).unwrap();
+        process::write_file(&run_win.join(HOST_PID_FILE), &me).unwrap();
 
         let snap = collect(&machines).unwrap();
         assert!(snap.host_total_memory_bytes > 0);
@@ -311,11 +348,16 @@ mod tests {
 
         let win = snap.machines.iter().find(|m| m.id == "win").unwrap();
         assert!(win.running);
-        assert!(win.resident_memory_bytes.unwrap_or(0) > 0);
+        assert_eq!(win.resident_memory_bytes, Some(snap.total_guest_resident_bytes));
+        assert!(win.phys_footprint_bytes.unwrap() > 0);
+        assert!(win.graphics_memory_bytes.unwrap() > 0);
+        assert_eq!(win.guest_ram_resident_bytes, None, "no native socket");
 
         let lin = snap.machines.iter().find(|m| m.id == "lin").unwrap();
         assert!(!lin.running);
         assert_eq!(lin.resident_memory_bytes, None);
+        assert_eq!(lin.phys_footprint_bytes, None);
+        assert_eq!(lin.guest_ram_resident_bytes, None);
     }
 
     #[test]
@@ -338,25 +380,66 @@ mod tests {
 
         let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
         let server = std::thread::spawn(move || {
-            // 1 ping for collect(), 1 for screen_resources memory, 1 for sample_vmm_cpu_cores
-            for _ in 0..3 {
+            // Each reading first asks whether the VMM answers, then for the guest's RAM. The last one is
+            // for the processor's use.
+            for memory in [false, true, false, true, false] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-                writeln!(stream, r#"{{"ok":true,"running":true}}"#).unwrap();
+                let request = serde_json::from_str::<Value>(&line).unwrap();
+                assert_eq!(request["op"], "status");
+                assert_eq!(request["memory"] == true, memory);
+                let mut reply = serde_json::json!({"ok": true, "running": true});
+                if memory {
+                    reply["guest_ram_resident_bytes"] = (3_u64 << 30).into();
+                }
+                writeln!(stream, "{reply}").unwrap();
             }
         });
 
         let snap = collect(&machines).unwrap();
         let vm = snap.machines.iter().find(|m| m.id == "native").unwrap();
         assert!(vm.running);
+        assert_eq!(vm.guest_ram_resident_bytes, Some(3_u64 << 30));
         assert!(vm.resident_memory_bytes.unwrap_or(0) > 0);
-        assert!(snap.total_guest_resident_bytes > 0);
+        assert_eq!(snap.total_guest_resident_bytes, 3_u64 << 30);
 
         let resources = screen_resources(&machines, "native", false).unwrap();
         assert_eq!(resources["vmm_backend"], "guesthouse-vmm");
-        assert!(resources["qemu_memory_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(resources["qemu_memory_bytes"].as_u64(), Some(3_u64 << 30));
         assert!(resources["qemu_cpu_cores"].as_f64().unwrap() >= 0.0);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn collect_sums_multiple_running_vms() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run_a = store::run_folder(&machines, "a");
+        let run_b = store::run_folder(&machines, "b");
+        fs::create_dir_all(machines.join("a")).unwrap();
+        fs::create_dir_all(machines.join("b")).unwrap();
+        fs::create_dir_all(&run_a).unwrap();
+        fs::create_dir_all(&run_b).unwrap();
+        fs::write(
+            machines.join("a/machine.json"),
+            r#"{"name":"A","kind":"linux","cores":2,"memory_mb":2048,"disk":"a.img"}"#,
+        )
+        .unwrap();
+        fs::write(
+            machines.join("b/machine.json"),
+            r#"{"name":"B","kind":"linux","cores":4,"memory_mb":4096,"disk":"b.img"}"#,
+        )
+        .unwrap();
+
+        let me = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&run_a.join(PID_FILE), &me).unwrap();
+        process::write_file(&run_b.join(PID_FILE), &me).unwrap();
+
+        let snap = collect(&machines).unwrap();
+        assert_eq!(snap.total_guest_allocated_mb, 6144);
+        let sum: u64 = snap.machines.iter().filter_map(|m| m.resident_memory_bytes).sum();
+        assert!(sum > 0);
+        assert_eq!(snap.total_guest_resident_bytes, sum, "no VMM here says more than its process does");
     }
 }

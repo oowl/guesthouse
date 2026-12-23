@@ -91,6 +91,8 @@ pub struct Dialog {
     pub place: String,
     pub place_line: Option<String>,
     pub card: usize,
+    /// The native backend was chosen. [`Dialog::on_native`] says whether the machine can have it.
+    pub native: bool,
     pub remote_desktop: bool,
     pub ssh: bool,
     pub lean: bool,
@@ -135,6 +137,7 @@ impl Dialog {
             place: String::new(),
             place_line: None,
             card: 0,
+            native: false,
             remote_desktop: Access::NEW.is_on(Service::RemoteDesktop),
             ssh: Access::NEW.is_on(Service::Ssh),
             lean: false,
@@ -158,6 +161,23 @@ impl Dialog {
 
     pub fn card(&self) -> Option<&CardChoice> {
         self.facts.as_ref()?.cards.get(self.card)
+    }
+
+    /// Whether there is a backend to choose: this build has the native one, and it runs this kind.
+    pub fn has_backends(&self) -> bool {
+        let native = self.facts.as_ref().is_some_and(|facts| facts.native);
+        native && self.plan.is_some() && matches!(self.source, Some(Source::Disc(_)))
+    }
+
+    /// Why the native backend can't run what the disc makes, if it can't.
+    pub fn native_problem(&self) -> Option<&str> {
+        let facts = self.facts.as_ref().filter(|_| self.kind() == Some(Kind::Linux))?;
+        facts.no_native_ubuntu.as_deref()
+    }
+
+    /// Whether the machine is made for the native backend. A disc chosen after it may make one it can't run.
+    pub fn on_native(&self) -> bool {
+        self.native && self.has_backends() && self.native_problem().is_none()
     }
 
     pub fn chosen_recipe(&self) -> Option<&Entry> {

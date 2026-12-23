@@ -294,6 +294,8 @@ pub struct MachineState {
     /// The machine's folder name.
     pub machine: String,
     pub state: String,
+    /// Why it failed. With `stopping`, why it may not go, and with `running`, why it runs on though it
+    /// was asked to shut down.
     pub reason: Option<String>,
     /// With `failed`: `FAILURE_START` or `FAILURE_RUN`. A string, so a word a newer agent adds
     /// does not stop an older app from reading the line.

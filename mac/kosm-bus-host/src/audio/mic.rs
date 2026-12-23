@@ -3,8 +3,8 @@
 //!
 //! Enforces strict host authority over microphone capture:
 //! - Race-free `0600` sibling-temp bind + rename, rejecting existing symlinks/directories.
-//! - Same-UID and kernel `csops_audittoken` (`LOCAL_PEERTOKEN` + Team ID + signing ID
-//!   allowlist on signed builds) peer verification on every accepted connection.
+//! - Verifies the peer UID on every connection. Signed macOS builds also check
+//!   the Team ID and signing ID with `LOCAL_PEERTOKEN` and `csops_audittoken`.
 //! - Single active viewer connection at a time (additional connections are closed cleanly).
 //! - Bounded `64 KiB` sample-aligned ring buffer (`MIC_PCM_BUF_CAP`) accepting 48 kHz mono
 //!   `S16_LE` PCM, dropping oldest samples on overflow so a stalled guest never grows host RAM.
@@ -87,7 +87,7 @@ impl MicIngest {
     /// Accepts pending connections on `mic.sock`.
     ///
     /// Returns `Some(client_fd)` if a new active viewer was accepted (caller must register
-    /// `client_fd` in `AudioKqueue`). Any extra connections while one viewer is already active
+    /// `client_fd` in `Poller`). Any extra connections while one viewer is already active
     /// are closed immediately and cleanly.
     pub(super) fn on_listener_readable(&mut self) -> Option<RawFd> {
         let mut accepted_fd = None;

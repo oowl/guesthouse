@@ -203,7 +203,7 @@ impl IdentityState {
 
 /// Where this machine's choice of identity is kept.
 pub fn state_file(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join(STATE_FILE)
+    machine.windows_folder(context).join(STATE_FILE)
 }
 
 /// What a machine moved to Microsoft's number after a failed GPU check is told, and keeps as its

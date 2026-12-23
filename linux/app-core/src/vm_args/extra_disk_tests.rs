@@ -45,8 +45,8 @@ fn extra_virtual_disks_follow_host_drives_pass_drive_rules_and_get_write_in_jail
     let machine = Machine {
         drives: vec![Drive::new("host-a")],
         extra_disks: vec![
-            ExtraDisk { path: "/m/extra-1.qcow2".into() },
-            ExtraDisk { path: "/other/extra-2.qcow2".into() },
+            ExtraDisk::attached("/m/extra-1.qcow2".into()),
+            ExtraDisk::attached("/other/extra-2.qcow2".into()),
         ],
         ..Machine::new("win", "Win", "/m/disk.qcow2", "/m/vars.fd")
     };
@@ -81,7 +81,7 @@ fn ubuntu_and_installing_machines_omit_mounted_iso_and_extra_disks() {
     let context = scratch_context(&scratch);
     let mut machine = Machine {
         iso: "/iso/extra.iso".into(),
-        extra_disks: vec![ExtraDisk { path: "/m/extra.qcow2".into() }],
+        extra_disks: vec![ExtraDisk::attached("/m/extra.qcow2".into())],
         installing: true,
         ..Machine::new("win", "Win", "/m/disk.qcow2", "/m/vars.fd")
     };
@@ -127,7 +127,7 @@ fn checked_backing_files_refuses_an_extra_disk_with_a_backing_file() {
         assert!(Command::new("qemu-img").args(args).status().unwrap().success());
     }
     let machine = Machine {
-        extra_disks: vec![ExtraDisk { path: child.to_string_lossy().into_owned() }],
+        extra_disks: vec![ExtraDisk::attached(child.to_string_lossy().into_owned())],
         ..Machine::new("win", "Win", &main.to_string_lossy(), "/m/vars.fd")
     };
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);

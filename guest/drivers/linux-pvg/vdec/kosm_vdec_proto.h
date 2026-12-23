@@ -8,9 +8,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -25,6 +28,9 @@
 enum vdec_codec {
 	VDEC_CODEC_H264 = 1,
 	VDEC_CODEC_HEVC = 2,
+	/* A host that does not decode one of these says ERR 1 to its OPEN. */
+	VDEC_CODEC_VP9 = 3,
+	VDEC_CODEC_AV1 = 4,
 };
 
 enum vdec_cmd {
@@ -69,15 +75,20 @@ enum vdec_cmd {
 #define VDEC_MAX_HEADER         (3u * VDEC_PS_COUNT * (4u + VDEC_PS_BYTES))
 #define VDEC_MAX_AU             (16u << 20)
 
-/* Vendor DRM format modifier tagging a zero-copy Kosmodrom host vdec IOSurface
- * handle in VADRMPRIMESurfaceDescriptor.objects[0].drm_format_modifier:
- *   bits 56..63: 0x4b ('K' = Kosmodrom vendor tag)
- *   bits 32..55: 0x000001 (vdec IOSurface kind)
- *   bits  0..31: host surface_handle (KOSM_SURFACE_OWN | slot) */
-#define DRM_FORMAT_MOD_KOSM_VDEC_TAG   0x4b00000100000000ull
-#define DRM_FORMAT_MOD_KOSM_VDEC(h)    (DRM_FORMAT_MOD_KOSM_VDEC_TAG | (uint64_t)(uint32_t)(h))
-#define DRM_FORMAT_MOD_IS_KOSM_VDEC(m) (((m) & 0xffffffff00000000ull) == DRM_FORMAT_MOD_KOSM_VDEC_TAG)
-#define DRM_FORMAT_MOD_KOSM_HANDLE(m)  ((uint32_t)((m) & 0xffffffffull))
+/* The largest picture there is, P010 of 8192x8192. */
+#define VDEC_MAX_FRAME          (VDEC_MAX_SIDE * VDEC_MAX_SIDE * 3u)
+
+/* How long an answer may take. The host decodes a picture in milliseconds; a
+ * decoder that went away never answers, and a browser's GPU process must not
+ * wait for it. */
+#define KOSM_VDEC_TIMEOUT_MS    3000
+
+/* A picture of two planes with rows packed: a chroma row holds pairs, so it is
+ * a sample longer than a luma row of an odd width. */
+static inline uint32_t kosm_vdec_chroma_row(uint32_t w) { return (w + 1u) & ~1u; }
+static inline uint64_t kosm_vdec_packed(uint32_t w, uint32_t h, uint32_t cpp) {
+	return cpp * ((uint64_t)w * h + (uint64_t)kosm_vdec_chroma_row(w) * ((h + 1u) / 2u));
+}
 
 struct vdec_msg_hdr {
 	uint32_t magic;
@@ -113,6 +124,15 @@ _Static_assert(sizeof(struct vdec_msg_hdr) == 36, "vdec_msg_hdr must be 36 bytes
 _Static_assert(sizeof(struct vdec_surface_meta) == 64, "vdec_surface_meta must be 64 bytes");
 #endif
 
+/* KOSM_VDEC_DEBUG=1 says on stderr why something did not work. */
+#define KOSM_VDEC_SAY(...) do { \
+	const char *say = getenv("KOSM_VDEC_DEBUG"); \
+	if (say && say[0] == '1') { \
+		fprintf(stderr, "kosm_vdec: " __VA_ARGS__); \
+		fputc('\n', stderr); \
+	} \
+} while (0)
+
 static inline bool kosm_vdec_write_all(int fd, const void *buf, size_t len) {
 	const uint8_t *p = (const uint8_t *)buf;
 	while (len > 0) {
@@ -128,9 +148,23 @@ static inline bool kosm_vdec_write_all(int fd, const void *buf, size_t len) {
 	return true;
 }
 
+static inline bool kosm_vdec_wait(int fd, short events, int timeout_ms) {
+	struct pollfd p = { .fd = fd, .events = events };
+	int n;
+	do {
+		n = poll(&p, 1, timeout_ms);
+	} while (n < 0 && errno == EINTR);
+	return n > 0 && (p.revents & events);
+}
+
+static inline bool kosm_vdec_wait_readable(int fd) {
+	return kosm_vdec_wait(fd, POLLIN, KOSM_VDEC_TIMEOUT_MS);
+}
+
 static inline bool kosm_vdec_read_all(int fd, void *buf, size_t len) {
 	uint8_t *p = (uint8_t *)buf;
 	while (len > 0) {
+		if (!kosm_vdec_wait_readable(fd)) return false;
 		ssize_t n = read(fd, p, len);
 		if (n == 0) return false;
 		if (n < 0) {

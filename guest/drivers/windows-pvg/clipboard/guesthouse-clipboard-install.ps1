@@ -5,8 +5,10 @@
 # machine's Run key, which starts it in each person's own session at sign-in, with their ordinary
 # rights. Then it lets those rights open the clipboard's port (below). Run as an administrator: by
 # the Mac app's first logon from the install stick, or by a driver update with the new source
-# beside it. Exits 1 if the helper could not be installed, and 2 if it is in but its port is not
-# open to a person's ordinary rights; the machine works as before either way.
+# beside it. Exits 1 if the helper could not be installed, 2 if it is in but its port is not open
+# to a person's ordinary rights, 3 if Windows must restart for its ports, and 4 if it is in but the
+# old class-wide port policy could not be looked at or undone. The machine works as before in each
+# case.
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path $env:ProgramFiles 'Guesthouse'
 $program = Join-Path $folder 'guesthouse-clipboard.exe'
@@ -123,7 +125,7 @@ function Grant-Clipboard {
 try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $remove -ResetPortClassOnly | Out-Null
     $reset = $LASTEXITCODE
-    if ($reset -notin 0,3) { exit 2 }
+    if ($reset -notin 0,3) { exit 4 }
     if ((Grant-Clipboard) -eq $false) { exit 2 }
     # A slow update can finish after Explorer already ran the old Run entry.
     # Start the replacement in that user's session with the same limited rights.

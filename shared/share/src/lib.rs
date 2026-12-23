@@ -22,7 +22,7 @@ mod server;
 #[cfg(unix)]
 pub use listener::serve_listener;
 #[cfg(unix)]
-pub use server::{SelectedFolder, Share, limit_quiet, run_stdio};
+pub use server::{SelectedFolder, Share, limit_quiet, run_stdio, run_stdio_confined};
 
 #[cfg(all(test, unix))]
 mod tests;

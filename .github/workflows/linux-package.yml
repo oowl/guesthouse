@@ -28,6 +28,7 @@ on:
     paths:
       - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
+      - guest/drivers/linux-kosm-bus/**
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml
@@ -36,6 +37,7 @@ on:
     paths:
       - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
+      - guest/drivers/linux-kosm-bus/**
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml

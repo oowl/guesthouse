@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index ef2e1e3..dfa9b4a 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -60,20 +60,8 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+   cpu_heap_offset_ = 0;
+ 
+ #ifdef DXMT_PVG
+-  if (!gpu_heap_buffer_) {
+-    WMTBufferInfo buffer_info;
+-    buffer_info.memory.set(nullptr);
+-    buffer_info.length = kGPUHeapSize;
+-    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
+-    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+-    if (!gpu_heap_buffer_) {
+-      ERR("CommandAllocator: failed to allocate gpu buffer");
+-      return E_FAIL;
+-    }
+-    gpu_heap_ = buffer_info.memory.get();
+-    gpu_heap_buffer_address_ = buffer_info.gpu_address;
+-  }
+-  gpu_heap_offset_ = 0;
++  if (!ResetGPUHeap())
++    return E_OUTOFMEMORY;
+ #else
+   if (!gpu_heap_)
+     gpu_heap_ = malloc(kGPUHeapSize);
+@@ -105,6 +93,25 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+   return S_OK;
+ }
+ 
++#ifdef DXMT_PVG
++bool
++MTLD3D12CommandAllocatorImpl::NewGPUHeapBlock(
++    uint64_t Size, WMT::Reference<WMT::Buffer> &Buffer, void *&Mapped, uint64_t &Address
++) {
++  WMTBufferInfo info;
++  info.memory.set(nullptr);
++  info.length = Size;
++  info.options = WMTResourceHazardTrackingModeUntracked;
++  Buffer = device_->GetMTLDevice().newBuffer(info);
++  Mapped = info.memory.get();
++  Address = info.gpu_address;
++  if (Buffer && Mapped)
++    return true;
++  ERR("CommandAllocator: no GPU heap block of ", Size, " bytes");
++  return false;
++}
++#endif
++
+ HRESULT
+ STDMETHODCALLTYPE
+ MTLD3D12CommandAllocatorImpl::QueryInterface(REFIID riid, void **ppvObject) {
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 73c62ea..ea31c2f 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -18,6 +18,7 @@
+ 
+ #pragma once
+ 
++#include "d3d12_gpu_heap.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_command_clear.hpp"
+ #include "dxmt_ring_bump_allocator.hpp"
+@@ -81,7 +82,12 @@ struct IndirectRenderCommandData {
+   };
+ };
+ 
+-class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
++class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator>
++#ifdef DXMT_PVG
++    ,
++                                     public GrowingGPUHeap<WMT::Reference<WMT::Buffer>, MTLD3D12CommandAllocatorImpl>
++#endif
++{
+   friend class MTLD3D12GraphicsCommandListImpl;
+   friend struct SimpleCommandContext<MTLD3D12CommandAllocatorImpl>;
+ 
+@@ -91,10 +97,12 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+   void *cpu_heap_ = nullptr;
+   size_t cpu_heap_offset_;
+ 
++#ifndef DXMT_PVG
+   WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
+   void *gpu_heap_ = nullptr;
+   size_t gpu_heap_offset_;
+   uint64_t gpu_heap_buffer_address_;
++#endif
+ 
+   EncoderData *encoder_last;
+   EncoderData *encoder_current;
+@@ -158,6 +166,9 @@ public:
+   StartRecord(EncoderData **pStartEncoder) {
+     if (encoder_last)
+       return E_INVALIDARG;
++#ifdef DXMT_PVG
++    BeginGPUHeapRecording();
++#endif
+     *pStartEncoder = encoder_last = &encoder_lists_.emplace_back(EncoderType::Null, nullptr);
+     return S_OK;
+   }
+@@ -170,6 +181,10 @@ public:
+     encoder_last = nullptr;
+     *pEncoderCount = encoder_count_;
+     encoder_count_ = 0;
++#ifdef DXMT_PVG
++    if (!EndGPUHeapRecording())
++      return E_OUTOFMEMORY;
++#endif
+     return S_OK;
+   }
+ 
+@@ -266,13 +281,10 @@ public:
+     return *storage;
+   }
+ 
+-  // What is left of the GPU heap (scratch for a geometry shader in
+-  // compute must fit, DXMT_PVG).
+-  size_t
+-  GPUHeapRoom() const {
+-    return gpu_heap_offset_ < kGPUHeapSize ? kGPUHeapSize - gpu_heap_offset_ : 0;
+-  }
+-
++#ifdef DXMT_PVG
++  bool
++  NewGPUHeapBlock(uint64_t Size, WMT::Reference<WMT::Buffer> &Buffer, void *&Mapped, uint64_t &Address);
++#else
+   std::tuple<void *, size_t>
+   AllocateGPUHeap(size_t Length, size_t Alignment) {
+     if (!Length)
+@@ -283,6 +295,7 @@ public:
+     assert(gpu_heap_offset_ < kGPUHeapSize);
+     return {ptr_add(gpu_heap_, aligned), aligned};
+   }
++#endif
+ 
+   std::tuple<WMT::Buffer, uint64_t>
+   AllocateTempBuffer(size_t Size, size_t Alignment) {
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 2e1bd33..ff3efdb 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -478,6 +478,14 @@ public:
+     EndCommandListPass();
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
++#ifdef DXMT_PVG
++    if (hr == E_OUTOFMEMORY) {
++      // Commands are missing or read nothing of theirs: execute none.
++      ERR("D3D12CommandList::Close(): out of memory for the recorded commands");
++      entry = nullptr;
++      visibility_result_count = 0;
++    }
++#endif
+     if (!cmdlist_valid_)
+       return E_FAIL;
+     return hr;
+@@ -2228,8 +2236,14 @@ public:
+     if (count_buffer && !count_buffer->buffer)
+       return;
+ 
+-    uint32_t root_words = rootsig ? rootsig->UploadQwords * 2 : 0;
+-    uint64_t roots_offset = rootsig && root_words
++    // Root arguments of their own only for commands that change them.
++    uint32_t root_words = rootsig && !sig->ExpandOps.empty() ? rootsig->UploadQwords * 2 : 0;
++    if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * (root_words + sig->DrawWords) * sizeof(uint32_t) +
++                                    kDrawHeapBytes)) {
++      WARN("ExecuteIndirect: no room for ", MaxCommandCount, " commands, skipped");
++      return;
++    }
++    uint64_t roots_offset = root_words
+                                 ? EncodeRootArgument(rootsig, dispatch ? rootarg_compute_staging_ : rootarg_graphics_staging_,
+                                                      MaxCommandCount)
+                                 : 0;
+@@ -2306,7 +2320,7 @@ public:
+ 
+     uint32_t draw_bytes = sig->DrawWords * sizeof(uint32_t);
+     uint64_t root_bytes = (uint64_t)root_words * sizeof(uint32_t);
+-    bool per_command_roots = !sig->ExpandOps.empty() && root_words;
++    bool per_command_roots = root_words != 0;
+     if (dispatch) {
+       if (!PreDispatch())
+         return;
+@@ -2474,6 +2488,14 @@ public:
+ 
+   void
+   ExecuteIndirectMeshUnroll(IndirectRenderCommandData *cmd, UINT MaxCommandCount) {
++#ifdef DXMT_PVG
++    // The most a command takes, vertex buffers of all 32 slots included.
++    if (!allocator_->ReserveGPUHeap((uint64_t)MaxCommandCount * (sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) +
++                                                                 sizeof(D3D12_DISPATCH_ARGUMENTS) + 512 +
++                                                                 sizeof(uint64_t) * rootsig_graphics_->UploadQwords) +
++                                    kDrawHeapBytes))
++      return;
++#endif
+     auto [_, IBArgOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
+     cmd->dyn_ib_args = allocator_->gpu_heap_buffer_address_ + IBArgOffset;
+     auto [__, DrawArgOffset] = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32);
+diff --git a/src/d3d12/d3d12_command_list_gs_compute.inc b/src/d3d12/d3d12_command_list_gs_compute.inc
+index 1ff84af..d20a475 100644
+--- a/src/d3d12/d3d12_command_list_gs_compute.inc
++++ b/src/d3d12/d3d12_command_list_gs_compute.inc
+@@ -50,6 +50,11 @@
+   // buffer objects are at most 16 MiB.
+   static constexpr uint64_t kMostScratch = 16u << 20;
+ 
++  // The most a draw takes of the allocator's GPU heap: 64 root argument
++  // qwords, 2032 static samplers of 32 bytes and the vertex buffer table,
++  // bound for a kernel and again for the draw, and draw arguments.
++  static constexpr size_t kDrawHeapBytes = 0x40000;
++
+   void
+   DispatchKernel(WMT::ComputePipelineState kernel, WMTSize threads) {
+     auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+@@ -77,7 +82,7 @@
+     uint64_t vertices = slots * pso->gs_vertices_per_slot * pso->gs_registers * 16;
+     uint64_t indices = slots * pso->gs_indices_per_slot * 4;
+     if (vs_out > kMostScratch || vertices > kMostScratch || indices > kMostScratch ||
+-        1024 > allocator_->GPUHeapRoom()) {
++        !allocator_->ReserveGPUHeap(kDrawHeapBytes)) {
+       if (!std::exchange(said_room, true))
+         WARN("Draw: a geometry shader in compute needs scratch of ", vs_out, ", ", vertices, " and ", indices,
+              " bytes, past the 16 MiB of a buffer object; draws like it are left out");
+diff --git a/src/d3d12/d3d12_command_list_indirect_routes.inc b/src/d3d12/d3d12_command_list_indirect_routes.inc
+index c032518..2f14b72 100644
+--- a/src/d3d12/d3d12_command_list_indirect_routes.inc
++++ b/src/d3d12/d3d12_command_list_indirect_routes.inc
+@@ -127,6 +127,9 @@
+       return true;
+     auto pso = pso_graphics_.ptr();
+ 
++    if (!allocator_->ReserveGPUHeap(kDrawHeapBytes))
++      return true;
++
+     // The parameters, one copy for all commands (a few words of draw
+     // state, not frame data).
+     auto [ParamPtr, ParamOffset] = allocator_->AllocateGPUHeap(sizeof(RouteParams), 16);
+diff --git a/src/d3d12/d3d12_command_list_ts_native.inc b/src/d3d12/d3d12_command_list_ts_native.inc
+index f691583..5917411 100644
+--- a/src/d3d12/d3d12_command_list_ts_native.inc
++++ b/src/d3d12/d3d12_command_list_ts_native.inc
+@@ -19,7 +19,7 @@
+     UINT groups = (patches + pso->ts_patches_per_group - 1) / pso->ts_patches_per_group;
+     uint64_t patch_data = (uint64_t)groups * Instances * pso->ts_block_size;
+     uint64_t factors = (uint64_t)patches * Instances * pso->ts_factor_size;
+-    if (patch_data > kMostScratch || factors > kMostScratch || 1024 > allocator_->GPUHeapRoom()) {
++    if (patch_data > kMostScratch || factors > kMostScratch || !allocator_->ReserveGPUHeap(kDrawHeapBytes)) {
+       if (!std::exchange(said_room, true))
+         WARN("Draw: tessellation needs scratch of ", patch_data, " and ", factors,
+              " bytes, past the 16 MiB of a buffer object; draws like it are left out");
+diff --git a/src/d3d12/d3d12_gpu_heap.hpp b/src/d3d12/d3d12_gpu_heap.hpp
+new file mode 100644
+index 0000000..1d852ec
+--- /dev/null
++++ b/src/d3d12/d3d12_gpu_heap.hpp
+@@ -0,0 +1,135 @@
++// The GPU heap of a command allocator (DXMT_PVG): root arguments, static
++// samplers, vertex buffer tables and draw arguments of the recorded
++// commands, one after the other in a block that the GPU reads.
++//
++// - A full block is set aside until the allocator is reset, since recorded
++//   commands still name it, and recording goes on in a new one. An offset is
++//   good for the block it was given in, so what allocates several times and
++//   binds afterwards reserves the whole first.
++// - When no block can be made, the recording has failed: from then on
++//   allocations go to memory that no command reads, Close returns
++//   E_OUTOFMEMORY and the list has nothing to execute. What was recorded
++//   before is never written over, for other lists may share the block.
++// - A reset gives back all blocks but the last, and that one too when it is
++//   larger than usual and has been hardly used for a while.
++//
++// Free of the rest of DXMT, for the test on the build machine
++// (tests/windows-pvg/gpu-heap.cpp). Derived makes the blocks:
++//   bool NewGPUHeapBlock(uint64_t size, Buffer &buffer, void *&mapped, uint64_t &address)
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++constexpr uint64_t kGPUHeapBlockSize = 0x400000;       // 4 MB
++constexpr uint64_t kGPUHeapMostAtOnce = 0x10000000;    // 256 MB, past any real ExecuteIndirect
++constexpr unsigned kGPUHeapIdleResets = 60;
++
++template <typename Buffer, typename Derived> struct GrowingGPUHeap {
++  Buffer gpu_heap_buffer_{};
++  void *gpu_heap_ = nullptr;
++  uint64_t gpu_heap_buffer_address_ = 0;
++  uint64_t gpu_heap_size_ = 0;
++  uint64_t gpu_heap_offset_ = 0;
++  uint64_t gpu_heap_used_ = 0; // since the reset, in the blocks set aside
++  unsigned gpu_heap_idle_ = 0; // resets in a row that found a large block hardly used
++  bool gpu_heap_failed_ = false;
++  std::vector<Buffer> spilled_gpu_heap_;
++  std::vector<std::pair<std::unique_ptr<uint8_t[]>, size_t>> gpu_heap_discard_;
++
++  // The allocator is new, or reset: the GPU is done with every block.
++  bool
++  ResetGPUHeap() {
++    bool idle = gpu_heap_size_ > kGPUHeapBlockSize && gpu_heap_used_ + gpu_heap_offset_ < gpu_heap_size_ / 4;
++    gpu_heap_idle_ = idle ? gpu_heap_idle_ + 1 : 0;
++    if (!gpu_heap_buffer_) {
++      if (!NextGPUHeapBlock(kGPUHeapBlockSize))
++        return false;
++    } else if (gpu_heap_idle_ >= kGPUHeapIdleResets && NextGPUHeapBlock(kGPUHeapBlockSize)) {
++      gpu_heap_idle_ = 0;
++    }
++    spilled_gpu_heap_.clear();
++    gpu_heap_discard_.clear();
++    gpu_heap_offset_ = 0;
++    gpu_heap_used_ = 0;
++    gpu_heap_failed_ = false;
++    return true;
++  }
++
++  // Around one list's recording. The second is false when it has failed.
++  void
++  BeginGPUHeapRecording() {
++    gpu_heap_failed_ = false;
++  }
++
++  bool
++  EndGPUHeapRecording() {
++    return !std::exchange(gpu_heap_failed_, false);
++  }
++
++  // Room for Length bytes in the current block, a new one when this one has
++  // less. False when the recording has failed; what is asked for is then
++  // best left out.
++  bool
++  ReserveGPUHeap(uint64_t Length) {
++    if (gpu_heap_failed_)
++      return false;
++    if (Length <= gpu_heap_size_ && gpu_heap_offset_ <= gpu_heap_size_ - Length)
++      return true;
++    if (Length <= kGPUHeapMostAtOnce && NextGPUHeapBlock(std::max(Length, kGPUHeapBlockSize)))
++      return true;
++    gpu_heap_failed_ = true;
++    return false;
++  }
++
++  std::tuple<void *, size_t>
++  AllocateGPUHeap(size_t Length, size_t Alignment) {
++    if (!Length)
++      return {nullptr, 0};
++    if (!ReserveGPUHeap((uint64_t)Length + Alignment))
++      return {Discard(Length), 0};
++    uint64_t aligned = (gpu_heap_offset_ + Alignment - 1) & ~(uint64_t)(Alignment - 1);
++    gpu_heap_offset_ = aligned + Length;
++    return {static_cast<uint8_t *>(gpu_heap_) + aligned, (size_t)aligned};
++  }
++
++private:
++  bool
++  NextGPUHeapBlock(uint64_t Size) {
++    Buffer buffer{};
++    void *mapped = nullptr;
++    uint64_t address = 0;
++    Size = (Size + 0xffff) & ~(uint64_t)0xffff;
++    if (!static_cast<Derived *>(this)->NewGPUHeapBlock(Size, buffer, mapped, address))
++      return false;
++    if (gpu_heap_buffer_)
++      spilled_gpu_heap_.push_back(std::move(gpu_heap_buffer_));
++    gpu_heap_used_ += gpu_heap_offset_;
++    gpu_heap_buffer_ = std::move(buffer);
++    gpu_heap_ = mapped;
++    gpu_heap_buffer_address_ = address;
++    gpu_heap_size_ = Size;
++    gpu_heap_offset_ = 0;
++    return true;
++  }
++
++  // Memory for the writes of a recording that has failed. Pointers given
++  // out before stay good, as callers fill several in turn.
++  void *
++  Discard(size_t Length) {
++    if (gpu_heap_discard_.empty() || gpu_heap_discard_.back().second < Length) {
++      size_t size = std::max<size_t>(Length, 0x10000);
++      gpu_heap_discard_.emplace_back(std::unique_ptr<uint8_t[]>(new uint8_t[size]), size);
++    }
++    return gpu_heap_discard_.back().first.get();
++  }
++};
++
++} // namespace dxmt

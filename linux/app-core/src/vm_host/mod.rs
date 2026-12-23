@@ -1,10 +1,13 @@
-//! How a VM starts and stops. Everything that knows how the VM and the daemon are brought up is behind
-//! [`VmHost`], as the daemon's start-up is changing. Machines with and without a GPU both go through it.
+//! How a VM starts and stops. Everything that knows how the VM (QEMU or native `guesthouse-vmm`)
+//! and the daemon are brought up is behind [`VmHost`], as the daemon's start-up is changing.
+//! Machines with and without a GPU both go through it.
 
 mod android_stop;
 mod local;
 mod macos_stop;
+mod private_files;
 mod qemu_probe;
+mod stale;
 
 pub use local::{LocalHost, MACHINE_NOTE, last_words, sound_on_this_host};
 
@@ -12,7 +15,7 @@ use crate::context::Context;
 use crate::failure::Result;
 use crate::machine::Machine;
 use crate::vm_args::VmPlan;
-use crate::vm_control::{QmpControl, VmmControl};
+use crate::vm_control::vm_in_slot;
 
 /// How a VM stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +29,16 @@ pub enum Stopped {
 pub trait VmHost: Send + Sync {
     /// Starts the VM, with the daemon first if the plan has a GPU, and returns once it answers.
     fn start(&self, plan: &VmPlan, machine: &Machine) -> Result<()>;
-    /// Asks the guest to shut down, and waits this long before turning it off.
+    /// Asks the guest to shut down, and waits this long before turning it off. One that is off and could
+    /// not save everything is an error too, so that nothing starts it again by itself.
     fn stop(&self, machine: &Machine, seconds: u64) -> Result<Stopped>;
     /// Ends the daemon and gives back the shared memory, once QEMU has gone.
     fn release(&self) -> Result<()>;
 }
 
-/// Presses a key on the watch monitor, which leaves the main one free.
+/// Presses a key in the VM in this process's slot.
 pub fn send_key(context: &Context, key: &str) {
-    let _ = QmpControl::new(context, None).send_key(key);
+    let _ = vm_in_slot(context, None).send_key(key);
 }
 
 #[cfg(test)]
@@ -71,7 +75,8 @@ pub mod stand_in {
             self.plans.lock().unwrap().push(plan.clone());
             let virtio_failure =
                 self.virtio_disk_failure.lock().unwrap().clone().filter(|_| plan.virtio_disk);
-            let nvme_failure = self.nvme_failure.lock().unwrap().clone().filter(|_| plan.nvme);
+            let on_nvme = plan.nvme && !plan.virtio_disk;
+            let nvme_failure = self.nvme_failure.lock().unwrap().clone().filter(|_| on_nvme);
             let start_failure = || self.start_failure.lock().unwrap().clone();
             virtio_failure.or(nvme_failure).or_else(start_failure).map_or(Ok(()), Err)
         }
@@ -90,5 +95,11 @@ pub mod stand_in {
 
 #[cfg(test)]
 mod drive_tests;
+#[cfg(test)]
+mod native_throwaway_tests;
+#[cfg(test)]
+mod stale_tests;
+#[cfg(test)]
+mod system_drive_tests;
 #[cfg(test)]
 mod tests;

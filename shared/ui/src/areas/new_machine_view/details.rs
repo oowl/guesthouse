@@ -172,7 +172,7 @@ fn play_row(on: bool, details: &DetailsVm, cx: &PageCx) -> Div {
     row(cx, text, &explain, Some(switch.into_any_element()), None)
 }
 
-/// The sizes, where the disk goes, the card and its driver.
+/// The sizes, where the disk goes, the card and its driver, and what runs it.
 fn hardware(details: &DetailsVm, cx: &PageCx) -> Section {
     let ready = details.ready;
     let number =
@@ -200,6 +200,13 @@ fn hardware(details: &DetailsVm, cx: &PageCx) -> Section {
         let cards = cx.choices("nm-card", labels, *chosen, ready, |n| act(NewMachineAction::ChooseCard(n)));
         setting_block("Graphics Card", note, div().flex().child(cards).into_any_element(), cx.p)
     });
+    let backend = details.backend.as_ref().map(|backend| {
+        let labels = ["QEMU", "Native (Experimental)"].map(String::from);
+        let can = ready && backend.can_choose;
+        let choose = |n| act(NewMachineAction::ChooseNative(n == 1));
+        let choices = cx.choices("nm-backend", &labels, usize::from(backend.native), can, choose);
+        setting_block("Backend", &backend.note, div().flex().child(choices).into_any_element(), cx.p)
+    });
     section("Hardware", cx.p)
         .child(number("Cores", "nm-cores", &details.cores, "", 1, NewMachineAction::Cores))
         .child(number("Memory", "nm-ram", &details.ram, " GiB", 1, NewMachineAction::Ram))
@@ -207,6 +214,7 @@ fn hardware(details: &DetailsVm, cx: &PageCx) -> Section {
         .child(setting_row("Disk Location", &details.place, place, cx.p))
         .children(card)
         .children(driver_row(details, cx))
+        .children(backend)
 }
 
 /// AMD's or Intel's driver, taken out of the maker's installer.

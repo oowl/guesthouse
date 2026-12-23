@@ -7,6 +7,7 @@ use crate::actions::Task;
 use crate::machine::Kind;
 use crate::testing::{Scratch, scratch_context};
 use crate::vm_host::stand_in::RecordingHost;
+use std::process::Command;
 
 const NEEDS_A_NAME: &str = "A snapshot needs a name of up to 60 characters.";
 const ALREADY: &str = "There is already a snapshot with that name.";

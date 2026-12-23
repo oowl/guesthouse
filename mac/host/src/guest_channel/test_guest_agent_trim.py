@@ -67,11 +67,11 @@ class TrimCachesTests(unittest.TestCase):
     def ask(self, **fields):
         return HELPER["handle"]({"op": "trim_caches", **fields}, HELPER["Drops"]())
 
-    def test_hello_reports_helper_version_6(self):
+    def test_hello_reports_the_helper_version(self):
         reply = HELPER["handle"]({"op": "hello"}, HELPER["Drops"]())
         self.assertTrue(reply["ok"])
         self.assertEqual(reply["guest"], "linux")
-        self.assertEqual(reply["version"], 6)
+        self.assertEqual(reply["version"], HELPER["HELPER_VERSION"])
 
     def test_warn_drops_clean_pagecache_without_compaction(self):
         reply = self.ask(level="warn")

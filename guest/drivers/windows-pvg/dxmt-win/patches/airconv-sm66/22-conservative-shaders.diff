@@ -1,0 +1,557 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/shaders/air_conservative.metal b/src/airconv/shaders/air_conservative.metal
+new file mode 100644
+index 0000000..01dda7a
+--- /dev/null
++++ b/src/airconv/shaders/air_conservative.metal
+@@ -0,0 +1,550 @@
++#include <metal_stdlib>
++
++using namespace metal;
++
++// Conservative rasterization (D3D12 tier 1) for a rasterizer that only tests pixel centers.
++//
++// A pixel touches a triangle exactly when its center lies in the triangle's Minkowski sum with a pixel-sized
++// square. For a convex polygon of n vertices that sum is a convex polygon of n + 4 vertices, each a vertex of the
++// original moved by half a pixel in x and y. This is what is drawn: no pixel is missed, corners do not run out as
++// they do when only the edges are moved, and nothing is left for the pixel shader to discard.
++//
++// Every new vertex lies in the plane of the original triangle (position and attributes are its plane equations,
++// extrapolated), so the rasterizer's interpolation gives each pixel what the original triangle has there. The
++// triangle is clipped here first (w, near and far, and a guard band around the viewport): the pixels next to the
++// clipped edge are touched too, although the plane at their centers is already outside of the depth range.
++//
++// The arithmetic is done in pixels, relative to the center of the viewport, y up. Build with -fno-fast-math: some
++// of it relies on the rounding of each operation.
++
++// an additional margin against rounding here and in the rasterizer's 1/256 pixel grid; tier 1 allows half a pixel
++constant float kMargin = 1.0f / 64;
++constant float kMostMargin = 0.25f;
++
++constant int kMaxPolygon = 10; // a triangle clipped by 7 planes
++constant int kMaxVertices = 16; // its sum with the square, n + 4, and two where that is cut in two
++
++struct Corner {
++  float4 p;   // homogeneous, xy in pixels
++  int edge;   // the line from this vertex to the next: 0..2 opposite to vertex 0..2, 3.. a clip plane
++  bool clipped;
++};
++
++// a * b - c * d without the cancellation of the rounded products
++static float diff_of_products(float a, float b, float c, float d) {
++  float cd = c * d;
++  return fma(a, b, -cd) - fma(c, d, -cd);
++}
++
++static float3 cross_exact(float3 a, float3 b) {
++  return float3(
++      diff_of_products(a.y, b.z, a.z, b.y), diff_of_products(a.z, b.x, a.x, b.z),
++      diff_of_products(a.x, b.y, a.y, b.x)
++  );
++}
++
++// >= 0 inside of clip plane k
++static float plane_distance(int k, float4 p, float w_min, float2 guard) {
++  switch (k) {
++  case 3: return p.w - w_min;
++  case 4: return p.z;
++  case 5: return p.w - p.z;
++  case 6: return fma(guard.x, p.w, p.x);
++  case 7: return fma(guard.x, p.w, -p.x);
++  case 8: return fma(guard.y, p.w, p.y);
++  default: return fma(guard.y, p.w, -p.y);
++  }
++}
++
++// A place on the rasterizer's grid of 1/256 pixel. A quarter of a step off, so that the rounding of what follows
++// (times w, divided by w) does not change where it lands.
++static float2 on_grid(float2 p) {
++  return (floor(p * 256) + 0.25f) / 256;
++}
++
++// The triangle's plane equations. The weights of the three vertices divided by w are affine in screen space: the
++// inverse of the matrix of (x, y, w). Their sum is 1 / w. Scaled by a power of two near the largest w to stay in range.
++struct Plane {
++  float3 e[3];   // weight / w of a vertex at p: dot(e, (p - origin, 1)) * scale
++  float3 recip;  // 1 / w, times scale
++  float3 depth;  // z / w
++  float2 origin; // a place near the triangle
++  float scale;
++  float det;     // > 0 when the triangle winds counterclockwise
++
++  bool set(thread const float4 *position, thread const float4 *v, float2 near, float2 half_size) thread {
++    uint exponent = as_type<uint>(max3(abs(v[0].w), abs(v[1].w), abs(v[2].w))) & 0x7f800000;
++    scale = as_type<float>((254u << 23) - clamp(exponent, 1u << 23, 253u << 23));
++    // From the positions as they came, so that the sign, the side the triangle shows, is as exact as they are.
++    float2 center = near / half_size;
++    origin = center * half_size;
++    float3 r[3];
++    for (int i = 0; i < 3; i++)
++      r[i] = float3(fma(-center, float2(v[i].w), position[i].xy), v[i].w) * scale;
++    e[0] = cross_exact(r[1], r[2]);
++    e[1] = cross_exact(r[2], r[0]);
++    e[2] = cross_exact(r[0], r[1]);
++    // three equal expressions, the best conditioned one
++    float3 size = float3(length_squared(r[0]), length_squared(r[1]), length_squared(r[2]));
++    det = size.x <= size.y && size.x <= size.z ? dot(e[0], r[0]) : size.y <= size.z ? dot(e[1], r[1]) : dot(e[2], r[2]);
++    if (det == 0 || !isfinite(det) || !isfinite(1 / det))
++      return false;
++    for (int i = 0; i < 3; i++)
++      e[i] = e[i] / det / float3(half_size, 1);
++    recip = e[0] + e[1] + e[2];
++    depth = (e[0] * v[0].z + e[1] * v[1].z + e[2] * v[2].z) * scale;
++    return true;
++  }
++
++  // One vertex of the result. held: 1 / w is `least` here instead of the plane's.
++  void write(thread const float4 *v, float2 at, float2 half_size, float least, bool held, thread float *o) thread const {
++    float3 x = float3(at - origin, 1);
++    float q1 = dot(e[1], x), q2 = dot(e[2], x), exact = dot(recip, x);
++    float used = held ? least : max(exact, least * 0.5f);
++    float w = 1 / (used * scale);
++    float2 perspective = float2(q1, q2) / used;
++    float z;
++    if (used == exact)
++      z = v[0].z + perspective.x * (v[1].z - v[0].z) + perspective.y * (v[2].z - v[0].z);
++    else
++      z = dot(depth, x) * w;
++    o[0] = at.x / half_size.x * w;
++    o[1] = at.y / half_size.y * w;
++    o[2] = z;
++    o[3] = w;
++    o[4] = perspective.x;
++    o[5] = perspective.y;
++    o[6] = q1 * v[1].w * scale;
++    o[7] = q2 * v[2].w * scale;
++    o[8] = exact / used;
++  }
++};
++
++struct Outline {
++  float2 at[kMaxPolygon + 6];
++  int kind[kMaxPolygon + 6]; // 1, or 2 and 3 for the corners two parts share
++  int size;
++
++  void add(float2 p, int k) thread {
++    if (size < kMaxPolygon + 6) {
++      at[size] = p;
++      kind[size++] = k;
++    }
++  }
++
++  // > 0 where corner i turns counterclockwise, as all do in a convex outline
++  float turn(int i) thread {
++    float2 a = at[i == 0 ? size - 1 : i - 1], b = at[i], c = at[i + 1 == size ? 0 : i + 1];
++    return diff_of_products(b.x - a.x, c.y - b.y, b.y - a.y, c.x - b.x);
++  }
++
++  // Corners the grid turned inward or put on a line with their neighbors go: triangles of the fan would lie on each
++  // other there. It moves the outline by less than the margin.
++  void tidy() thread {
++    for (int i = 0, good = 0; good < size && size > 3;) {
++      if (kind[i] == 1 && turn(i) <= 0) {
++        for (int k = i + 1; k < size; k++) {
++          at[k - 1] = at[k];
++          kind[k - 1] = kind[k];
++        }
++        size--;
++        i = i == 0 ? size - 1 : i - 1; // the neighbor before it, again
++        good = max(good - 2, 0);
++      } else {
++        i = i + 1 >= size ? 0 : i + 1;
++        good++;
++      }
++    }
++  }
++};
++
++// Which corner of the square an edge of a counterclockwise polygon is moved to: 0 for normals from right to top, and on.
++static int edge_corner(float2 d) {
++  float2 normal = float2(d.y, -d.x);
++  return normal.x > 0 && normal.y >= 0 ? 0 : normal.x <= 0 && normal.y > 0 ? 1 : normal.x < 0 ? 2 : 3;
++}
++
++constant uint kUsual = ~0u;
++
++// The usual triangle: nothing to clip, not at the horizon, one sample. Gives the same as the rest of
++// conservative_triangle with much less memory, or kUsual when it is not one.
++static uint usual_triangle(thread const float4 *position, thread const float4 *v, float2 half_size, uint depth_clip,
++                           float2 guard, float w_min, thread float *vertices, thread uint *indices) {
++  for (int i = 0; i < 3; i++) {
++    float4 p = v[i];
++    if (p.w < w_min || (depth_clip && (p.z < 0 || p.z > p.w)) || any(abs(p.xy) > guard * p.w))
++      return kUsual;
++  }
++  float2 s0 = v[0].xy / v[0].w, s1 = v[1].xy / v[1].w, s2 = v[2].xy / v[2].w;
++  Plane plane;
++  if (!plane.set(position, v, s0, half_size))
++    return 0;
++  bool flip = plane.det < 0;
++  float2 s[3] = {s0, flip ? s2 : s1, flip ? s1 : s2};
++  float2 far = max3(abs(s0), abs(s1), abs(s2));
++  float grow = 0.5f + min(kMargin + max(far.x, far.y) * 0x1p-21f, kMostMargin);
++  int corner[3] = {edge_corner(s[1] - s[0]), edge_corner(s[2] - s[1]), edge_corner(s[0] - s[2])};
++  float2 at[7];
++  int m = 0;
++  for (int i = 0; i < 3; i++) {
++    int q = corner[i == 0 ? 2 : i - 1];
++    int steps = (corner[i] - q) & 3;
++    if (steps == 3 || m + steps >= 7) // rounding turned a sliver over
++      return kUsual;
++    for (int k = 0; k <= steps; k++, q = (q + 1) & 3)
++      at[m++] = on_grid(s[i] + float2(q == 0 || q == 3 ? grow : -grow, q < 2 ? grow : -grow));
++  }
++  if (m != 7)
++    return kUsual;
++  float least = min3(
++                    dot(plane.recip, float3(s0 - plane.origin, 1)), dot(plane.recip, float3(s1 - plane.origin, 1)),
++                    dot(plane.recip, float3(s2 - plane.origin, 1))
++                ) * (1.0f / 16);
++  float2 before = at[0] - at[6];
++  bool usual = least > 0;
++  for (int i = 0; i < 7; i++) {
++    float2 after = at[i == 6 ? 0 : i + 1] - at[i];
++    usual = usual && diff_of_products(before.x, after.y, before.y, after.x) >= 0 &&
++            dot(plane.recip, float3(at[i] - plane.origin, 1)) >= least;
++    before = after;
++  }
++  if (!usual)
++    return kUsual;
++  for (int i = 0; i < 7; i++)
++    plane.write(v, at[i], half_size, least, false, vertices + i * 9);
++  for (int i = 0; i < 5; i++) {
++    indices[i * 3] = 0;
++    indices[i * 3 + 1] = flip ? i + 2 : i + 1;
++    indices[i * 3 + 2] = flip ? i + 1 : i + 2;
++  }
++  return 7 | 5 << 16;
++}
++
++// position: the triangle's three clip space positions. viewport: width, height, left and top in pixels. depth_clip:
++// DepthClipEnable. samples: the largest distance of a sample from the pixel's center in x or y (0 without
++// multisampling), added to the square's half size so that every sample of a touched pixel is covered.
++// vertices: up to 16, 9 floats each: the clip space position, the perspective correct weights of vertex 1 and 2
++// (vertex 0 has the rest), the linear weights of vertex 1 and 2, and the plane's 1 / w over the one used, which is 1 up
++// to where that is held and passes 0 at the horizon.
++// indices: up to 16 triangles.
++// touched: only written when samples > 0. Which pixels really touch the triangle, for the pixel shader: six times a, b, c
++// with a * x + b * y + c >= 0, x and y the pixel's center in the render target, then the least x, y and the largest x, y.
++// Returns the number of vertices | the number of triangles << 16. The triangles wind like the original.
++uint conservative_triangle(thread const float4 *position, float4 viewport, uint depth_clip, float samples,
++                           thread float *vertices, thread uint *indices,
++                           thread float *touched) asm("dxmt.conservative_triangle");
++
++uint conservative_triangle(thread const float4 *position, float4 viewport, uint depth_clip, float samples,
++                           thread float *vertices, thread uint *indices, thread float *touched) {
++  float2 half_size = abs(viewport.xy) * 0.5f;
++  if (!(half_size.x > 0) || !(half_size.y > 0))
++    return 0;
++
++  float4 v[3];
++  float most_w = 0;
++  for (int i = 0; i < 3; i++) {
++    v[i] = position[i] * float4(half_size, 1, 1);
++    if (!all(isfinite(v[i])))
++      return 0;
++    most_w = max(most_w, v[i].w);
++  }
++  if (!(most_w > 0))
++    return 0;
++
++  // The part in front of the eye, in the depth range and near the viewport. Vertices that are not cut stay as
++  // they are, so most triangles skip all of this.
++  float w_min = most_w * 0x1p-20f;
++  float2 guard = half_size * 8 + 16;
++  if (!(samples > 0)) {
++    uint usual = usual_triangle(position, v, half_size, depth_clip, guard, w_min, vertices, indices);
++    if (usual != kUsual)
++      return usual;
++  }
++  Corner polygon[kMaxPolygon];
++  int n = 3;
++  for (int i = 0; i < 3; i++) {
++    polygon[i].p = v[i];
++    polygon[i].edge = (i + 2) % 3;
++    polygon[i].clipped = false;
++  }
++  for (int k = 3; k < 10; k++) {
++    if (!depth_clip && (k == 4 || k == 5))
++      continue;
++    float d[kMaxPolygon];
++    bool any_out = false, any_in = false;
++    for (int i = 0; i < n; i++) {
++      d[i] = plane_distance(k, polygon[i].p, w_min, guard);
++      any_out |= d[i] < 0;
++      any_in |= d[i] >= 0;
++    }
++    if (!any_in)
++      return 0;
++    if (!any_out)
++      continue;
++    Corner next[kMaxPolygon];
++    int m = 0;
++    for (int i = 0; i < n; i++) {
++      int j = i + 1 == n ? 0 : i + 1;
++      if (d[i] >= 0 && m < kMaxPolygon)
++        next[m++] = polygon[i];
++      if ((d[i] >= 0) != (d[j] >= 0) && m < kMaxPolygon) {
++        Corner c;
++        float t = d[i] / (d[i] - d[j]);
++        c.p = t < 0.5f ? fma(polygon[j].p - polygon[i].p, float4(t), polygon[i].p)
++                       : fma(polygon[i].p - polygon[j].p, float4(d[j] / (d[j] - d[i])), polygon[j].p);
++        c.edge = d[i] >= 0 ? k : polygon[i].edge;
++        c.clipped = true;
++        next[m++] = c;
++      }
++    }
++    n = m;
++    for (int i = 0; i < n; i++)
++      polygon[i] = next[i];
++  }
++
++  // Screen positions, and an origin near the triangle for its plane equations.
++  float2 s[kMaxPolygon];
++  for (int i = 0; i < n; i++) {
++    float w = max(polygon[i].p.w, w_min);
++    s[i] = clamp(polygon[i].p.xy / w, -guard, guard);
++  }
++  int first = 0;
++  for (int i = 0; i < n; i++) {
++    if (!polygon[i].clipped)
++      first = i;
++  }
++
++  Plane plane;
++  if (!plane.set(position, v, s[first], half_size))
++    return 0; // no area: tier 1 allows culling these
++  // Lines: >= 0 on the inside. Cut corners are put where their two lines meet, which is more exact than the cut
++  // of an edge whose ends can be far away.
++  float2 origin = plane.origin;
++  float3 recip = plane.recip, depth = plane.depth;
++  float det = plane.det;
++  float3 line[10];
++  for (int i = 0; i < 3; i++)
++    line[i] = plane.e[i];
++  line[3] = recip;
++  line[4] = depth;
++  line[5] = float3(-depth.xy, 1 - depth.z);
++  line[6] = float3(1, 0, guard.x + origin.x);
++  line[7] = float3(-1, 0, guard.x - origin.x);
++  line[8] = float3(0, 1, guard.y + origin.y);
++  line[9] = float3(0, -1, guard.y - origin.y);
++  for (int i = 0; i < n; i++) {
++    if (!polygon[i].clipped)
++      continue;
++    int in = polygon[i == 0 ? n - 1 : i - 1].edge, out = polygon[i].edge;
++    if (in == 3 || out == 3 || in == out)
++      continue;
++    float3 a = line[in], b = line[out];
++    float3 meet = cross_exact(a / max(abs(a.x), abs(a.y)), b / max(abs(b.x), abs(b.y)));
++    if (!(abs(meet.z) > 0x1p-10f))
++      continue;
++    float2 at = meet.xy / meet.z + origin;
++    if (all(isfinite(at)))
++      s[i] = clamp(at, -guard, guard);
++  }
++
++  // Counterclockwise, whichever way the triangle faces.
++  float most = 0, least_recip = INFINITY;
++  for (int i = 0; i < n; i++) {
++    most = max(most, max(abs(s[i].x), abs(s[i].y)));
++    least_recip = min(least_recip, dot(recip, float3(s[i] - origin, 1)));
++  }
++  least_recip = max(least_recip, 0.0f);
++  if (det < 0) {
++    for (int i = 0; i < n / 2; i++) {
++      float2 t = s[i];
++      s[i] = s[n - 1 - i];
++      s[n - 1 - i] = t;
++    }
++  }
++
++  // The outermost vertex to the right, top, left and bottom. Between them each vertex is moved toward one corner
++  // of the square.
++  int extreme[5];
++  int walk = 0;
++  for (int attempt = 0; attempt < 2; attempt++) {
++    for (int q = 0; q < 4; q++)
++      extreme[q] = 0;
++    for (int i = 1; i < n; i++) {
++      float2 a = s[i], right = s[extreme[0]], top = s[extreme[1]], left = s[extreme[2]], bottom = s[extreme[3]];
++      if (a.x > right.x || (a.x == right.x && a.y > right.y))
++        extreme[0] = i;
++      if (a.y > top.y || (a.y == top.y && a.x < top.x))
++        extreme[1] = i;
++      if (a.x < left.x || (a.x == left.x && a.y < left.y))
++        extreme[2] = i;
++      if (a.y < bottom.y || (a.y == bottom.y && a.x > bottom.x))
++        extreme[3] = i;
++    }
++    extreme[4] = extreme[0];
++    walk = 0;
++    for (int q = 0; q < 4; q++)
++      walk += (extreme[q + 1] - extreme[q] + n) % n;
++    if (walk <= n)
++      break;
++    // a sliver that rounding turned over
++    for (int i = 0; i < n / 2; i++) {
++      float2 t = s[i];
++      s[i] = s[n - 1 - i];
++      s[n - 1 - i] = t;
++    }
++  }
++
++  float margin = min(kMargin + most * 0x1p-21f, kMostMargin);
++  float reach = 0.5f + margin;
++  float grow = samples > 0 ? reach + samples + kMargin : reach; // (every sample of what the pixel shader keeps)
++  Outline sum;
++  sum.size = 0;
++  for (int q = 0; q < 4; q++) {
++    float2 corner = float2(q == 0 || q == 3 ? grow : -grow, q < 2 ? grow : -grow);
++    int i = extreme[q];
++    for (int step = 0; step <= n; step++) {
++      if (sum.size < n + 4)
++        sum.add(on_grid(s[i] + corner), 1);
++      if (i == extreme[q + 1])
++        break;
++      i = i + 1 == n ? 0 : i + 1;
++    }
++  }
++  sum.tidy();
++
++  // Half a pixel further the plane may already have passed the horizon (1 / w <= 0). The attributes have no meaning
++  // there, but the pixels must be drawn: 1 / w is held at a small positive value. The polygon is split where that
++  // begins, so that nothing changes on this side of the line.
++  float least = least_recip * (1.0f / 16);
++  if (!(least > 0))
++    return 0;
++  float2 corner[2] = {0, 0}; // where the outline crosses that line
++  int cuts = 0;
++  for (int i = 0; i < sum.size; i++) {
++    float2 a = sum.at[i], b = sum.at[i + 1 == sum.size ? 0 : i + 1];
++    float da = dot(recip, float3(a - origin, 1)) - least, db = dot(recip, float3(b - origin, 1)) - least;
++    if ((da >= 0) != (db >= 0) && cuts < 2)
++      corner[cuts++] = on_grid(clamp(a + (b - a) * (da / (da - db)), min(a, b), max(a, b)));
++  }
++  // (less than that is no more than a corner's tip)
++  bool beyond = cuts == 2 && distance(corner[0], corner[1]) > 1.0f / 32;
++  float2 at[kMaxVertices];
++  bool held[kMaxVertices];
++  int m = 0, count = 0;
++  bool flip = det < 0;
++  int cut[2] = {0, 0};
++  for (int part = 0; part < (beyond ? 2 : 1); part++) {
++    Outline piece;
++    if (!beyond) {
++      piece = sum;
++    } else {
++      piece.size = 0;
++      cuts = 0;
++      for (int i = 0; i < sum.size; i++) {
++        float2 a = sum.at[i], b = sum.at[i + 1 == sum.size ? 0 : i + 1];
++        float da = dot(recip, float3(a - origin, 1)) - least, db = dot(recip, float3(b - origin, 1)) - least;
++        if ((da >= 0) == (part == 0))
++          piece.add(a, 1);
++        if ((da >= 0) != (db >= 0) && cuts < 2) {
++          // the two corners on the line belong to both parts
++          piece.add(corner[cuts], 2 + cuts);
++          cuts++;
++        }
++      }
++      piece.tidy();
++    }
++    int index[kMaxPolygon + 6];
++    for (int i = 0; i < piece.size; i++) {
++      int kind = piece.kind[i];
++      if (part == 1 && kind >= 2) {
++        index[i] = cut[kind - 2];
++        continue;
++      }
++      if (m == kMaxVertices)
++        return 0;
++      if (kind >= 2)
++        cut[kind - 2] = m;
++      at[m] = piece.at[i];
++      held[m] = part == 1;
++      index[i] = m++;
++    }
++    // A shared corner can lie a little inside of its neighbors' line in one of the parts. A fan around it still
++    // does not lie on itself.
++    int first = 0;
++    for (int i = 1; beyond && i < piece.size; i++)
++      first = piece.kind[i] >= 2 && (piece.kind[first] < 2 || piece.turn(i) < piece.turn(first)) ? i : first;
++    for (int i = 1; i + 1 < piece.size; i++) {
++      int a = index[(first + i) % piece.size], b = index[(first + i + 1) % piece.size];
++      indices[count * 3] = index[first];
++      indices[count * 3 + 1] = flip ? b : a;
++      indices[count * 3 + 2] = flip ? a : b;
++      count++;
++    }
++  }
++
++  if (samples > 0) {
++    float2 middle = viewport.zw + viewport.xy * 0.5f;
++    float2 low = s[0], high = s[0];
++    for (int i = 1; i < n; i++) {
++      low = min(low, s[i]);
++      high = max(high, s[i]);
++    }
++    for (int k = 0; k < 6; k++) {
++      float3 l = line[k];
++      float slope = abs(l.x) + abs(l.y);
++      if ((k > 3 && !depth_clip) || !(slope > 0)) {
++        l = float3(0, 0, 1);
++      } else {
++        l /= slope;
++        l.z += reach - dot(l.xy, origin);
++      }
++      touched[k * 3] = l.x;
++      touched[k * 3 + 1] = -l.y;
++      touched[k * 3 + 2] = l.z - l.x * middle.x + l.y * middle.y;
++    }
++    touched[18] = middle.x + low.x - reach;
++    touched[19] = middle.y - high.y - reach;
++    touched[20] = middle.x + high.x + reach;
++    touched[21] = middle.y - low.y + reach;
++
++    // The pixel shader decides, so one triangle around all of it will do, and is better: where the triangles of the
++    // outline meet, a pixel would be shaded once for each, with a part of its samples. It must not reach the
++    // horizon. (Of the outline only what the viewport shows is needed.)
++    low = max(low - grow, -half_size - 1);
++    high = min(high + grow, half_size + 1);
++    if (any(low >= high))
++      return 0;
++    float2 legs = (high - low) * 2 + 1;
++    float2 best = 0;
++    float farthest = 0;
++    for (int k = 0; k < 4; k++) {
++      float2 side = float2(k & 1 ? -1 : 1, k & 2 ? -1 : 1);
++      float2 corner = select(high, low, side > 0);
++      float most_far = min3(
++          dot(recip, float3(corner - origin, 1)), dot(recip, float3(corner + float2(side.x * legs.x, 0) - origin, 1)),
++          dot(recip, float3(corner + float2(0, side.y * legs.y) - origin, 1))
++      );
++      if (most_far > farthest) {
++        farthest = most_far;
++        best = side;
++      }
++    }
++    float held = least_recip * (1.0f / 16);
++    if (farthest >= held && held > 0) {
++      float2 corner = select(high, low, best > 0);
++      plane.write(v, corner, half_size, held, false, vertices);
++      plane.write(v, corner + float2(best.x * legs.x, 0), half_size, held, false, vertices + 9);
++      plane.write(v, corner + float2(0, best.y * legs.y), half_size, held, false, vertices + 18);
++      bool turned = (best.x * best.y > 0) != (det > 0);
++      indices[0] = 0;
++      indices[1] = turned ? 2 : 1;
++      indices[2] = turned ? 1 : 2;
++      return 3 | 1 << 16;
++    }
++  }
++
++  for (int i = 0; i < m; i++)
++    plane.write(v, at[i], half_size, least, held[i], vertices + i * 9);
++
++  return uint(m) | uint(count) << 16;
++}

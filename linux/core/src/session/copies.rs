@@ -218,10 +218,17 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.backend.copy_staging_after(&mut services!(self), copy, &after, wait)
     }
 
-    /// Waits until the copy under way ends, as the backend waits. The backend gives up on a dead
-    /// channel by itself.
+    /// Waits for the copy under way to end, and gives how it ended. It does end, as the backend gives
+    /// up a copy whose channel is dead.
     pub(super) fn wait_for_copy(&mut self) -> Status {
-        self.backend.wait_staging_copy(&mut services!(self))
+        loop {
+            let ended = self.backend.poll_staging_copy(&mut services!(self), Instant::now());
+            if let Some(status) = ended {
+                return status;
+            }
+            // A copy takes microseconds, far less than any sleep.
+            std::hint::spin_loop();
+        }
     }
 
     /// The copy into the frame ring comes only after a staging copy that went well.

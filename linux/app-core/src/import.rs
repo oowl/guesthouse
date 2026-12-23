@@ -6,7 +6,10 @@
 //! - The settings are read into a machine's own type, and only what isn't this PC's is taken from
 //!   them. Paths, the shared folder, host drives, port forwards, the bridge and the jail's setting
 //!   are this PC's, and come from here or not at all. The MAC and the card are chosen here.
-//! - The disk must be a qcow2 that stands alone: no backing file and no data file, which could name
+//! - A machine from the native backend stays on it, with a raw disk, which names no file whatever is in
+//!   it: a raw disk is only ever read as one. Its packed parts are checked as they are written, as
+//!   [`crate::disk_image::packed`] says.
+//! - Any other disk must be a qcow2 that stands alone: no backing file and no data file, which could name
 //!   any file of this PC's for QEMU to read. Its snapshots must have the names the app gives them,
 //!   as each name becomes the name of a file. qemu-img reads it under limits of time and memory.
 //! - The agent's token and the account's password must look like what the app makes, and the guest
@@ -14,18 +17,25 @@
 
 use crate::carry::{Member, Reader};
 use crate::context::Context;
+use crate::disk_image::format::RAW_DISK_FILE;
 use crate::disk_image::header::{check_stands_alone, looks_like_qcow2};
+use crate::disk_image::limited_qemu_img;
+use crate::disk_image::packed::Unpacking;
+use crate::disk_image::whole::Room;
 use crate::duplicate::{Staging, sweep_abandoned};
 use crate::failure::{Failure, Result};
+use crate::firmware::check_settings_size;
 use crate::gpu_maker::GpuMaker;
 use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE, new_id, unused_mac};
 use crate::log::write_log;
 use crate::machine::{Kind, MACHINE_FILE, Machine};
+use crate::native_limits::check_native;
 use crate::network::Mode;
 use crate::render_cards::render_cards;
 use crate::settings::{max_vram_gib_for, write_json};
 use crate::token_change::plan_token_change_at;
+use crate::vmm_backend::VmmBackend;
 use guesthouse_snapshot_core::linux_host::is_snapshot_tag;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -33,7 +43,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// What the settings can't be bigger than, far over any machine's.
 const MOST_SETTINGS_BYTES: u64 = 256 << 10;
@@ -41,12 +50,8 @@ const MOST_SETTINGS_BYTES: u64 = 256 << 10;
 const MOST_FILES: usize = 10_000;
 /// Left free beside the machine, so the drive isn't filled to its last byte.
 const SPARE_GIB: f64 = 2.0;
-/// What qemu-img may take reading a disk from elsewhere, as a disk made to trip it up could
-/// otherwise take all of this PC's memory or time.
-const QEMU_IMG_MEMORY: &str = "--as=2147483648";
-const QEMU_IMG_SECONDS: &str = "--cpu=60";
-/// The same for time spent waiting, which a limit on the CPU doesn't count.
-const QEMU_IMG_WAIT: &str = "120";
+/// How long qemu-img may read what a disk from elsewhere is.
+const QEMU_IMG_SECONDS: u64 = 120;
 const TOKEN_FILE: &str = "guest.token";
 const PRIVATE: u32 = 0o600;
 
@@ -79,6 +84,7 @@ fn machine_from(
         [&carried.share, &carried.disk_folder, &carried.only_through, &carried.dns, &carried.iso];
     if host_specific.iter().any(|value| names_its_pc(value))
         || !carried.drives.is_empty()
+        || carried.starts_from_drive()
         || !carried.forwards.is_empty()
     {
         notes.push(
@@ -114,6 +120,8 @@ fn machine_from(
             || Failure::new("The export names its Android data disk in a way that can't be made safely."),
         )?,
     };
+    // One whose settings said native, and whose disk was still a qcow2, is a machine for QEMU.
+    let native = accepted::is_native(carried);
     // Only what is the guest's own or a choice about how it shows is taken, field by field, so a
     // setting added later is this PC's until it's added here.
     let mut machine = Machine {
@@ -149,10 +157,23 @@ fn machine_from(
         android_data,
         android_play: carried.android_play,
         throwaway: carried.throwaway,
-        ..Machine::new(&id, name.trim(), &in_folder(DISK_FILE), &vars)
+        vmm_backend: if native { VmmBackend::Native } else { VmmBackend::Qemu },
+        ..Machine::new(&id, name.trim(), &in_folder(if native { RAW_DISK_FILE } else { DISK_FILE }), &vars)
     };
     if carried.network_mode == Mode::Bridged {
         notes.push("It was on a bridge there, and is on NAT here. Its network settings can put it on a bridge of this PC's.".to_owned());
+    }
+    if native {
+        notes.push(match check_native(context, &machine) {
+            Ok(()) => "It runs on the native backend, as it did there.".to_owned(),
+            Err(why) => format!(
+                "It is for the native backend, as it was there, and can't start on it here. {why} guesthouse-vm \
+                 set {} backend qemu moves it to QEMU.",
+                machine.id
+            ),
+        });
+    } else if carried.vmm_backend == VmmBackend::Native {
+        notes.push("It ran on the native backend there, and runs on QEMU here.".to_owned());
     }
     choose_card(context, &mut machine, carried, notes)?;
     fit_to_this_pc(context, &mut machine, notes);
@@ -223,9 +244,16 @@ fn read_settings(reader: &mut Reader<BufReader<File>>) -> Result<Machine> {
     })
 }
 
-/// Makes one file of the export in `folder`, new, for this user alone.
-fn write_member(reader: &mut Reader<BufReader<File>>, member: &Member, folder: &Path) -> Result<()> {
-    let path = folder.join(&member.path);
+/// Makes one file of the export in `folder`, as `name`, new, for this user alone.
+fn write_member(
+    reader: &mut Reader<BufReader<File>>,
+    member: &Member,
+    folder: &Path,
+    name: &Path,
+    packed: bool,
+    room: &mut Room,
+) -> Result<()> {
+    let path = folder.join(name);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -235,6 +263,12 @@ fn write_member(reader: &mut Reader<BufReader<File>>, member: &Member, folder: &
         .mode(PRIVATE)
         .open(&path)
         .map_err(|error| Failure(format!("{} could not be made: {error}", member.path.display())))?;
+    if packed {
+        let mut disk = Unpacking::into(&file, room);
+        reader.copy_to(member, &mut disk)?;
+        return disk.finish();
+    }
+    room.take(member.size)?;
     let mut out = BufWriter::new(file);
     reader.copy_to(member, &mut out)?;
     out.flush()?;
@@ -243,9 +277,8 @@ fn write_member(reader: &mut Reader<BufReader<File>>, member: &Member, folder: &
 
 /// What qemu-img says of a disk from elsewhere, read as a qcow2 whatever it looks like.
 fn disk_from_elsewhere(disk: &Path) -> Result<Value> {
-    let looked = Command::new("timeout")
-        .args([QEMU_IMG_WAIT, "prlimit", QEMU_IMG_MEMORY, QEMU_IMG_SECONDS, "--"])
-        .args(["qemu-img", "info", "-f", "qcow2", "--output=json"])
+    let looked = limited_qemu_img(QEMU_IMG_SECONDS)
+        .args(["info", "-f", "qcow2", "--output=json"])
         .arg(disk)
         .output()?;
     if !looked.status.success() {
@@ -337,6 +370,7 @@ fn make(
     let folder = staging.folder();
     let mut seen = BTreeSet::new();
     let mut left_out = 0;
+    let mut room = Room::of(&folder)?;
     while let Some(member) = reader.next_file()? {
         if member.path == Path::new(MACHINE_FILE)
             || !seen.insert(member.path.clone())
@@ -352,14 +386,20 @@ fn make(
             left_out += 1;
             continue;
         };
-        if handling == accepted::Handling::Small {
-            accepted::small_enough(&member.path, member.size)?;
-        }
-        write_member(reader, &member, &folder)?;
-        // Anything that is a qcow2 may be opened as one, as an OpenCore image is.
-        let written = folder.join(&member.path);
-        if looks_like_qcow2(&written) {
+        accepted::small_enough(&member.path, handling, member.size)?;
+        let packed = handling == accepted::Handling::Packed;
+        let name = if packed { member.path.with_extension("") } else { member.path.clone() };
+        write_member(reader, &member, &folder, &name, packed, &mut room)?;
+        // Anything that is a qcow2 may be opened as one, as an OpenCore image is. A raw disk never is, and
+        // its guest can have made it look like one.
+        let written = folder.join(&name);
+        if packed {
+            seen.insert(name);
+        } else if looks_like_qcow2(&written) {
             check_stands_alone(&written)?;
+        }
+        if handling == accepted::Handling::Settings {
+            check_settings_size(&written)?;
         }
     }
     let wanted: Vec<PathBuf> = [
@@ -372,12 +412,15 @@ fn make(
     .filter(|path| !path.is_empty())
     .filter_map(|path| Path::new(path).strip_prefix(machine.folder(context)).ok().map(Path::to_owned))
     .collect();
-    if let Some(missing) = wanted.iter().find(|path| !seen.contains(*path)) {
+    // What was made, and not only named: a file that is left out has its name in there too.
+    if let Some(missing) = wanted.iter().find(|path| !folder.join(path).is_file()) {
         return Err(Failure(format!("The export has no {}, which the machine needs.", missing.display())));
     }
-    step("Checking the disk");
-    check_disk(&folder.join(DISK_FILE))?;
-    accepted::finish(&folder, notes)?;
+    if machine.vmm_backend != VmmBackend::Native {
+        step("Checking the disk");
+        check_disk(&folder.join(DISK_FILE))?;
+    }
+    accepted::finish(&folder, !machine.vars.is_empty(), notes)?;
     if left_out > 0 {
         notes.push(left_out_note(left_out));
     }
@@ -422,6 +465,8 @@ fn guest_facts(folder: &Path, kind: Kind) -> Result<()> {
 
 mod accepted;
 
+#[cfg(test)]
+mod native_tests;
 #[cfg(test)]
 mod tag_pins;
 

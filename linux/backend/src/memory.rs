@@ -129,6 +129,10 @@ pub trait GuestMemory {
 
     fn unmap_pages(&mut self, view: PagesView);
 
+    /// Whether any view from [`Self::map_pages`] is still mapped, whoever has it. While one is, this
+    /// process or a card can write to guest RAM.
+    fn holds_pages(&self) -> bool;
+
     /// The file behind `size` bytes of host memory this gave out, from [`Self::host_address`] or
     /// [`Self::map_pages`], when it knows one. A GPU driver may take pages from the file more
     /// cheaply than from the mapping.

@@ -4,7 +4,7 @@
 // inner device cannot make a pipeline (a shader the translator does not
 // convert), the runtime is given a pipeline made from stand-in shaders
 // (standin/standin.hlsl) that draws or dispatches nothing, instead of the
-// failure that makes it remove the device. So a game lives on and one run
+// failure, which few games go on after. So a game lives on and one run
 // lists every shader that fails rather than the first. The FAIL line is
 // written as without the switch; the stand-ins are counted in the frame
 // stats ("stand-in pipelines", since the start).

@@ -16,6 +16,7 @@ const BACKING_FILE_OFFSET_AT: usize = 8;
 const BACKING_FILE_SIZE_AT: usize = 16;
 /// The longest backing file name QEMU writes or reads.
 const MOST_BACKING_NAME_BYTES: u32 = 1023;
+const SIZE_AT: usize = 24;
 const CRYPT_METHOD_AT: usize = 32;
 const INCOMPATIBLE_FEATURES_AT: usize = 72;
 /// A version 2 header ends before the feature bits, and version 3 adds them.
@@ -32,6 +33,13 @@ fn u32_at(header: &[u8], at: usize) -> u32 {
 
 fn u64_at(header: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(header[at..at + 8].try_into().unwrap_or_default())
+}
+
+/// How large the disk in a qcow2 says it is to a guest. None if the file is no qcow2.
+pub(crate) fn virtual_size(path: &Path) -> Option<u64> {
+    let mut header = [0; SIZE_AT + 8];
+    File::open(path).and_then(|mut file| file.read_exact(&mut header)).ok()?;
+    (header[..QCOW2_MAGIC.len()] == QCOW2_MAGIC).then(|| u64_at(&header, SIZE_AT))
 }
 
 /// Whether the file begins as a qcow2 does, whatever it holds after.

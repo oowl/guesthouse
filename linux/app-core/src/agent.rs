@@ -9,6 +9,7 @@ use crate::helper_key::HelperKey;
 use crate::log::write_log;
 use crate::machine::Machine;
 use crate::random::random_hex;
+use crate::system_drive::needs_image;
 use crate::text::{base64_decode, base64_encode};
 use guesthouse_daemon::slot::Slot;
 use std::fs;
@@ -26,8 +27,8 @@ const TOKEN_BYTES: usize = 16;
 /// The most text the clipboard passes either way.
 pub const MOST_CLIPBOARD_TEXT: usize = 1 << 20;
 pub const QUICK_SECONDS: u64 = 10;
-const CLIPBOARD_START_SECONDS: u64 = 30;
-const WINDOW_SIZE_START_SECONDS: u64 = 30;
+/// How long the clipboard's helper gets to come up, and the one that sizes the screen.
+const SMALL_HELPER_SECONDS: u64 = 30;
 /// A new size took about a second in a guest. The helper itself gives up on Windows after four.
 const WINDOW_SIZE_SECONDS: u64 = 12;
 /// What the helper says, before the size, when Windows has taken it.
@@ -168,73 +169,97 @@ impl Context {
     }
 }
 
-/// Builds the PowerShell command to stop a named session helper within `seconds`.
-fn helper_stop(context: &Context, name: &str, seconds: u64) -> Result<String> {
-    let body = guest_script(context, HELPER_STOP_SCRIPT)?;
-    Ok(format!("$helperName = '{name}'\n$helperSeconds = {seconds}\n{body}"))
+/// The stop script, told by two variables ahead of it which helper to end and how long that may take.
+fn stopping(context: &Context, helper: &str, patience: u64) -> Result<String> {
+    let told = format!("$helperName = '{helper}'\n$helperSeconds = {patience}\n");
+    Ok(told + &guest_script(context, HELPER_STOP_SCRIPT)?)
 }
 
-/// Outcome reported when launching a guest session helper.
+/// The script that passes a request on to a helper that runs, told the request the same way.
+fn asking(context: &Context, helper: &str, request: &str) -> Result<String> {
+    let told = format!("$request = '{request}'\n");
+    Ok(told + &guest_script(context, &format!("{helper}-ask.ps1"))?)
+}
+
+/// What came of starting a helper in the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HelperStart {
-    Started,
-    Nobody,
+pub(crate) enum Launch {
+    Running,
+    /// The guest has no session to run it in: nobody has signed in.
+    NoSession,
+    /// Guesthouse Tools in the guest are from before the helper.
     ToolsBehind,
-    Failed(String),
+    /// Anything else, with all the guest said, which is nothing if its agent didn't answer.
+    NotStarted(String),
 }
 
-const STARTED: &str = "started";
-const NOBODY: &str = "nobody is logged in";
-const TOOLS_BEHIND: &str = "not available: update Guesthouse Tools";
+/// The guest's words for each, which `helper-start.ps1` ends its answer with. A helper that takes
+/// connections adds its new key to the first.
+const SAYS_RUNNING: &str = "started";
+const SAYS_NO_SESSION: &str = "nobody is logged in";
+const SAYS_TOOLS_BEHIND: &str = "not available: update Guesthouse Tools";
 
-/// Launches `name` inside the active guest user session, serializing on its key lock.
-pub(crate) fn start_helper(
+/// The files' and the app windows' helpers listen on a port of their own, which the start script opens in
+/// Windows' firewall. The firewall of a Windows on a drive of this PC is left alone, so it has neither.
+fn without_a_firewall_rule(machine: &Machine, helper: &str) -> Result<()> {
+    match helper {
+        FILES_HELPER => needs_image(machine, "Files can't be dropped on its screen"),
+        crate::app_windows::start::HELPER => needs_image(machine, "Its app windows can't be shown"),
+        _ => Ok(()),
+    }
+}
+
+/// Starts a helper in the user's session, after ending the one that runs there under its name. A key
+/// it answers with is kept for whoever connects to it. Two starts of one helper wait for each other,
+/// or the key that is kept could be that of the helper the other start ended.
+pub(crate) fn launch_helper(
     context: &Context,
     machine: &Machine,
     slot: Option<Slot>,
-    name: &str,
-    seconds: u64,
-) -> Result<HelperStart> {
-    let start = guest_script(context, HELPER_START_SCRIPT)?;
-    let script = format!("{}\n{start}", helper_stop(context, name, seconds)?);
-    let store = HelperKey::of(context, slot, name);
-    let _guard = store.hold_starts()?;
-    let reply = context.ask_guest(machine, &script, seconds, slot);
-    let final_line = reply.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
-    if final_line == STARTED {
-        return Ok(HelperStart::Started);
-    }
-    if final_line == NOBODY {
-        return Ok(HelperStart::Nobody);
-    }
-    if final_line == TOOLS_BEHIND {
-        let _ = write_log(context, &format!("{}: {name} helper: {TOOLS_BEHIND}", machine.id));
-        return Ok(HelperStart::ToolsBehind);
-    }
-    if let Some(new_key) = final_line.strip_prefix(STARTED).and_then(|s| s.strip_prefix(' '))
-        && store.keep(new_key).is_ok()
-    {
-        return Ok(HelperStart::Started);
-    }
-    Ok(HelperStart::Failed(reply))
+    helper: &str,
+    patience: u64,
+) -> Result<Launch> {
+    without_a_firewall_rule(machine, helper)?;
+    let script =
+        [stopping(context, helper, patience)?, guest_script(context, HELPER_START_SCRIPT)?].join("\n");
+    let kept = HelperKey::of(context, slot, helper);
+    let _alone = kept.hold_starts()?;
+    let answer = context.ask_guest(machine, &script, patience, slot);
+    // Windows can have put warnings of its own before the script's last word.
+    let verdict = answer.trim_end().lines().next_back().unwrap_or_default().trim();
+    Ok(match verdict.split_once(' ') {
+        _ if verdict == SAYS_RUNNING => Launch::Running,
+        _ if verdict == SAYS_NO_SESSION => Launch::NoSession,
+        _ if verdict == SAYS_TOOLS_BEHIND => {
+            let _ = write_log(context, &format!("{}: {helper} helper: {verdict}", machine.id));
+            Launch::ToolsBehind
+        }
+        Some((SAYS_RUNNING, key)) if kept.keep(key).is_ok() => Launch::Running,
+        _ => Launch::NotStarted(answer),
+    })
 }
 
-/// Prepares a guest loopback request script for `name`.
-fn helper_ask(context: &Context, name: &str, request: &str) -> Result<String> {
-    let body = guest_script(context, &format!("{name}-ask.ps1"))?;
-    Ok(format!("$request = '{request}'\n{body}"))
+/// Ends a helper, if it runs. The guest's answer changes nothing here.
+pub(crate) fn stop_helper(context: &Context, machine: &Machine, slot: Option<Slot>, helper: &str) {
+    if let Ok(stop) = stopping(context, helper, QUICK_SECONDS) {
+        context.ask_guest(machine, &stop, QUICK_SECONDS, slot);
+    }
 }
 
-pub(crate) fn stop_helper(context: &Context, machine: &Machine, slot: Option<Slot>, name: &str) {
-    if let Ok(script) = helper_stop(context, name, QUICK_SECONDS) {
-        context.ask_guest(machine, &script, QUICK_SECONDS, slot);
-    }
+/// For the helpers of which it only matters whether they run now.
+fn runs_after_launch(
+    context: &Context,
+    machine: &Machine,
+    slot: Option<Slot>,
+    helper: &str,
+    patience: u64,
+) -> Result<bool> {
+    launch_helper(context, machine, slot, helper, patience).map(|launch| launch == Launch::Running)
 }
 
 /// Says whether the helper is running in the user's session.
 pub fn start_guest_clipboard(context: &Context, machine: &Machine, slot: Option<Slot>) -> Result<bool> {
-    let started = start_helper(context, machine, slot, CLIPBOARD_HELPER, CLIPBOARD_START_SECONDS)?;
-    Ok(started == HelperStart::Started)
+    runs_after_launch(context, machine, slot, CLIPBOARD_HELPER, SMALL_HELPER_SECONDS)
 }
 
 pub fn stop_guest_clipboard(context: &Context, machine: &Machine, slot: Option<Slot>) {
@@ -243,8 +268,7 @@ pub fn stop_guest_clipboard(context: &Context, machine: &Machine, slot: Option<S
 
 /// Returns whether the guest drag-and-drop files helper started and is listening.
 pub fn start_guest_files(context: &Context, machine: &Machine, slot: Option<Slot>) -> Result<bool> {
-    let started = start_helper(context, machine, slot, FILES_HELPER, FILES_START_SECONDS)?;
-    Ok(started == HelperStart::Started)
+    runs_after_launch(context, machine, slot, FILES_HELPER, FILES_START_SECONDS)
 }
 
 pub fn stop_guest_files(context: &Context, machine: &Machine, slot: Option<Slot>) {
@@ -254,9 +278,10 @@ pub fn stop_guest_files(context: &Context, machine: &Machine, slot: Option<Slot>
 /// The way to the machine's files helper. `None` for a machine with no token, which has no agent
 /// to start one.
 pub fn files_helper(context: &Context, machine: &Machine, slot: Option<Slot>) -> Option<Helper> {
-    read_token(context, machine)?;
-    let end = GuestEnd::new(context, machine, slot, crate::network::GUEST_FILES_PORT);
-    Some(Helper::new(end, HelperKey::of(context, slot, FILES_HELPER)))
+    read_token(context, machine).map(|_| {
+        let kept = HelperKey::of(context, slot, FILES_HELPER);
+        Helper::new(GuestEnd::new(context, machine, slot, crate::network::GUEST_FILES_PORT), kept)
+    })
 }
 
 /// What the helper answered, or `None` if it didn't. The agent can wrap long lines.
@@ -266,8 +291,8 @@ fn ask_guest_clipboard(
     request: &str,
     slot: Option<Slot>,
 ) -> Result<Option<String>> {
-    let script = helper_ask(context, CLIPBOARD_HELPER, request)?;
-    let answer = context.ask_guest(machine, &script, QUICK_SECONDS, slot);
+    let answer =
+        context.ask_guest(machine, &asking(context, CLIPBOARD_HELPER, request)?, QUICK_SECONDS, slot);
     if !answer.starts_with("answer") {
         return Ok(None);
     }
@@ -276,8 +301,7 @@ fn ask_guest_clipboard(
 
 /// Says whether the helper that sizes the screen is running in the user's session.
 pub fn start_guest_window_size(context: &Context, machine: &Machine, slot: Option<Slot>) -> Result<bool> {
-    let started = start_helper(context, machine, slot, WINDOW_SIZE_HELPER, WINDOW_SIZE_START_SECONDS)?;
-    Ok(started == HelperStart::Started)
+    runs_after_launch(context, machine, slot, WINDOW_SIZE_HELPER, SMALL_HELPER_SECONDS)
 }
 
 pub fn stop_guest_window_size(context: &Context, machine: &Machine, slot: Option<Slot>) {
@@ -306,9 +330,9 @@ pub fn size_guest_screen(
     modes: &DriverModes,
     slot: Option<Slot>,
 ) -> Result<Sized> {
-    let request = format!("{width} {height} {hz} {}", modes.list());
-    let script = helper_ask(context, WINDOW_SIZE_HELPER, &request)?;
-    let answer = context.ask_guest(machine, &script, WINDOW_SIZE_SECONDS, slot);
+    let wanted = format!("{width} {height} {hz} {}", modes.list());
+    let ask = asking(context, WINDOW_SIZE_HELPER, &wanted)?;
+    let answer = context.ask_guest(machine, &ask, WINDOW_SIZE_SECONDS, slot);
     let Some(said) = answer.trim().strip_prefix("answer") else { return Ok(Sized::NoHelper) };
     let said = said.trim();
     Ok(match said.split_whitespace().next() {
@@ -390,52 +414,59 @@ mod tests {
         machine
     }
 
-    fn vm_token(context: &Context, vm: &Machine) -> String {
-        read_token(context, vm).expect("machine token")
-    }
-
     fn with_guest_files(scratch: &Scratch) {
         scratch.write("program/guest/helper-start.ps1", "start it");
         scratch.write("program/guest/clipboard-ask.ps1", "ask it");
         scratch.write("program/guest/helper-stop.ps1", "stop it");
     }
 
+    /// Starts the files helper once for each answer, in order, and checks what each start came to and
+    /// which key is kept after it.
     #[test]
-    fn a_start_ends_the_helper_before_it_and_keeps_only_a_key_its_answer_has() {
+    fn a_start_is_judged_by_the_guests_last_line_and_a_bad_key_never_replaces_a_good_one() {
+        let (first, second) = ("a1".repeat(16), "b2".repeat(16));
+        let failed = |said: &str| Launch::NotStarted(said.to_owned());
+        let cases = [
+            ("started\r\n".to_owned(), Launch::Running, None),
+            (format!("started {first}\r\n"), Launch::Running, Some(&first)),
+            ("nobody is logged in\r\n".into(), Launch::NoSession, Some(&first)),
+            ("not available: update Guesthouse Tools\r\n".into(), Launch::ToolsBehind, Some(&first)),
+            (format!("WARNING: slow\r\nstarted {second}\r\n\r\n"), Launch::Running, Some(&second)),
+            ("started with trouble\r\n".into(), failed("started with trouble\r\n"), Some(&second)),
+            ("it was started\r\n".into(), failed("it was started\r\n"), Some(&second)),
+            ("started\r\nno port\r\n".into(), failed("started\r\nno port\r\n"), Some(&second)),
+            (String::new(), failed(""), Some(&second)),
+        ];
         let scratch = Scratch::new();
         let mut context = scratch_context(&scratch);
         with_guest_files(&scratch);
-        assert_eq!(
-            helper_stop(&context, CLIPBOARD_HELPER, 10).unwrap(),
-            "$helperName = 'clipboard'\n$helperSeconds = 10\nstop it"
-        );
-        let sample_key = "0123456789abcdef0123456789abcdef";
-        let agent = Arc::new(ScriptedAgent::answering(&[
-            &format!("started {sample_key}\r\n"),
-            "started\r\n",
-            "not started: it said it started\r\n",
-            "nobody is logged in\r\n",
-            "not available: update Guesthouse Tools\r\n",
-            "started NOT-A-KEY\r\n",
-            "",
-        ]));
+        let answers: Vec<&str> = cases.iter().map(|(answer, ..)| answer.as_str()).collect();
+        let agent = Arc::new(ScriptedAgent::answering(&answers));
+        context.agent = agent.clone();
+        let vm = machine(&context, "vm");
+        let token = make_token(&context, &vm).unwrap();
+        for (answer, outcome, key) in &cases {
+            assert_eq!(launch_helper(&context, &vm, None, FILES_HELPER, 5).unwrap(), *outcome, "{answer:?}");
+            assert_eq!(HelperKey::of(&context, None, FILES_HELPER).read().as_ref(), *key, "{answer:?}");
+        }
+        for (_, _, script) in agent.requests.lock().unwrap().iter() {
+            assert_eq!(script, "$helperName = 'files'\n$helperSeconds = 5\nstop it\nstart it");
+            assert!(!script.contains(&token), "the agent's token is not the helper's to have");
+        }
+    }
+
+    #[test]
+    fn a_stop_names_the_helper_and_has_its_own_time() {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        with_guest_files(&scratch);
+        let agent = Arc::new(ScriptedAgent::answering(&["gone\r\n"]));
         context.agent = agent.clone();
         let vm = machine(&context, "vm");
         make_token(&context, &vm).unwrap();
-        let launch = || start_helper(&context, &vm, None, FILES_HELPER, 5).unwrap();
-        assert_eq!(launch(), HelperStart::Started);
-        let store = HelperKey::of(&context, None, FILES_HELPER);
-        assert_eq!(store.read().as_deref(), Some(sample_key));
-        assert_eq!(launch(), HelperStart::Started);
-        assert!(matches!(launch(), HelperStart::Failed(msg) if msg.contains("not started")));
-        assert_eq!(launch(), HelperStart::Nobody);
-        assert_eq!(launch(), HelperStart::ToolsBehind);
-        assert!(matches!(launch(), HelperStart::Failed(_)));
-        assert_eq!(launch(), HelperStart::Failed(String::new()));
-        assert_eq!(store.read().as_deref(), Some(sample_key));
-        let sent = agent.requests.lock().unwrap();
-        assert_eq!(sent[0].2, "$helperName = 'files'\n$helperSeconds = 5\nstop it\nstart it");
-        assert!(!sent[0].2.contains(&vm_token(&context, &vm)));
+        stop_guest_clipboard(&context, &vm, None);
+        let asked = agent.requests.lock().unwrap();
+        assert_eq!(asked[0].2, "$helperName = 'clipboard'\n$helperSeconds = 10\nstop it");
     }
 
     fn answering_with(reply: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
@@ -595,7 +626,8 @@ mod tests {
         assert_eq!(size(), Sized::NoHelper, "a request it couldn't read");
         assert_eq!(size(), Sized::NoHelper, "no answer at all");
         let requests = agent.requests.lock().unwrap();
-        assert_eq!(requests[0].2, "$request = '1920 1080 144 '\nask it", "the agent has the key itself");
+        let (_, _, asked) = &requests[0];
+        assert_eq!(asked, "$request = '1920 1080 144 '\nask it", "the size, the rate and an empty list");
     }
 
     #[test]
@@ -618,7 +650,7 @@ mod tests {
         ]));
         context.agent = agent.clone();
         let vm = machine(&context, "vm");
-        make_token(&context, &vm).unwrap();
+        let token = make_token(&context, &vm).unwrap();
         let read = || read_guest_clipboard(&context, &vm, None).unwrap();
         assert_eq!(read().as_deref(), Some(text), "long lines come back wrapped, and Windows line ends go");
         assert_eq!(read().as_deref(), Some(""), "an empty clipboard is not the helper missing");
@@ -629,19 +661,13 @@ mod tests {
         assert!(start_guest_clipboard(&context, &vm, None).unwrap());
         assert!(!start_guest_clipboard(&context, &vm, None).unwrap());
         let requests = agent.requests.lock().unwrap();
-        assert_eq!(requests[0].2, "$request = 'get'\nask it");
-        assert_eq!(requests[4].2, format!("$request = '{encoded}'\nask it"));
-        assert_eq!(
-            requests[6].2,
-            format!(
-                "$helperName = 'clipboard'\n$helperSeconds = {CLIPBOARD_START_SECONDS}\nstop it\nstart it"
-            )
-        );
-        assert!(!requests[6].2.contains(&vm_token(&context, &vm)), "a start never has the agent's token");
-        assert_eq!(
-            HelperKey::of(&context, None, CLIPBOARD_HELPER).read(),
-            None,
-            "nor does the app keep its key"
-        );
+        let scripts: Vec<&str> = requests.iter().map(|(_, _, script)| script.as_str()).collect();
+        for (at, passed_on) in [(0, "get"), (4, encoded.as_str())] {
+            assert_eq!(scripts[at], format!("$request = '{passed_on}'\nask it"), "request {at}");
+        }
+        assert_eq!(scripts[6], "$helperName = 'clipboard'\n$helperSeconds = 30\nstop it\nstart it");
+        assert!(!scripts[6].contains(&token), "a start never has the agent's token");
+        let kept = HelperKey::of(&context, None, CLIPBOARD_HELPER);
+        assert!(kept.read().is_none(), "this helper takes no connections, so its start gives no key");
     }
 }

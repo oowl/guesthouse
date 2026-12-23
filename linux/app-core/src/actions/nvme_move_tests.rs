@@ -182,3 +182,86 @@ fn a_failed_start_on_nvme_that_is_no_trial_stays_a_failure() {
     assert_eq!(rig.disks_started_on(), [true]);
     assert!(task.machine.nvme, "a machine made on NVMe isn't moved off it");
 }
+
+/// On virtio, and told to leave it.
+fn leaving(rig: &Rig) -> Task<'_> {
+    let mut task = rig.task();
+    (task.machine.nvme, task.machine.virtio_disk) = (true, true);
+    task.machine.save_disk_place(&rig.context).unwrap();
+    virtio_disk::leave_virtio(&rig.context, &task.machine).unwrap();
+    task
+}
+
+fn on_virtio(rig: &Rig) -> Vec<bool> {
+    rig.host.plans.lock().unwrap().iter().map(|plan| plan.virtio_disk).collect()
+}
+
+#[test]
+fn a_machine_that_is_to_leave_virtio_goes_to_nvme_and_stays_there() {
+    let rig = rig("ready\r\n");
+    let mut task = leaving(&rig);
+    assert_eq!(pending(&rig.context, &task.machine), Some("move"), "a snapshot can be made before it");
+    boot(&mut task).unwrap();
+    assert_eq!(on_virtio(&rig), [true, false]);
+    let saved = rig.saved(&task);
+    assert!(saved.nvme && !saved.virtio_disk && !on_trial(&rig.context, &saved));
+    boot(&mut task).unwrap();
+    assert_eq!(on_virtio(&rig), [true, false, false], "nothing moves it to virtio again");
+    assert_eq!(rig.guest.times_asked(), 1);
+}
+
+#[test]
+fn one_that_does_not_come_up_on_nvme_is_back_on_virtio() {
+    let rig = rig("ready\r\n");
+    *rig.host.nvme_failure.lock().unwrap() =
+        Some(Failure::new("The VM did not start: the agent never answered."));
+    let mut task = leaving(&rig);
+    boot(&mut task).unwrap();
+    assert_eq!(on_virtio(&rig), [true, false, true]);
+    assert!(task.error.starts_with(BACK_ON_VIRTIO), "{}", task.error);
+    let saved = rig.saved(&task);
+    assert!(saved.nvme && saved.virtio_disk && !on_trial(&rig.context, &saved));
+    assert!(!refused_file(&rig.context, &saved).exists(), "it can be on NVMe, and is not put on SATA");
+    assert!(!virtio_disk::is_leaving(&rig.context, &saved), "it isn't tried at every start");
+}
+
+#[test]
+fn one_that_could_not_be_readied_stays_on_virtio_and_is_told() {
+    let rig = rig("FAILED nvme: stornvme starts as 3, not at boot\r\n");
+    let mut task = leaving(&rig);
+    boot(&mut task).unwrap();
+    assert_eq!(on_virtio(&rig), [true]);
+    assert!(task.error.starts_with(NOT_READIED), "{}", task.error);
+    assert!(rig.saved(&task).virtio_disk && virtio_disk::is_leaving(&rig.context, &task.machine));
+}
+
+/// Whether Windows starts from there can't be told from a VM that lost what was written last, and another
+/// start could make that worse.
+#[test]
+fn a_first_start_on_nvme_that_did_not_save_everything_is_not_followed_by_another() {
+    let rig = rig("ready\r\n");
+    *rig.host.nvme_failure.lock().unwrap() = Some(Failure::new("The VM stopped unexpectedly."));
+    let output = rig.context.run_folder(None).join(crate::vm_args::OUTPUT_FILE);
+    fs::write(output, format!("{}\n", crate::stopped::tests::GAVE_UP)).unwrap();
+    let mut task = rig.task();
+    boot(&mut task).unwrap_err();
+    assert_eq!(rig.disks_started_on(), [false, true]);
+    let saved = rig.saved(&task);
+    assert!(saved.nvme && on_trial(&rig.context, &saved), "its next start is the user's, and a trial still");
+}
+
+#[test]
+fn a_move_off_virtio_that_ends_before_the_settings_have_it_is_still_to_be_made() {
+    let rig = rig("ready\r\n");
+    let mut task = rig.task();
+    (task.machine.nvme, task.machine.virtio_disk) = (true, true);
+    task.machine.save_disk_place(&rig.context).unwrap();
+    virtio_disk::leave_virtio(&rig.context, &task.machine).unwrap();
+    // The name new settings are written under is taken by a folder.
+    let in_the_way = task.machine.folder(&rig.context).join("machine.json.new");
+    fs::create_dir(&in_the_way).unwrap();
+    ready_windows(&mut task).unwrap_err();
+    fs::remove_dir(in_the_way).unwrap();
+    let saved = rig.saved(&task);
+    assert!(saved.virtio_disk && virtio_disk::is_leaving(&rig.context, &saved));
+}

@@ -43,6 +43,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Whether the guest's helper says hello on the clipboard's port at `path` within `wait`, which it
+/// does each time this end connects. That takes the port from a viewer for the moment: a viewer
+/// connects again by itself. `wait` is for all of it, however slowly the guest writes.
+pub(crate) fn answers(path: &Path, wait: Duration) -> bool {
+    let Ok(stream) = connect_long(path) else { return false };
+    crate::guest_channel::any_line(stream, wait, |said| said["hello"].is_u64())
+}
+
 /// Turns the machine's clipboard sharing on or off: the `clipboard` key of its `machine.json`, off
 /// unless the person turned it on, as on the Linux host. Every other setting in the file stays.
 pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {

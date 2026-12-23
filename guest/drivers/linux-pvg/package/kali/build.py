@@ -80,6 +80,14 @@ def dkms(root):
         for path in PACKAGE.parent.glob(pattern):
             if not path.name.endswith(".mod.c"):
                 put(root, f"{source}/{path.relative_to(PACKAGE.parent)}", path)
+    # dkms.conf builds the bus's modules beside pvg.
+    bus = PACKAGE.parent.parent / "linux-kosm-bus"
+    for pattern in ("Kbuild", "*.c", "*.h"):
+        for path in bus.glob(pattern):
+            if not path.name.endswith(".mod.c"):
+                put(root, f"{source}/bus/{path.name}", path)
+    put(root, f"{source}/Kbuild", PACKAGE / "dkms/Kbuild")
+    put(root, "usr/lib/udev/rules.d/72-guesthouse-bus.rules", bus / "72-guesthouse-bus.rules")
     conf = (PACKAGE / "dkms/dkms.conf").read_text()
     conf = conf.replace('PACKAGE_NAME="pvg"', 'PACKAGE_NAME="guesthouse-kosm"')
     conf = conf.replace("@VERSION@", VERSION)
@@ -104,7 +112,7 @@ def kernel(root, args):
     dkms(root)
     put(root, f"usr/lib/modules/{ABI}/extra/pvg.ko", args.module)
     put(root, f"usr/share/doc/{KMOD}/copyright", (PACKAGE.parent / "LICENSE").read_text()
-        + "\nThe module is GPL-2.0-only. See /usr/share/common-licenses/GPL-2.\n")
+        + "\nThe modules are GPL-2.0-only. See /usr/share/common-licenses/GPL-2.\n")
     # Give the active seat access without permanently adding users to render.
     put(root, "usr/lib/udev/rules.d/70-guesthouse-kosm.rules",
         'SUBSYSTEM=="drm", KERNEL=="renderD*", DRIVERS=="pvg", TAG+="uaccess"\n')

@@ -169,6 +169,7 @@ BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
 ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a);
+void kosm_helper_caps(const RUXNWDDM_ADAPTER *a, unsigned int *version, unsigned int *features);
 
 // adapter.c: start, stop, power, adapter and child queries.
 BOOLEAN ruxnwddm_show_boot_frame(RUXNWDDM_ADAPTER *a);
@@ -229,6 +230,8 @@ void ruxnwddm_record_free(void);
 void ruxnwddm_blt_init(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst,
 		       const RECT *src_rect, const RECT *dst_rect);
+void ruxnwddm_blt_fill(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst,
+		       const DXGKARG_PRESENT *args);
 NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest *q);
 // klog.c: lines of processes that cannot write a log of their own.
 NTSTATUS ruxnwddm_klog_line(struct ruxnwddm_escape_log *line);

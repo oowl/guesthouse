@@ -7,24 +7,30 @@
 //! 1. [`BoundNetHelper::bind`] binds `<run_dir>/net-sup.sock` (`0600`, race-free staging
 //!    + rename) before entering Seatbelt.
 //! 2. [`BoundNetHelper::run`] enters the event loop inside Seatbelt, accepts one VMM
-//!    session, validates and maps the 16 MiB `PROX_FDTYPE_PSHM` slab, runs `NetEngine`,
+//!    session, validates and maps the 16 MiB shared memory slab, runs `NetEngine`,
 //!    relays doorbell/RESET/PING control traffic, and tears down cleanly on VMM EOF or
 //!    `SIGTERM`/stop signal.
 //!
 //! [`NetHelperServer`] wraps `BoundNetHelper` on a background thread for tests and
 //! in-process hosting.
 
-use super::dhcp_dns::discover_upstream_dns;
+use super::bridged::{BridgedBackend, BridgedNetEngine, ExitKick};
 use super::helper_proto::{
     NET_HELLO_F_TCP_TX_CSUM, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES,
     NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path,
     send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
 };
-use super::nat::{NetEngine, NetStats, PreboundHostFwds};
+use super::nat::{NetEngine, NetEnvironment, NetStats, PreboundHostFwds};
+use super::reach::Reach;
 use super::ring::{MappedNetShm, NetRingSet};
-use super::vmnet::{BridgedBackend, BridgedNetEngine, VmnetBridgedBackend};
+#[cfg(target_os = "linux")]
+use super::tap::TapBridgedBackend;
+#[cfg(target_os = "macos")]
+use super::vmnet::VmnetBridgedBackend;
+use crate::os_poll::Poller;
 use crate::shm::{
-    PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe, write_wake_byte,
+    Doorbell, PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe,
+    write_wake_byte,
 };
 use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, RaiseMsixHandler};
 use guesthouse_kosm_bus_proto::{
@@ -34,7 +40,7 @@ use guesthouse_kosm_bus_proto::{
 };
 use smoltcp::wire::EthernetAddress;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +51,7 @@ const TAG_STOP: usize = 1;
 const TAG_LISTENER: usize = 2;
 const TAG_SIGNAL: usize = 3;
 const TAG_CLIENT: usize = 4;
+const TAG_ENGINE_EXIT: usize = 5;
 const TAG_DB_BASE: usize = 16; // 16..24 map to queue_id 0..8
 
 const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,7 +68,7 @@ pub struct NetHelperConfig {
     pub socket_path: PathBuf,
     /// Authoritative Kosm-Net policy and forwarding configuration.
     pub net: NetConfig,
-    /// Optional physical host interface name (e.g. `"en0"`) for `VMNET_BRIDGED_MODE`.
+    /// Optional macOS vmnet interface or Linux TAP interface name.
     /// When `Some`, bypasses `smoltcp` NAT and relays raw Ethernet frames directly.
     pub bridge_interface: Option<String>,
 }
@@ -85,6 +92,10 @@ struct HelperSharedState {
     active_stats: Mutex<Option<Arc<NetStats>>>,
     active_connected: AtomicBool,
     reset_count: AtomicU64,
+    #[cfg(test)]
+    engine_stop: Mutex<Option<Arc<PipePair>>>,
+    #[cfg(test)]
+    no_thread: AtomicBool,
 }
 
 /// Pre-bound out-of-process Kosm-Net helper ready to enter Seatbelt before calling [`Self::run`].
@@ -92,10 +103,11 @@ pub struct BoundNetHelper {
     socket_path: PathBuf,
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
+    environment: NetEnvironment,
     prebound_hostfwds: PreboundHostFwds,
     prebound_bridged: Option<Box<dyn BridgedBackend>>,
     bound_hostfwd_ports: Vec<(u16, bool)>,
-    kq: HelperKqueue,
+    kq: Poller,
     stop_pipe: Arc<PipePair>,
     shared: Arc<HelperSharedState>,
 }
@@ -104,28 +116,59 @@ impl BoundNetHelper {
     /// Validates `cfg.socket_path` (rejecting symlinks and non-sockets), binds a `0600`
     /// Unix stream listener using race-free staging + `chmod 0600` + `listen` + atomic rename,
     /// and pre-binds all configured TCP/UDP `cfg.net.host_fwds` listeners on `127.0.0.1` (or
-    /// opens the `vmnet` bridged interface when `cfg.bridge_interface` is `Some`).
+    /// opens a vmnet or TAP interface when `cfg.bridge_interface` is `Some`).
     ///
     /// Call this **before** entering `plans::net_helper` / `plans::net_helper_with_policy` Seatbelt.
     pub fn bind(cfg: NetHelperConfig) -> io::Result<Self> {
         let bridged = match cfg.bridge_interface.as_deref() {
+            #[cfg(target_os = "linux")]
+            Some(ifname) => Some(Box::new(TapBridgedBackend::open_interface(ifname, Self::tap_mtu(&cfg))?)
+                as Box<dyn BridgedBackend>),
+            #[cfg(target_os = "macos")]
             Some(ifname) => Some(Box::new(VmnetBridgedBackend::open(ifname)?) as Box<dyn BridgedBackend>),
             None => None,
         };
-        Self::bind_inner(cfg, bridged)
+        Self::bind_inner(cfg, bridged, Reach::Anywhere)
     }
 
-    #[cfg(test)]
-    pub(crate) fn bind_with_bridged(
-        cfg: NetHelperConfig,
-        backend: Box<dyn BridgedBackend>,
-    ) -> io::Result<Self> {
-        Self::bind_inner(cfg, Some(backend))
+    /// [`Self::bind`] for a NAT whose guest may not go just anywhere. A bridge hands the guest's
+    /// frames on as they are and a loopback mapping leads to every service of the host, so neither
+    /// goes with it.
+    pub fn bind_with_reach(cfg: NetHelperConfig, reach: Reach) -> io::Result<Self> {
+        if reach != Reach::Anywhere && (cfg.bridge_interface.is_some() || cfg.net.host_loopback) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a guest's reach can't be limited on a bridge or with host loopback",
+            ));
+        }
+        if reach == Reach::Anywhere { Self::bind(cfg) } else { Self::bind_inner(cfg, None, reach) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tap_mtu(cfg: &NetHelperConfig) -> usize {
+        (match cfg.net.mtu {
+            0 => KOSM_NET_DEFAULT_MTU,
+            mtu => mtu.clamp(KOSM_NET_MIN_MTU, KOSM_NET_MAX_MTU),
+        }) as usize
+    }
+
+    /// Adopt a TAP already attached to a Linux bridge by the launcher.
+    /// The descriptor takes precedence over the interface name in the config.
+    #[cfg(target_os = "linux")]
+    pub fn bind_with_tap(cfg: NetHelperConfig, tap_fd: OwnedFd) -> io::Result<Self> {
+        let tap = TapBridgedBackend::from_raw_fd(tap_fd, Self::tap_mtu(&cfg))?;
+        Self::bind_with_bridged(cfg, Box::new(tap))
+    }
+
+    /// Bind with an already initialized layer-2 packet backend.
+    pub fn bind_with_bridged(cfg: NetHelperConfig, backend: Box<dyn BridgedBackend>) -> io::Result<Self> {
+        Self::bind_inner(cfg, Some(backend), Reach::Anywhere)
     }
 
     fn bind_inner(
         cfg: NetHelperConfig,
         prebound_bridged: Option<Box<dyn BridgedBackend>>,
+        reach: Reach,
     ) -> io::Result<Self> {
         reject_symlink_socket_path(&cfg.socket_path, true)?;
 
@@ -142,11 +185,14 @@ impl BoundNetHelper {
         let bound_hostfwd_ports = prebound_hostfwds.bound_ports().to_vec();
 
         let stop_pipe = Arc::new(PipePair::new()?);
-        let kq = HelperKqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
-        let _ = kq.add_signal(libc::SIGTERM, TAG_SIGNAL);
-        let _ = kq.add_signal(libc::SIGINT, TAG_SIGNAL);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = kq.add_signal(libc::SIGTERM, TAG_SIGNAL);
+            let _ = kq.add_signal(libc::SIGINT, TAG_SIGNAL);
+        }
 
         let shared = Arc::new(HelperSharedState::default());
         if let Ok(mut guard) = shared.bound_hostfwd_ports.lock() {
@@ -157,6 +203,7 @@ impl BoundNetHelper {
             socket_path: cfg.socket_path.clone(),
             cfg,
             listener,
+            environment: NetEnvironment::for_helper(reach, prebound_bridged.is_some())?,
             prebound_hostfwds,
             prebound_bridged,
             bound_hostfwd_ports,
@@ -166,10 +213,10 @@ impl BoundNetHelper {
         })
     }
 
-    /// Returns `true` when this helper is configured for `vmnet` bridged networking.
+    /// Returns `true` when this helper is configured for bridged networking.
     #[inline]
     pub fn is_bridged(&self) -> bool {
-        self.cfg.bridge_interface.is_some()
+        self.prebound_bridged.is_some()
     }
 
     /// Path of the bound `net-sup.sock` Unix stream socket.
@@ -178,10 +225,9 @@ impl BoundNetHelper {
         &self.socket_path
     }
 
-    /// Returns `true` if any upstream DNS resolver discovered from `/etc/resolv.conf`
-    /// is a loopback address (`127.0.0.0/8` or `::1`).
+    /// Whether a DNS resolver captured at bind time uses a loopback address.
     pub fn uses_loopback_dns(&self) -> bool {
-        discover_upstream_dns().iter().any(|sa| sa.ip().is_loopback())
+        self.environment.uses_loopback_dns()
     }
 
     /// Returns whether host loopback egress is permitted by this helper's trusted config.
@@ -195,6 +241,27 @@ impl BoundNetHelper {
     #[inline]
     pub fn bound_hostfwd_ports(&self) -> Vec<(u16, bool)> {
         self.bound_hostfwd_ports.clone()
+    }
+
+    /// Keeps the TCP forwards for the rest of the process, whatever becomes of the thread that serves them. The
+    /// app gives the agent's token to whoever answers there while the process lives.
+    pub fn with_forwards_until_exit(self) -> io::Result<Self> {
+        std::mem::forget(self.prebound_hostfwds.tcp_listeners()?);
+        Ok(self)
+    }
+
+    /// Ends the engine's thread of a session behind the helper's back.
+    #[cfg(test)]
+    pub(crate) fn end_engine_fn(&self) -> impl Fn() + use<> {
+        let shared = Arc::clone(&self.shared);
+        move || shared.engine_stop.lock().unwrap().as_ref().expect("a session").kick()
+    }
+
+    /// The host has no thread left for an engine.
+    #[cfg(test)]
+    pub(crate) fn without_threads(self) -> Self {
+        self.shared.no_thread.store(true, Ordering::Release);
+        self
     }
 
     /// Returns a cloneable handle that wakes and stops [`Self::run`].
@@ -220,6 +287,7 @@ impl BoundNetHelper {
         let loop_state = HelperLoop {
             cfg: self.cfg,
             listener: self.listener,
+            environment: self.environment,
             prebound_hostfwds: Some(self.prebound_hostfwds),
             prebound_bridged: self.prebound_bridged,
             kq: self.kq,
@@ -329,8 +397,10 @@ struct ActiveNetSession {
     hello_done: bool,
     hello_deadline: Instant,
     db_rd_fds: [Option<OwnedFd>; KOSM_NET_MAX_DOORBELL_QUEUES as usize],
-    engine_doorbells: Option<Arc<[Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>>,
+    engine_doorbells: Option<Arc<[Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>>,
     engine_stop: Option<Arc<PipePair>>,
+    engine_stop_flag: Option<Arc<AtomicBool>>,
+    engine_exit: Option<Arc<PipePair>>,
     reset_flag: Option<Arc<AtomicBool>>,
     engine_worker: Option<JoinHandle<EngineExit>>,
 }
@@ -347,6 +417,8 @@ impl ActiveNetSession {
             db_rd_fds: [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize],
             engine_doorbells: None,
             engine_stop: None,
+            engine_stop_flag: None,
+            engine_exit: None,
             reset_flag: None,
             engine_worker: None,
         }
@@ -356,9 +428,10 @@ impl ActiveNetSession {
 struct HelperLoop {
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
+    environment: NetEnvironment,
     prebound_hostfwds: Option<PreboundHostFwds>,
     prebound_bridged: Option<Box<dyn BridgedBackend>>,
-    kq: HelperKqueue,
+    kq: Poller,
     stop_pipe: Arc<PipePair>,
     shared: Arc<HelperSharedState>,
     exit_on_session_eof: bool,
@@ -367,12 +440,11 @@ struct HelperLoop {
 
 impl HelperLoop {
     fn run(mut self) -> io::Result<()> {
-        // SAFETY: zeroed `kevent` array is valid output storage for `kevent`.
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 16];
+        let mut events = [crate::os_poll::Event::default(); 16];
 
         loop {
             let timeout = self.pre_hello_wait_timeout();
-            let n = self.kq.wait_timeout(&mut events, timeout)?;
+            let n = self.kq.wait(&mut events, timeout)?;
 
             if n == 0 {
                 // Pre-HELLO deadline expired for an idle peer: disconnect without exiting.
@@ -384,7 +456,7 @@ impl HelperLoop {
 
             let mut should_stop = false;
             for ev in &events[..n] {
-                let tag = ev.udata as usize;
+                let tag = ev.tag;
                 match tag {
                     TAG_STOP => {
                         self.stop_pipe.drain();
@@ -404,6 +476,18 @@ impl HelperLoop {
                         if is_cur && self.read_client_requests() {
                             should_stop = true;
                             break;
+                        }
+                    }
+                    TAG_ENGINE_EXIT => {
+                        let is_cur = self.active.as_ref().is_some_and(|s| {
+                            s.engine_exit.as_ref().is_some_and(|p| p.read_fd() as libc::uintptr_t == ev.ident)
+                        });
+                        if is_cur {
+                            let was_hello = self.teardown_active_session();
+                            if was_hello && self.exit_on_session_eof {
+                                should_stop = true;
+                                break;
+                            }
                         }
                     }
                     t if (TAG_DB_BASE..TAG_DB_BASE + KOSM_NET_MAX_DOORBELL_QUEUES as usize).contains(&t) => {
@@ -560,7 +644,11 @@ impl HelperLoop {
             );
         };
 
-        let mtu_valid = req.mtu == 0 || (KOSM_NET_MIN_MTU..=KOSM_NET_MAX_MTU).contains(&req.mtu);
+        let max_allowed_mtu = self
+            .prebound_bridged
+            .as_ref()
+            .map_or(KOSM_NET_MAX_MTU, |backend| backend.mtu().clamp(KOSM_NET_MIN_MTU, KOSM_NET_MAX_MTU));
+        let mtu_valid = req.mtu == 0 || (KOSM_NET_MIN_MTU..=max_allowed_mtu).contains(&req.mtu);
         let queues_valid = (1..=(KOSM_NET_MAX_QUEUES as u16)).contains(&req.num_queues);
         let expected_fds = 2 + 2 * usize::from(req.num_queues);
         if sess.hello_done
@@ -606,52 +694,55 @@ impl HelperLoop {
         };
 
         let nq = u32::from(req.num_queues);
-        let mut engine_db_arr: [Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
+        let mut engine_db_arr: [Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
             [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
+        #[cfg(target_os = "macos")]
         let mut db_rd_arr: [Option<OwnedFd>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
             [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
+        #[cfg(target_os = "linux")]
+        let db_rd_arr = [const { None::<OwnedFd> }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
 
-        for q in 0..nq {
-            let tx_q = net_tx_queue(q).expect("valid tx queue") as usize;
-            let fd = iter.next().expect("tx db fd");
+        let queues = (0..nq).map(net_tx_queue).chain((0..nq).map(net_rx_queue));
+        for (queue, fd) in queues.zip(iter) {
+            let q = queue.expect("valid doorbell queue") as usize;
             if set_cloexec(fd.as_raw_fd()).is_err() || set_nonblock(fd.as_raw_fd()).is_err() {
                 send_err(libc::EINVAL);
                 return false;
             }
-            match PipePair::new() {
-                Ok(p) => engine_db_arr[tx_q] = Some(p),
-                Err(err) => {
-                    send_err(err.raw_os_error().unwrap_or(libc::EMFILE));
-                    return false;
+            // Linux can poll the VMM/KVM eventfd in the engine itself. A Darwin
+            // pipe needs a relay so the control loop can monitor its EOF.
+            #[cfg(target_os = "linux")]
+            {
+                engine_db_arr[q] = Some(Doorbell(fd));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                match Doorbell::new() {
+                    Ok(p) => engine_db_arr[q] = Some(p),
+                    Err(err) => {
+                        send_err(err.raw_os_error().unwrap_or(libc::EMFILE));
+                        return false;
+                    }
                 }
+                db_rd_arr[q] = Some(fd);
             }
-            db_rd_arr[tx_q] = Some(fd);
-        }
-        for q in 0..nq {
-            let rx_q = net_rx_queue(q).expect("valid rx queue") as usize;
-            let fd = iter.next().expect("rx db fd");
-            if set_cloexec(fd.as_raw_fd()).is_err() || set_nonblock(fd.as_raw_fd()).is_err() {
-                send_err(libc::EINVAL);
-                return false;
-            }
-            match PipePair::new() {
-                Ok(p) => engine_db_arr[rx_q] = Some(p),
-                Err(err) => {
-                    send_err(err.raw_os_error().unwrap_or(libc::EMFILE));
-                    return false;
-                }
-            }
-            db_rd_arr[rx_q] = Some(fd);
         }
 
         let engine_doorbells = Arc::new(engine_db_arr);
-        let engine_stop = match PipePair::new() {
-            Ok(p) => Arc::new(p),
-            Err(err) => {
+        let (engine_stop, engine_exit) = match (PipePair::new(), PipePair::new()) {
+            (Ok(stop), Ok(exit)) => (Arc::new(stop), Arc::new(exit)),
+            (Err(err), _) | (_, Err(err)) => {
                 send_err(err.raw_os_error().unwrap_or(libc::EMFILE));
                 return false;
             }
         };
+        if let Err(err) = self.kq.add_read(engine_exit.read_fd(), TAG_ENGINE_EXIT) {
+            send_err(err.raw_os_error().unwrap_or(libc::EIO));
+            return false;
+        }
+        // Taken off the poller with the session, also if that doesn't come about.
+        sess.engine_exit = Some(Arc::clone(&engine_exit));
+        let engine_stop_flag = Arc::new(AtomicBool::new(false));
         let reset_flag = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(NetStats::default());
 
@@ -683,14 +774,20 @@ impl HelperLoop {
             NetConfig::default().mac
         };
 
-        let worker = if let Some(backend) = self.prebound_bridged.take() {
+        let (name, run): (_, Box<dyn FnOnce() -> EngineExit + Send>) = if let Some(backend) =
+            self.prebound_bridged.take()
+        {
+            let bridged_mtu =
+                if req.mtu != 0 { req.mtu } else { backend.mtu().clamp(KOSM_NET_MIN_MTU, KOSM_NET_MAX_MTU) };
             let engine = match BridgedNetEngine::new(
                 rings,
                 Arc::clone(&engine_doorbells),
                 Arc::clone(&engine_stop),
+                Arc::clone(&engine_stop_flag),
                 Arc::clone(&reset_flag),
                 Arc::clone(&stats),
                 backend,
+                bridged_mtu,
             ) {
                 Ok(e) => e,
                 Err((returned, err)) => {
@@ -711,22 +808,7 @@ impl HelperLoop {
                     return false;
                 }
             }
-            if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
-                guard.clear();
-            }
-            match thread::Builder::new()
-                .name("kosm-net-bridged".to_owned())
-                .spawn(move || EngineExit::Bridged(engine.run()))
-            {
-                Ok(h) => h,
-                Err(err) => {
-                    for fd in db_rd_arr.iter().flatten() {
-                        self.kq.delete_read(fd.as_raw_fd());
-                    }
-                    send_err(err.raw_os_error().unwrap_or(libc::EAGAIN));
-                    return false;
-                }
-            }
+            ("kosm-net-bridged", Box::new(move || EngineExit::Bridged(engine.run())))
         } else {
             let Some(prebound) = self.prebound_hostfwds.take() else {
                 send_err(libc::EBUSY);
@@ -744,6 +826,7 @@ impl HelperLoop {
                 Arc::clone(&reset_flag),
                 Arc::clone(&stats),
                 prebound,
+                self.environment.clone(),
                 tcp_tx_csum,
             ) {
                 Ok(p) => p,
@@ -768,24 +851,31 @@ impl HelperLoop {
             }
 
             let engine = prepared.engine;
-            let worker = match thread::Builder::new()
-                .name("kosm-net-io".to_owned())
-                .spawn(move || EngineExit::Nat(engine.run()))
-            {
-                Ok(h) => h,
-                Err(err) => {
-                    for fd in db_rd_arr.iter().flatten() {
-                        self.kq.delete_read(fd.as_raw_fd());
-                    }
-                    send_err(err.raw_os_error().unwrap_or(libc::EAGAIN));
-                    return false;
-                }
-            };
-
             if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
                 *guard = prepared.bound_hostfwd_ports;
             }
-            worker
+            ("kosm-net-io", Box::new(move || EngineExit::Nat(engine.run())))
+        };
+        let thread = thread::Builder::new().name(name.to_owned());
+        #[cfg(test)]
+        let thread = match self.shared.no_thread.load(Ordering::Acquire) {
+            true => thread.stack_size(1 << 60),
+            false => thread,
+        };
+        let worker = match thread.spawn(move || {
+            let _exit = ExitKick(engine_exit);
+            run()
+        }) {
+            Ok(h) => h,
+            Err(err) => {
+                for fd in db_rd_arr.iter().flatten() {
+                    self.kq.delete_read(fd.as_raw_fd());
+                }
+                send_err(err.raw_os_error().unwrap_or(libc::EAGAIN));
+                // The forwards went with the engine, so the helper ends, as with a session that has begun.
+                sess.hello_done = true;
+                return false;
+            }
         };
         if let Ok(mut guard) = self.shared.active_stats.lock() {
             *guard = Some(stats);
@@ -794,7 +884,10 @@ impl HelperLoop {
 
         sess.db_rd_fds = db_rd_arr;
         sess.engine_doorbells = Some(engine_doorbells);
+        #[cfg(test)]
+        self.shared.engine_stop.lock().unwrap().replace(Arc::clone(&engine_stop));
         sess.engine_stop = Some(engine_stop);
+        sess.engine_stop_flag = Some(engine_stop_flag);
         sess.reset_flag = Some(reset_flag);
         sess.engine_worker = Some(worker);
         sess.hello_done = true;
@@ -876,8 +969,14 @@ impl HelperLoop {
         };
         let was_hello = sess.hello_done;
         self.kq.delete_read(sess.sock.as_raw_fd());
+        if let Some(ref exit_pipe) = sess.engine_exit {
+            self.kq.delete_read(exit_pipe.read_fd());
+        }
         for fd in sess.db_rd_fds.iter().flatten() {
             self.kq.delete_read(fd.as_raw_fd());
+        }
+        if let Some(ref stop_flag) = sess.engine_stop_flag {
+            stop_flag.store(true, Ordering::Release);
         }
         if let Some(ref stop) = sess.engine_stop {
             stop.kick();
@@ -896,79 +995,5 @@ impl HelperLoop {
         }
         drop(sess);
         was_hello
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Dedicated macOS kqueue Wrapper with Signal & Timeout Support
-// ---------------------------------------------------------------------------
-
-struct HelperKqueue {
-    fd: OwnedFd,
-}
-
-impl HelperKqueue {
-    fn new() -> io::Result<Self> {
-        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
-        let raw = unsafe { libc::kqueue() };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` was returned by `kqueue`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_cloexec(fd.as_raw_fd())?;
-        Ok(Self { fd })
-    }
-
-    fn apply(&self, ident: libc::uintptr_t, filter: i16, flags: u16, tag: usize) -> io::Result<()> {
-        let kev = libc::kevent { ident, filter, flags, fflags: 0, data: 0, udata: tag as *mut libc::c_void };
-        // SAFETY: `kev` points to 1 valid kevent; null eventlist/timeout applies synchronously.
-        let rc =
-            unsafe { libc::kevent(self.fd.as_raw_fd(), &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply(fd as libc::uintptr_t, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    fn delete_read(&self, fd: RawFd) {
-        let _ = self.apply(fd as libc::uintptr_t, libc::EVFILT_READ, libc::EV_DELETE, 0);
-    }
-
-    fn add_signal(&self, sig: libc::c_int, tag: usize) -> io::Result<()> {
-        self.apply(sig as libc::uintptr_t, libc::EVFILT_SIGNAL, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    fn wait_timeout(&self, events: &mut [libc::kevent], timeout: Option<Duration>) -> io::Result<usize> {
-        let ts = timeout.map(|d| libc::timespec {
-            tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
-            tv_nsec: d.subsec_nanos() as libc::c_long,
-        });
-        let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
-        loop {
-            // SAFETY: `events` is a valid mutable slice; `ts_ptr` is null or valid timespec.
-            let n = unsafe {
-                libc::kevent(
-                    self.fd.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    ts_ptr,
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
     }
 }

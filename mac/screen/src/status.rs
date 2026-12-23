@@ -102,6 +102,12 @@ impl MachineStatus {
         was_alive && !self.is_alive() && self.state != "failed"
     }
 
+    /// Why the machine may not shut down though it is asked to, or runs on, once as that comes up.
+    pub fn held_up(&self, before: &MachineStatus) -> Option<&str> {
+        let asked = matches!(self.state.as_str(), "stopping" | "running");
+        self.reason.as_deref().filter(|_| asked && before.reason.is_none())
+    }
+
     pub fn title(&self) -> &'static str {
         match self.state.as_str() {
             "starting" => "Starting",
@@ -388,6 +394,19 @@ mod tests {
         assert_eq!(status.title(), "Not responding");
         assert!(!status.closes_window(true));
         assert_eq!(empty_screen("Work", &status, None, 10).action, None);
+    }
+
+    #[test]
+    fn a_machine_that_runs_on_after_a_shutdown_says_why_once() {
+        let line = |state: &str, reason: Option<&str>| {
+            MachineStatus::from_line(&serde_json::json!({"state": state, "reason": reason})).unwrap()
+        };
+        let why = Some("Someone is signed in.");
+        assert_eq!(line("stopping", why).held_up(&line("stopping", None)), why);
+        assert_eq!(line("running", why).held_up(&line("stopping", why)), None);
+        assert_eq!(line("running", why).held_up(&line("stopping", None)), why);
+        assert_eq!(line("running", None).held_up(&line("starting", None)), None);
+        assert_eq!(line("failed", Some("bad disk")).held_up(&line("running", None)), None);
     }
 
     #[test]

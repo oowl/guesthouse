@@ -1,14 +1,15 @@
-# The console's work: what runs in the session at Windows' console in its VM, as that session comes
-# there, at a sign-in at the console, a switch of user or a session moved there. The helper in the
-# session runs it, as that user, when the agent's service has it do so, which the service doesn't on a
-# PC and never in a session that isn't at the console. First the display driver's take-over, where the
-# driver is in, at the size its install left in take-over.txt; then the basic display's mode. Each
-# says what it did, which the service keeps in cap\console.log.
-$program = Join-Path $env:ProgramFiles 'Guesthouse'
-$data = Join-Path $env:ProgramData 'Guesthouse'
-$takeOver = Join-Path $program 'idd\take-over-display.ps1'
-$size = @("$(Get-Content -LiteralPath (Join-Path $data 'take-over.txt') -ErrorAction SilentlyContinue)".Trim() -split ' ' |
-        Where-Object { $_ -match '^\d+$' })
-if ($size.Count -eq 3 -and (Test-Path -LiteralPath $takeOver)) { & $takeOver $size[0] $size[1] $size[2] }
-$setMode = Join-Path $program 'setmode.ps1'
-if (Test-Path -LiteralPath $setMode) { "setmode: $((& $setMode) -join '; ')" }
+# The work for the session at Windows' console, which the service has that session's helper run, as its
+# user, each time a session comes there. The display driver's display takes over first, at the size its
+# install left, as setmode.ps1 leaves the screen alone where that display is.
+$programs = Join-Path $env:ProgramFiles 'Guesthouse'
+$takeOver = Join-Path (Join-Path $programs 'idd') 'take-over-display.ps1'
+$sizeFile = Join-Path (Join-Path $env:ProgramData 'Guesthouse') 'take-over.txt'
+$setMode = Join-Path $programs 'setmode.ps1'
+
+$size = "$(Get-Content -LiteralPath $sizeFile -TotalCount 1 -ErrorAction SilentlyContinue)"
+if ($size -match '\A\s*([0-9]{1,5}) ([0-9]{1,5}) ([0-9]{1,5})\s*\z' -and (Test-Path -LiteralPath $takeOver -PathType Leaf)) {
+    & $takeOver ([int]$Matches[1]) ([int]$Matches[2]) ([int]$Matches[3])
+}
+if (Test-Path -LiteralPath $setMode -PathType Leaf) {
+    "setmode: $(@(& $setMode) -join '; ')"
+}

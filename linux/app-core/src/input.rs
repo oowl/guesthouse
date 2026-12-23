@@ -5,8 +5,9 @@
 //! replaying everything that was typed at it. Nothing here ever waits, as a hung QEMU must not freeze
 //! the window: the window holds the way out.
 
+use crate::own_socket::{self, Full};
 use guesthouse_basics::capped_line::read_capped_line;
-use rustix::net::{self, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::net::{self, SendFlags};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufReader, ErrorKind};
@@ -65,11 +66,8 @@ pub struct Guest {
 
 impl Guest {
     pub fn connect(path: &Path) -> io::Result<Self> {
-        // A blocking connect would wait for a place in QEMU's queue.
-        let socket = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::NONBLOCK, None)?;
-        net::connect(&socket, &SocketAddrUnix::new(path)?)?;
-        let stream = UnixStream::from(socket);
-        stream.set_nonblocking(false)?;
+        // Not to wait for a place in QEMU's queue.
+        let (stream, _) = own_socket::connect(path, Full::Refuse)?;
         let shared = Arc::new(Shared::default());
         let reader = stream.try_clone()?;
         let on_thread = shared.clone();

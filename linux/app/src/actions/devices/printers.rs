@@ -34,9 +34,11 @@ pub enum Reply {
     Removed(String),
 }
 
-/// A running Windows VM with a network: the guest reaches CUPS over it, so none without.
+/// A running Windows VM with a network: the guest reaches CUPS over it, so none without. Not one that
+/// starts from a drive of this PC, whose Windows would keep the printer when it starts the PC.
 pub fn offered(entry: &crate::app::Entry) -> bool {
     entry.machine.kind == Kind::Windows
+        && !entry.machine.starts_from_drive()
         && entry.status.state == State::Running
         && entry.machine.network_mode != Mode::None
 }

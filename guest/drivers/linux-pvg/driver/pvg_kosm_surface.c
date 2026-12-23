@@ -85,41 +85,27 @@ static struct kosm_k_surface_new kosm_surface_record(const struct pvg_surface *s
 }
 
 /*
- * Tells the helper of the surface and gives it its id. The table names the
- * surface's pages of 16 KiB in runs: pages that lie one behind the other are
- * one piece.
+ * The table that names the surface's pages of 16 KiB in runs: pages that lie
+ * one behind the other are one piece. Made once and kept with the surface.
+ * Under surfaces_lock.
  */
-int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
+static int kosm_surface_table(struct pvg_surface *surface)
 {
-	struct pvg_kosm *kosm = pvg->kosm;
-	struct kosm_k_surface_new record;
 	unsigned int device_pages = surface->bytes >> PVG_PAGE_SHIFT;
 	struct kosm_region_piece *table;
 	phys_addr_t phys, next = 0;
 	unsigned int i, count = 0;
 	struct page *pages;
 	size_t bytes;
-	int ret = 0;
-	u32 id;
 
-	if (!kosm)
-		return -ENODEV;
-	mutex_lock(&kosm->surfaces_lock);
-	if (surface->id)
-		goto out;
-	id = find_next_zero_bit(kosm->surface_ids, KOSM_SURFACES_MOST, 1);
-	if (id >= KOSM_SURFACES_MOST) {
-		ret = -ENOSPC;
-		goto out;
-	}
+	if (surface->table_pages)
+		return 0;
 	/* As many entries as there could be runs: the table is the kernel's
 	 * own contiguous memory, which the helper reads once. */
 	bytes = ALIGN((size_t)device_pages * sizeof(*table), PVG_PAGE_SIZE);
 	pages = pvg_alloc_pages(bytes);
-	if (!pages) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	if (!pages)
+		return -ENOMEM;
 	table = page_address(pages);
 	for (i = 0; i < device_pages; i++) {
 		phys = page_to_phys(surface->pages[i * PVG_PAGE_PAGES]);
@@ -136,16 +122,55 @@ int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 	surface->table_pages = pages;
 	surface->table_bytes = bytes;
 	surface->table_count = count;
+	return 0;
+}
+
+/*
+ * The surface's pages for a PAGES region (kosm_surface_region()), of a
+ * surface the helper was not told of: one it knows as a picture may have its
+ * content in memory of the helper's own by now.
+ */
+int pvg_kosm_surface_pieces(struct pvg_device *pvg, struct pvg_surface *surface)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+	int ret;
+
+	if (!kosm)
+		return -ENODEV;
+	mutex_lock(&kosm->surfaces_lock);
+	ret = surface->id ? -EBUSY : kosm_surface_table(surface);
+	mutex_unlock(&kosm->surfaces_lock);
+	return ret;
+}
+
+/* Tells the helper of the surface and gives it its id. */
+int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+	struct kosm_k_surface_new record;
+	int ret = 0;
+	u32 id;
+
+	if (!kosm)
+		return -ENODEV;
+	mutex_lock(&kosm->surfaces_lock);
+	if (surface->id)
+		goto out;
+	id = find_next_zero_bit(kosm->surface_ids, KOSM_SURFACES_MOST, 1);
+	if (id >= KOSM_SURFACES_MOST) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	ret = kosm_surface_table(surface);
+	if (ret)
+		goto out;
 	record = kosm_surface_record(surface, id);
 	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
 	/* Made while there is no helper: the next one is told of it. */
 	if (ret == -ENODEV)
 		ret = 0;
-	if (ret) {
-		surface->table_pages = NULL;
-		pvg_free_pages(pages, bytes);
+	if (ret)
 		goto out;
-	}
 	__set_bit(id, kosm->surface_ids);
 	list_add_tail(&surface->link, &kosm->surfaces_live);
 	kosm->surfaces_made++;
@@ -164,7 +189,6 @@ static void kosm_surface_end(struct pvg_kosm *kosm, struct pvg_surface *surface)
 	__clear_bit(surface->id & ~KOSM_SURFACE_OWN, kosm->surface_ids);
 	kosm->surfaces_now--;
 	kosm->surface_bytes -= surface->bytes;
-	pvg_free_pages(surface->table_pages, surface->table_bytes);
 	surface->id = 0;
 	pvg_surface_release(surface);
 }

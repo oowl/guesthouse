@@ -15,7 +15,7 @@ pub mod usb;
 use crate::app::{App, Message};
 use facts::DevicesFacts;
 use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
-use guesthouse_app_core::library::{delete, remove_entry};
+use guesthouse_app_core::library::{delete, left_behind, remove_entry};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::State;
@@ -90,8 +90,8 @@ pub enum Asked {
 /// Its jobs' answers, as `Message::Devices`.
 pub enum DevicesMsg {
     Facts(Box<DevicesFacts>),
-    /// A machine was deleted or removed, or why it wasn't.
-    Removed(String, Result<(), String>),
+    /// A machine was deleted or removed, and which of its files are still there, or why it wasn't.
+    Removed(String, Result<Option<String>, String>),
     Printers(u64, Result<printers::Reply, String>),
     Usb(Box<usb::UsbFacts>),
     /// A USB device was attached or detached, or why it wasn't.
@@ -455,7 +455,8 @@ fn answered(app: &mut App, yes: bool) {
             let what = if owned { "delete" } else { "remove" };
             app.jobs.spawn(format!("{what} {id}"), move |context| {
                 let done = if owned { delete(context, &machine) } else { remove_entry(context, &machine) };
-                Message::Devices(DevicesMsg::Removed(machine.id.clone(), done.map_err(|failure| failure.0)))
+                let done = done.map(|()| left_behind(context, &machine)).map_err(|failure| failure.0);
+                Message::Devices(DevicesMsg::Removed(machine.id.clone(), done))
             });
         }
         Asked::RootStep { .. } => {}
@@ -504,7 +505,10 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
         DevicesMsg::Removed(id, done) => {
             app.areas.devices.removing = None;
             match done {
-                Ok(()) => app.removed(&id),
+                Ok(left) => {
+                    app.removed(&id);
+                    app.left_behind(left);
+                }
                 Err(problem) => app.problem(problem),
             }
         }

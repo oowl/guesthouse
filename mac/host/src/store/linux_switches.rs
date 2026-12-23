@@ -4,9 +4,10 @@
 use super::{find, update_settings_json};
 use std::path::Path;
 
-/// Turns a Linux machine's x86 memory ordering (`tso`) on or off. Read when the machine starts, so
-/// it counts from the next start; a machine of another kind has no such switch.
-pub fn set_tso(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+/// Turns a Linux machine's x86 memory ordering (`tso`) on or off, or with `None` leaves it to the
+/// default, which is off. Read when the machine starts, so it counts from the next start; a machine
+/// of another kind has no such switch.
+pub fn set_tso(machines: &Path, id: &str, on: Option<bool>) -> Result<(), String> {
     set_linux_switch(machines, id, "tso", on)
 }
 
@@ -14,7 +15,7 @@ pub fn set_tso(machines: &Path, id: &str, on: bool) -> Result<(), String> {
 /// off. Read when the machine starts, so it counts from the next start; a machine of another kind
 /// has no such switch.
 pub fn set_memory_give_back(machines: &Path, id: &str, on: bool) -> Result<(), String> {
-    set_linux_switch(machines, id, "memory_give_back", on)
+    set_linux_switch(machines, id, "memory_give_back", Some(on))
 }
 
 /// Sets or clears a Linux machine's paravirtual host-swap size in MiB (`host_swap_mb`). `None` or
@@ -56,12 +57,16 @@ pub fn set_system_disk_virtio(machines: &Path, id: &str, on: bool) -> Result<(),
     })
 }
 
-fn set_linux_switch(machines: &Path, id: &str, key: &str, on: bool) -> Result<(), String> {
+fn set_linux_switch(machines: &Path, id: &str, key: &str, on: Option<bool>) -> Result<(), String> {
     if find(machines, id)?.kind != crate::launch::LINUX {
         return Err("Only a Linux machine has this setting.".into());
     }
     update_settings_json(machines, id, |settings| {
-        settings[key] = on.into();
+        if let Some(on) = on {
+            settings[key] = on.into();
+        } else if let Some(fields) = settings.as_object_mut() {
+            fields.remove(key);
+        }
         Ok(())
     })
 }

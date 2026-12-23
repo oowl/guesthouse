@@ -130,6 +130,26 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.run_deferred();
     }
 
+    /// After [`Session::guest_reset`]: whether nothing the last start gave the card or this process
+    /// can still reach guest memory, for a machine that starts its next guest in the same RAM. Until
+    /// then this moves things along, so ask again after the next [`Session::poll`].
+    pub fn guest_at_rest(&mut self) -> bool {
+        self.run_deferred();
+        if !self.copies.is_empty() || self.copy_engine_busy() {
+            return false;
+        }
+        // What a copy still used when the guest restarted was left out then.
+        self.end_the_last_start();
+        // The backend may have to write into guest memory itself when the last work ends.
+        self.deferred.is_empty()
+            && self.allocations.is_empty()
+            && self.spaces.is_empty()
+            && self.queues.is_empty()
+            && self.runs_on_card().is_none()
+            && !self.backend.needs_polling()
+            && !self.memory.holds_pages()
+    }
+
     /// What the last start left waiting goes: its waits, held replies and wake-ups, which name
     /// transactions and events of a guest that has gone, and every sync object, whose fence pages
     /// come back once the card is done.

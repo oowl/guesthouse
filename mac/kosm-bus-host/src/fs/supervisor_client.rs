@@ -6,13 +6,13 @@
 //! sends the BAR-4 `PshmRegion` FD once during `HELLO` and receives `(req_tx, rep_rx)`
 //! pipe descriptors + numeric `INVAL_READY` notifications over the pre-connected socket.
 
-use super::limiter::FsKqueue;
 use super::shm::{GHFS_DB_INVAL, GhfsDoorbell};
 use super::supervisor_proto::{
     RecvMsgOutcome, SUP_MSG_BYTES, SUP_REP_DRY, SUP_REP_ERROR, SUP_REP_INVAL_READY, SUP_REP_SPAWNED,
     SUP_REP_THROTTLED, SUP_REQ_NOTIFY_ACK, SendMsgOutcome, SupRepMsg, SupReqMsg, poll_fd,
     recv_msg_with_fds_client, reject_symlink_socket_path, send_msg_with_fds, set_sock_nosigpipe,
 };
+use crate::os_poll::Poller;
 use crate::shm::{set_cloexec, set_nonblock, set_nosigpipe, verify_peer_uid};
 use guesthouse_kosm_bus_proto::KOSM_BUS_BAR4_FS_SIZE;
 use std::collections::VecDeque;
@@ -31,7 +31,7 @@ pub(super) enum InitialConnect {
     Dry,
 }
 
-/// Asynchronous event decoded from `fsd-sup.sock` inside `FsWorker`'s `kqueue` loop.
+/// Asynchronous event decoded from `fsd-sup.sock` inside `FsWorker`'s event loop.
 pub(super) enum SupervisorEvent {
     Spawned { pid: libc::pid_t, req_tx: OwnedFd, rep_rx: OwnedFd },
     Throttled { retry_after_ms: u64 },
@@ -270,7 +270,7 @@ impl SupervisorClient {
 
     /// Flushes queued `SupReqMsg` frames to `fsd-sup.sock` non-blockingly.
     /// Returns `false` if the supervisor connection closed or failed.
-    pub(super) fn flush_tx(&mut self, kq: &FsKqueue, write_tag: usize) -> bool {
+    pub(super) fn flush_tx(&mut self, kq: &Poller, write_tag: usize) -> bool {
         if self.disconnected {
             return false;
         }
@@ -308,7 +308,7 @@ impl SupervisorClient {
     }
 
     /// Drains all available 24-byte frames from `fsd-sup.sock` into `out`.
-    pub(super) fn read_events(&mut self, kq: &FsKqueue, out: &mut Vec<SupervisorEvent>) {
+    pub(super) fn read_events(&mut self, kq: &Poller, out: &mut Vec<SupervisorEvent>) {
         if self.disconnected {
             return;
         }
@@ -349,7 +349,7 @@ impl SupervisorClient {
 
     fn decode_reply(
         &mut self,
-        kq: &FsKqueue,
+        kq: &Poller,
         rep: SupRepMsg,
         rep_fds: Vec<OwnedFd>,
         out: &mut Vec<SupervisorEvent>,
@@ -418,7 +418,7 @@ impl SupervisorClient {
         }
     }
 
-    pub(super) fn detach_from_kqueue(&mut self, kq: &FsKqueue) {
+    pub(super) fn detach_from_poller(&mut self, kq: &Poller) {
         if let Some(sock) = self.sock.as_ref() {
             kq.delete_read(sock.as_raw_fd());
             if self.tx_write_armed {
@@ -428,12 +428,12 @@ impl SupervisorClient {
         }
     }
 
-    fn mark_disconnected(&mut self, kq: &FsKqueue) {
+    fn mark_disconnected(&mut self, kq: &Poller) {
         self.disconnected = true;
         self.respawn_in_flight = false;
         self.tx_queue.clear();
         self.rx_fds.clear();
-        self.detach_from_kqueue(kq);
+        self.detach_from_poller(kq);
         self.sock = None;
     }
 }
@@ -471,20 +471,20 @@ mod tests {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ctrl.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as libc::socklen_t;
+        msg.msg_controllen = cmsg_space as _;
         // SAFETY: writing `SCM_RIGHTS` control message and invoking `sendmsg`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = cmsg_len;
+            (*cmsg).cmsg_len = cmsg_len as _;
             std::ptr::copy_nonoverlapping(
                 fds.as_ptr().cast::<u8>(),
                 libc::CMSG_DATA(cmsg),
                 fd_bytes as usize,
             );
-            let n = libc::sendmsg(sock_fd, &msg, 0);
+            let n = libc::sendmsg(sock_fd, &msg, crate::shm::SEND_FLAGS);
             if n == payload.len() as isize { Ok(()) } else { Err(io::Error::last_os_error()) }
         }
     }
@@ -522,7 +522,7 @@ mod tests {
         drop((tx, rx));
 
         // 2. SupervisorClient::read_events closes its socket immediately and disconnects on 96 FDs.
-        let kq = FsKqueue::new().expect("FsKqueue::new");
+        let kq = Poller::new().expect("Poller::new");
         let (client_sock, mut peer) = UnixStream::pair().expect("UnixStream::pair");
         set_nonblock(client_sock.as_raw_fd()).unwrap();
         kq.add_read(client_sock.as_raw_fd(), 1).unwrap();

@@ -2,12 +2,12 @@
 //! short list of what the message loop and the backends use.
 //! Anything else is refused with a line in the log, so a call missing here shows up there.
 
-use super::all;
+use super::{SYS_GETRLIMIT, SYS_RENAMEAT, all};
 use crate::seccomp::{Action, Condition, Filter, Rule};
 use libc::*;
 
 /// Most often first: the loop polls, reads and writes, and the backend's work is ioctls.
-const HOT: [c_long; 10] = [
+const HOT: &[c_long] = &[
     SYS_ppoll,
     SYS_read,
     SYS_write,
@@ -20,7 +20,7 @@ const HOT: [c_long; 10] = [
     SYS_sched_yield,
 ];
 
-const MEMORY: [c_long; 10] = [
+const MEMORY: &[c_long] = &[
     SYS_mmap,
     SYS_munmap,
     SYS_mprotect,
@@ -35,8 +35,9 @@ const MEMORY: [c_long; 10] = [
 
 /// Opening and making are Landlock's to decide, so these are safe to have. The management library
 /// tries a symlink when it starts, which Landlock refuses.
-const FILES: [c_long; 43] = [
+const FILES: &[c_long] = &[
     SYS_openat,
+    #[cfg(target_arch = "x86_64")]
     SYS_open,
     SYS_close,
     SYS_close_range,
@@ -47,14 +48,18 @@ const FILES: [c_long; 43] = [
     SYS_lseek,
     SYS_fstat,
     SYS_newfstatat,
+    #[cfg(target_arch = "x86_64")]
     SYS_stat,
+    #[cfg(target_arch = "x86_64")]
     SYS_lstat,
     SYS_statx,
     SYS_statfs,
     SYS_fstatfs,
     SYS_getdents64,
+    #[cfg(target_arch = "x86_64")]
     SYS_readlink,
     SYS_readlinkat,
+    #[cfg(target_arch = "x86_64")]
     SYS_access,
     SYS_faccessat,
     SYS_faccessat2,
@@ -64,25 +69,30 @@ const FILES: [c_long; 43] = [
     SYS_fallocate,
     SYS_fsync,
     SYS_fdatasync,
+    #[cfg(target_arch = "x86_64")]
     SYS_unlink,
     SYS_unlinkat,
+    #[cfg(target_arch = "x86_64")]
     SYS_rename,
-    SYS_renameat,
+    SYS_RENAMEAT,
     SYS_renameat2,
+    #[cfg(target_arch = "x86_64")]
     SYS_mkdir,
     SYS_mkdirat,
     SYS_dup,
+    #[cfg(target_arch = "x86_64")]
     SYS_dup2,
     SYS_dup3,
     SYS_pipe2,
     SYS_getcwd,
     SYS_memfd_create,
+    #[cfg(target_arch = "x86_64")]
     SYS_symlink,
     SYS_symlinkat,
 ];
 
 /// On sockets it already has: the viewer's and QEMU's.
-const SOCKETS: [c_long; 10] = [
+const SOCKETS: &[c_long] = &[
     SYS_accept,
     SYS_accept4,
     SYS_shutdown,
@@ -95,13 +105,16 @@ const SOCKETS: [c_long; 10] = [
     SYS_sendmmsg,
 ];
 
-const WAITING: [c_long; 18] = [
+const WAITING: &[c_long] = &[
+    #[cfg(target_arch = "x86_64")]
     SYS_poll,
+    #[cfg(target_arch = "x86_64")]
     SYS_select,
     SYS_pselect6,
     SYS_epoll_pwait2,
     SYS_epoll_create1,
     SYS_epoll_ctl,
+    #[cfg(target_arch = "x86_64")]
     SYS_epoll_wait,
     SYS_epoll_pwait,
     SYS_eventfd2,
@@ -116,7 +129,7 @@ const WAITING: [c_long; 18] = [
     SYS_restart_syscall,
 ];
 
-const PROCESS: [c_long; 33] = [
+const PROCESS: &[c_long] = &[
     SYS_exit,
     SYS_exit_group,
     SYS_rt_sigaction,
@@ -146,14 +159,14 @@ const PROCESS: [c_long; 33] = [
     SYS_sysinfo,
     SYS_getrusage,
     SYS_times,
-    SYS_getrlimit,
+    SYS_GETRLIMIT,
     SYS_get_mempolicy,
     SYS_sched_get_priority_max,
     SYS_sched_get_priority_min,
 ];
 
 /// It reaches nothing new: what it serves on was made before the filter.
-const NETWORK: [c_long; 4] = [SYS_socket, SYS_connect, SYS_bind, SYS_listen];
+const NETWORK: &[c_long] = &[SYS_socket, SYS_connect, SYS_bind, SYS_listen];
 
 /// Having a descriptor signal a process when it's ready, which can name any process of the user's.
 /// The numbers are the kernel's, from its `fcntl.h` and `sockios.h`, as the `libc` crate lacks some.
@@ -184,8 +197,8 @@ const PRCTL_OPTIONS: [c_int; 6] =
 /// The filter for a daemon whose process id is `own_pid`, which is the one process it may signal.
 pub fn daemon(own_pid: i32) -> Filter {
     let mut rules = refusals();
-    rules.extend(all(&HOT, Action::Allow));
-    for calls in [&MEMORY[..], &FILES, &SOCKETS, &WAITING, &PROCESS] {
+    rules.extend(all(HOT, Action::Allow));
+    for calls in [MEMORY, FILES, SOCKETS, WAITING, PROCESS] {
         rules.extend(all(calls, Action::Allow));
     }
     // A thread, and never a new process. clone3 keeps its flags in memory, where a filter can't look,
@@ -201,7 +214,7 @@ pub fn daemon(own_pid: i32) -> Filter {
             .iter()
             .map(|option| Rule::when(SYS_prctl, Condition::Equals(0, *option as u32), Action::Allow)),
     );
-    rules.extend(all(&NETWORK, Action::Fail(EACCES)));
+    rules.extend(all(NETWORK, Action::Fail(EACCES)));
     Filter { rules, otherwise: Action::Trap }
 }
 
@@ -226,7 +239,9 @@ mod tests {
         for call in [
             SYS_execve,
             SYS_execveat,
+            #[cfg(target_arch = "x86_64")]
             SYS_fork,
+            #[cfg(target_arch = "x86_64")]
             SYS_vfork,
             SYS_ptrace,
             SYS_process_vm_readv,

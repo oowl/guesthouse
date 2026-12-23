@@ -87,9 +87,12 @@ fn write_switch(context: &Context, machine: &Machine, switch: &Switch) -> Result
     Ok(())
 }
 
-/// Whether the machine's remote view is switched on.
+/// Whether the machine's remote view is switched on. Its host is a program in Windows with a service of
+/// its own, which a Windows on a drive of this PC isn't given, so the switch waits for the image.
 pub fn allowed(context: &Context, machine: &Machine) -> bool {
-    machine.kind == Kind::Windows && read_switch(context, machine).allow_remote_view
+    machine.kind == Kind::Windows
+        && !machine.starts_from_drive()
+        && read_switch(context, machine).allow_remote_view
 }
 
 /// The machine's port on the network, once it has been given one.
@@ -103,6 +106,7 @@ pub fn set_allowed(context: &Context, machine: &Machine, on: bool) -> Result<Swi
     if machine.kind != Kind::Windows {
         return Err(Failure::new(NOT_WINDOWS));
     }
+    crate::system_drive::needs_image(machine, "Its remote view can't be changed")?;
     let (machines, _) = load_all(context);
     let taken = others_ports(&machines, |other| other.id == machine.id, |other| port(context, other));
     let switch =

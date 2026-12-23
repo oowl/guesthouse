@@ -10,6 +10,8 @@ system can then bring up Kosmodrom before LightDM, even offline.
   subsequent boots. A udev rule grants the active seat access to the
   driver's render node through logind. The package also carries the
   corresponding driver sources and a DKMS configuration under `/usr/src`.
+  DKMS also builds the drivers of the Mac app's bus, which carries sound.
+  The installer's own kernel has `pvg.ko` alone.
 * `guesthouse-kosm-mesa` uses Kali's Mesa and Vulkan loader. It registers
   the KosmicKrisp ICD in `/usr/share/vulkan/icd.d` and reuses the Alpine
   [Zink settings](../alpine/mesa/10-guesthouse-kosm.conf) and

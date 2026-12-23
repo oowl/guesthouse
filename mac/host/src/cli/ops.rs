@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lifecycle, snapshot, cloning, guest-channel, and USB operations for `guesthouse-vm`.
 
-use crate::agent::{Agent, Config, InstallConfig, ending::Found};
+use crate::agent::{Agent, Config, InstallConfig, LOOK_AFTER, SECOND_PRESS_AFTER, ending::Found};
 use crate::cli::Problem;
 use crate::cli::args::UsbAction;
 use crate::protocol::{MachineState, Response};
@@ -9,7 +9,8 @@ use crate::server::Connection;
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, Machine};
 use crate::{
-    auto_snapshot, carry, duplicate, idle, lean, process, scan_exclusions, snapshots, throwaway, usb, vmm,
+    auto_snapshot, carry, duplicate, guest_channel, idle, lean, process, scan_exclusions, snapshots,
+    throwaway, usb, vmm,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -21,8 +22,16 @@ use std::time::{Duration, Instant};
 const WAIT_POLL: Duration = Duration::from_millis(200);
 const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
+/// The agent says itself when a guest has not gone in time. This is longer than it takes for that.
+const AGENT_STOP_WAIT: Duration = Duration::from_secs(75);
+const RUNS_ON: &str = "The machine still runs.";
+/// How long a machine whose control socket is closed may take to be gone.
+const GOING_WAIT: Duration = Duration::from_secs(3);
 /// How long another process may be at clearing up after the run `stop` ended.
 const CLEAR_UP_WAIT: Duration = Duration::from_secs(10);
+/// A VMM that cannot run its machine can end a moment after it has its helpers. A start that nobody
+/// waits for looks for this long.
+const EARLY_END: Duration = Duration::from_millis(500);
 /// How long an agent has to start a machine again whose guest restarted instead of shutting down.
 const START_AGAIN_WAIT: Duration = Duration::from_secs(20);
 
@@ -37,8 +46,10 @@ fn agent_socket(machines: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The program `name` beside this one. This one may be started through a link to it: what lies beside
+/// the link is not meant.
 fn sibling_tool(name: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
     let sibling = exe.parent()?.join(name);
     sibling.is_file().then_some(sibling)
 }
@@ -77,7 +88,7 @@ fn cli_agent_config(machines: &Path) -> Config {
         install: InstallConfig::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(60),
-        second_press_after: Duration::from_secs(5),
+        second_press_after: SECOND_PRESS_AFTER,
         start_timeout: Duration::from_secs(30),
     }
 }
@@ -106,7 +117,9 @@ fn wait_for_connection_state(
     machine_id: &str,
     targets: &[&str],
     limit: Duration,
+    out: &mut dyn Write,
 ) -> Result<String, Problem> {
+    let mut held_up = false;
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         let Some(line) =
@@ -125,6 +138,15 @@ fn wait_for_connection_state(
             }
             if targets.contains(&state) {
                 return Ok(state.to_owned());
+            }
+            // Asked to stop. It may not go, which is told at once, and then it runs on: no use in waiting.
+            if let Some(reason) = val["reason"].as_str() {
+                if !std::mem::replace(&mut held_up, true) {
+                    writeln!(out, "{reason}")?;
+                }
+                if state == "running" {
+                    return Err(fail(RUNS_ON));
+                }
             }
         }
     }
@@ -151,7 +173,7 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
     {
         send_via_connection(&conn, &req, 1)?;
         if wait {
-            wait_for_connection_state(&conn, id, &["running"], START_WAIT)?;
+            wait_for_connection_state(&conn, id, &["running"], START_WAIT, out)?;
             writeln!(out, "{} is running.", machine.name)?;
         } else {
             writeln!(out, "Starting {}.", machine.name)?;
@@ -170,8 +192,12 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
     }
     let deadline = Instant::now() + START_WAIT;
     let run_dir = store::run_folder(machines, id);
+    let mut up_since = None;
     while Instant::now() < deadline {
-        if !wait && has_its_helpers(&run_dir) {
+        if !wait
+            && has_its_helpers(&run_dir)
+            && up_since.get_or_insert_with(Instant::now).elapsed() >= EARLY_END
+        {
             writeln!(out, "Starting {} in background.", machine.name)?;
             return Ok(());
         }
@@ -213,7 +239,10 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         let op = if force { "force_off" } else { "shutdown" };
         let req = json!({ "v": 1, "id": 1, "op": op, "machine": id });
         send_via_connection(&conn, &req, 1)?;
-        wait_for_connection_state(&conn, id, &["off"], STOP_WAIT)?;
+        if wait_for_connection_state(&conn, id, &["off", "stopping_stalled"], AGENT_STOP_WAIT, out)? != "off"
+        {
+            return Err(fail(still_runs(machine)));
+        }
         writeln!(out, "{} stopped.", machine.name)?;
         return Ok(());
     }
@@ -225,6 +254,12 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     };
     let ctrl = vmm::control_for_run_dir(&run_dir);
     let found = Found::now(&run_dir);
+    let still = || process::is_running(&pid);
+    // For one more try, as the agent makes it: by the helper again if it was only busy, or else a
+    // second press, for a guest that only woke at the first.
+    let mut try_again = None;
+    // When that try has had its time, for a Windows that may pass over both.
+    let mut look_again = None;
     if force {
         let _ = ctrl.quit();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -235,7 +270,23 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
             process::terminate(&pid);
         }
     } else {
-        ctrl.powerdown().map_err(|e| fail(format!("Cannot ask {} to shut down: {e}", machine.name)))?;
+        let asked = guest_channel::powers_off(machines, id, still);
+        // A helper that took the request but could not say so leaves nobody to press the button on.
+        if !asked
+            && still()
+            && let Err(e) = ctrl.powerdown()
+            && !gone_within(&pid, GOING_WAIT)
+        {
+            return Err(fail(format!("Cannot ask {} to shut down: {e}", machine.name)));
+        }
+        let again_at = Instant::now() + SECOND_PRESS_AFTER;
+        try_again = Some((again_at, asked));
+        if !asked && machine.kind == crate::launch::WINDOWS {
+            look_again = Some(again_at + SECOND_PRESS_AFTER);
+            if !gone_within(&pid, LOOK_AFTER) && guest_channel::is_behind_lock_screen(machines, id, still) {
+                writeln!(out, "{}", guest_channel::BEHIND_LOCK_SCREEN)?;
+            }
+        }
     }
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
@@ -247,9 +298,38 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
             writeln!(out, "{} stopped.", machine.name)?;
             return Ok(());
         }
+        if let Some((_, asked)) = try_again.take_if(|(at, _)| Instant::now() >= *at)
+            && (asked || !guest_channel::powers_off(machines, id, still))
+            && still()
+        {
+            let _ = ctrl.powerdown();
+        }
+        if look_again.take_if(|at| Instant::now() >= *at).is_some()
+            && guest_channel::is_behind_lock_screen(machines, id, still)
+        {
+            return Err(fail(format!("{RUNS_ON} {}", guest_channel::BEHIND_LOCK_SCREEN)));
+        }
         std::thread::sleep(WAIT_POLL);
     }
-    Err(fail(format!("Timed out waiting for {} to stop.", machine.name)))
+    Err(fail(still_runs(machine)))
+}
+
+fn still_runs(machine: &Machine) -> String {
+    format!(
+        "Timed out waiting for {} to stop. It still runs: the guest may be finishing work or waiting for an answer on its screen. `guesthouse-vm stop {}` asks it again, `guesthouse-vm off {}` turns it off, and what is not saved in it is lost.",
+        machine.name, machine.id, machine.id
+    )
+}
+
+fn gone_within(pid: &process::Pid, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while process::is_running(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(WAIT_POLL);
+    }
+    true
 }
 
 /// Whether an agent starts the machine again within `limit`.

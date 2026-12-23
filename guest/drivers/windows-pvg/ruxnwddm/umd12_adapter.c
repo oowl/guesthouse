@@ -11,7 +11,18 @@
 // stand-in over fully committed memory, umd12_tiled.c) and typed UAV loads
 // of the additional formats (Metal's read-write texture tier 2 is exactly
 // that set). The host advertises output-merger logic ops via winemetal.
-#define FEATURE_LEVEL		D3D12DDI_3DPIPELINELEVEL_12_0
+//
+// 12_1 also needs conservative rasterization and rasterizer-ordered views, as
+// Microsoft's table of feature levels says. Metal does not have the first;
+// DXMT draws it on the Mac's mesh stages (d3d12_pipeline_conservative.inc),
+// tier 1, and it is reported together with 12_1. Ordered views are reported at
+// either level.
+//
+// DEFAULT_LEVEL is the one place that decides what a program sees without a
+// switch: 12_1 and conservative rasterization wherever the Mac has mesh
+// stages, else 12_0. A program's environment overrides it:
+// RUXNUMD_PIPELINE12=120 or 121.
+#define DEFAULT_LEVEL		D3D12DDI_3DPIPELINELEVEL_12_1
 #define SIMD_WIDTH		32	// Host GPU SIMD group
 
 // Shader models, lowest first: DXBC up to 5.1, DXIL through airconv's DXIL
@@ -71,6 +82,46 @@ static HRESULT APIENTRY get_supported_versions12(D3D12DDI_HADAPTER adapter, UINT
 }
 
 
+// Whether the Mac has the mesh stages that conservative rasterization is drawn
+// on (Kosmodrom 1.10). The kernel driver knows; loading winemetal and
+// connecting this process to the Mac would cost every program that only asks
+// what Direct3D 12 can do about 60 ms and 140 MB.
+static BOOL mac_has_mesh(const UMD12_ADAPTER *a)
+{
+	struct ruxnwddm_umd_adapter_info info;
+	D3DDDICB_QUERYADAPTERINFO query;
+
+	if (!a || !a->callbacks.pfnQueryAdapterInfoCb)
+		return FALSE;
+	umd_zero(&info, sizeof(info));
+	query.pPrivateDriverData = &info;
+	query.PrivateDriverDataSize = sizeof(info);
+	return SUCCEEDED(a->callbacks.pfnQueryAdapterInfoCb(a->runtime.handle, &query)) &&
+	       info.magic == RUXNWDDM_UMD_MAGIC && info.kosm_version >= RUXNWDDM_UMD_KOSM_MESH_VERSION &&
+	       (info.kosm_features & RUXNWDDM_UMD_KOSM_MESH);
+}
+
+static D3D12DDI_3DPIPELINELEVEL feature_level(const UMD12_ADAPTER *a)
+{
+	static int level;
+
+	if (!level) {
+		char value[8];
+		DWORD n = GetEnvironmentVariableA("RUXNUMD_PIPELINE12", value, sizeof(value));
+		BOOL named = n == 3 && value[0] == '1' && value[1] == '2' && (value[2] == '0' || value[2] == '1');
+		int offered = named ? (value[2] == '1' ? D3D12DDI_3DPIPELINELEVEL_12_1 : D3D12DDI_3DPIPELINELEVEL_12_0) :
+				      DEFAULT_LEVEL;
+
+		// An older Mac app: every pipeline with conservative rasterization
+		// would fail. Offered only to a program that was told to ask.
+		if (!named && offered > D3D12DDI_3DPIPELINELEVEL_12_0 && !mac_has_mesh(a))
+			offered = D3D12DDI_3DPIPELINELEVEL_12_0;
+		umd_logf("umd12 feature level offered %u", (ULONG64)offered);
+		level = offered;
+	}
+	return (D3D12DDI_3DPIPELINELEVEL)level;
+}
+
 // 64-bit atomics on typed resources and groupshared memory are reported
 // unless RUXN_ATOMIC64=0 is in the process's environment. Unreal Engine 5
 // turns Nanite on when a driver reports them, and Nanite here draws its
@@ -105,7 +156,7 @@ static BOOL atomic64_reported(void)
 	return on;
 }
 
-static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
+static HRESULT answer_caps12(const UMD12_ADAPTER *adapter, const D3D12DDIARG_GETCAPS *args)
 {
 	if (!args->pData || !args->DataSize)
 		return S_OK;
@@ -138,9 +189,9 @@ static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
 
 		if (args->DataSize < sizeof(*p))
 			return E_INVALIDARG;
-		p->MaximumDriverSupportedFeatureLevel = FEATURE_LEVEL;
+		p->MaximumDriverSupportedFeatureLevel = feature_level(adapter);
 		if (p->HighestRuntimeSupportedFeatureLevel &&
-		    p->HighestRuntimeSupportedFeatureLevel < FEATURE_LEVEL)
+		    p->HighestRuntimeSupportedFeatureLevel < feature_level(adapter))
 			p->MaximumDriverSupportedFeatureLevel = p->HighestRuntimeSupportedFeatureLevel;
 		umd_logf("umd12 feature level: runtime's highest %u, ours %u",
 			 (ULONG64)p->HighestRuntimeSupportedFeatureLevel,
@@ -232,7 +283,9 @@ static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
 			// Tier 3: whole heaps bindable and directly indexed (SM 6.6),
 			// the heap's base in the root arguments (dxmt-faa73e4.diff).
 			c->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_3;
-			c->ConservativeRasterizationTier = D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+			c->ConservativeRasterizationTier = feature_level(adapter) >= D3D12DDI_3DPIPELINELEVEL_12_1 ?
+				D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_1 :
+				D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
 			c->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_2;
 			c->CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
 			c->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
@@ -256,7 +309,7 @@ static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
 	}
 	case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
 		if (args->DataSize >= sizeof(D3D12DDI_3DPIPELINELEVEL))
-			*(D3D12DDI_3DPIPELINELEVEL *)args->pData = FEATURE_LEVEL;
+			*(D3D12DDI_3DPIPELINELEVEL *)args->pData = feature_level(adapter);
 		break;
 	}
 	case D3D12DDICAPS_TYPE_GPUVA_CAPS: {
@@ -291,10 +344,9 @@ static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_
 {
 	HRESULT hr;
 
-	UNREFERENCED_PARAMETER(adapter);
 	if (!args)
 		return umd12_ret("GetCaps", E_INVALIDARG);
-	hr = answer_caps12(args);
+	hr = answer_caps12(adapter.pDrvPrivate, args);
 	umd12_log_caps(args, hr);
 	return hr;
 }

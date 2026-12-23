@@ -5,7 +5,10 @@ use guesthouse_core::{
     Answer, OPEN_FLAG_WINDOW_MAPS, ReplyTicket, Session, Stage, WINDOW_RESTORED_EVENT, Waiting,
 };
 use guesthouse_messages::{Status, strip_extended_header};
-use guesthouse_transport::{Frame, FrameHeader, FrameKind, MAX_OUTGOING_PAYLOAD, Truncated, split_ranges};
+use guesthouse_transport::{
+    EVENT_ANSWERS_RESETS, EVENT_AT_REST, FLAG_ANSWER_RESETS, Frame, FrameFlags, FrameHeader, FrameKind,
+    MAX_OUTGOING_PAYLOAD, Truncated, split_ranges,
+};
 use std::io;
 use std::time::Instant;
 
@@ -52,13 +55,17 @@ pub struct Router<B, M> {
     session: Session<B, M>,
     reply: Vec<u8>,
     notice: Vec<u8>,
+    /// Resets to answer once nothing of the guest's last start can reach its memory: the channel
+    /// each came on, its number, and when.
+    resets: Vec<(Channel, u64, Instant)>,
 }
 
 const INITIAL_REPLY_CAPACITY: usize = 64 << 10;
 
 impl<B: Backend, M: GuestMemory> Router<B, M> {
     pub fn new(session: Session<B, M>) -> Self {
-        Self { session, reply: Vec::with_capacity(INITIAL_REPLY_CAPACITY), notice: Vec::new() }
+        let reply = Vec::with_capacity(INITIAL_REPLY_CAPACITY);
+        Self { session, reply, notice: Vec::new(), resets: Vec::new() }
     }
 
     pub fn session(&self) -> &Session<B, M> {
@@ -89,9 +96,21 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
             if header.kind == FrameKind::ChannelOpened && header.flags.0 & OPEN_FLAG_WINDOW_MAPS != 0 {
                 self.session.qemu_knows_window_maps();
             }
+            let answers = header.flags.0 & FLAG_ANSWER_RESETS != 0;
+            if header.kind == FrameKind::ChannelOpened {
+                // Whoever opens a channel anew no longer waits for a reset of it.
+                self.resets.retain(|(waiting, ..)| *waiting != channel);
+                if answers {
+                    sink.send(channel, event(EVENT_ANSWERS_RESETS, 0), &[])?;
+                }
+            }
             if header.kind == FrameKind::Reset {
                 self.session.guest_reset();
                 self.session.guest_restarted();
+                if answers {
+                    self.resets.retain(|(waiting, ..)| *waiting != channel);
+                    self.resets.push((channel, header.transaction, Instant::now()));
+                }
             }
             return Ok(());
         }
@@ -140,11 +159,28 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
         // the range waits for that, so any channel will do.
         self.send_window_events(Channel::Vgpu, sink)?;
         self.send_waiting(sink)?;
+        self.answer_resets(sink)?;
         Ok(waiting)
     }
 
+    /// Whether a reset waits for its answer. Then [`Self::poll`] is to be called again before long,
+    /// whatever it said of the session.
+    pub fn owes_answers(&self) -> bool {
+        !self.resets.is_empty()
+    }
+
+    fn answer_resets(&mut self, sink: &mut impl FrameSink) -> io::Result<()> {
+        if self.resets.is_empty() || !self.session.guest_at_rest() {
+            return Ok(());
+        }
+        for (channel, number, since) in std::mem::take(&mut self.resets) {
+            log::info!("{channel:?}: at rest {:?} after the reset", since.elapsed());
+            sink.send(channel, event(EVENT_AT_REST, number), &[])?;
+        }
+        Ok(())
+    }
+
     fn send_window_events(&mut self, channel: Channel, sink: &mut impl FrameSink) -> io::Result<()> {
-        use guesthouse_transport::FrameFlags;
         use std::os::fd::AsFd;
         for event in self.session.take_window_events() {
             let payload = event.payload();
@@ -175,6 +211,10 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
         }
         Ok(())
     }
+}
+
+fn event(number: u16, transaction: u64) -> FrameHeader {
+    FrameHeader { payload_len: 0, kind: FrameKind::Other(number), flags: FrameFlags::default(), transaction }
 }
 
 /// Why a frame could not be handled.
@@ -215,7 +255,7 @@ mod tests {
     use guesthouse_core::{Config, MemoryLimits};
     use guesthouse_messages::Command;
     use guesthouse_messages::wire::set_u32;
-    use guesthouse_transport::{FrameFlags, HEADER_SIZE};
+    use guesthouse_transport::HEADER_SIZE;
 
     const NEEDS_COMPLETION: u16 = 1;
     /// Where a context's message ends. The guest reads the whole message back as the answer.

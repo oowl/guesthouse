@@ -21,13 +21,13 @@ impl Channel {
         }
         let area = Area::new(place.area_size).map_err(|error| RmError::System(error.to_string()))?;
         let size = place.area_size as u64;
-        let memory = device.alloc_host_pages(area.host_address(), size)?;
+        let memory = device.alloc_host_pages(area.host_address(), area.mapped_size())?;
         let mapping = Mapping { memory, length: size, address: place.area_address, ..Mapping::default() };
         if let Err(error) = device.map(space, &mapping) {
             let _ = device.free(memory);
             return Err(error);
         }
-        let control = if generation.userd_in_video_memory {
+        let control = if device.needs_userd_slab(generation) {
             match device.take_userd() {
                 Ok(slot) => ControlBlock::InVideo(slot),
                 Err(error) => {

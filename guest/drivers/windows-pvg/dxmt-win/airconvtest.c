@@ -19,7 +19,8 @@
  * No input layout is passed (the triangle uses SV_VertexID only).
  * The shader kind comes from the DXBC program header (version token).
  *
- * Usage: airconvtest input.dxbc output.metallib [function_name]
+ * Usage: airconvtest input.dxbc output.metallib [function_name [rootsig]]
+ *   rootsig: a serialized root signature, for the bindings of Direct3D 12
  * Builds for macOS (native) and for aarch64-w64-mingw32; see airconv-build.sh.
  */
 #include <stdio.h>
@@ -59,12 +60,17 @@ static int program_type(const unsigned char *dxbc, size_t size) {
     if (!memcmp(dxbc + off, "SHDR", 4) || !memcmp(dxbc + off, "SHEX", 4))
       return (int)(*(const unsigned *)(dxbc + off + 8) >> 16);
   }
+  for (unsigned i = 0; i < count && 32 + 4 * i + 4 <= size; i++) {
+    unsigned off = *(const unsigned *)(dxbc + 32 + 4 * i);
+    if (off + 12 <= size && !memcmp(dxbc + off, "DXIL", 4))
+      return (int)(*(const unsigned *)(dxbc + off + 8) >> 16);
+  }
   return -1;
 }
 
 int main(int argc, char **argv) {
   if (argc < 3) {
-    fprintf(stderr, "usage: %s input.dxbc output.metallib [function_name]\n", argv[0]);
+    fprintf(stderr, "usage: %s input.dxbc output.metallib [function_name [rootsig]]\n", argv[0]);
     return 2;
   }
   size_t size = 0;
@@ -97,6 +103,14 @@ int main(int argc, char **argv) {
   ps.disable_depth_output = true;
   ps.unorm_output_reg_mask = 1;
   ps.next = &common;
+
+  struct SM50_SHADER_ROOT_SIGNATURE_DATA rootsig = {0};
+  if (argc > 4) {
+    rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+    rootsig.bytecode = read_file(argv[4], &rootsig.bytecode_length);
+    if (!rootsig.bytecode) { fprintf(stderr, "cannot read %s\n", argv[4]); return 1; }
+    common.next = &rootsig;
+  }
 
   void *args = type == 0 ? (void *)&ps : type == 1 ? (void *)&vs : (void *)&common;
   sm50_bitcode_t bitcode;

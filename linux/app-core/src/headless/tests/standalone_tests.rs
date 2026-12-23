@@ -208,3 +208,15 @@ fn partitions_are_only_for_a_qemu_the_app_starts() {
     let Err(Problem::Failed(Failure(text))) = result else { panic!("{result:?}: {out}") };
     assert!(text.contains("only a QEMU Guesthouse starts can have some of a drive's partitions"), "{text}");
 }
+
+#[test]
+fn a_native_machine_gets_no_qemu_line() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let native = crate::vmm_backend::VmmBackend::Native;
+    for (id, kind) in [("win", Kind::Windows), ("work", Kind::Plain)] {
+        Machine { vmm_backend: native, ..make(&context, id, "Native", kind) }.save(&context).unwrap();
+        assert!(refused(&context, &format!("command {id}")).starts_with("Native runs on the native backend"));
+        assert_eq!(said(&context, &format!("command {id}")).0, "", "nothing is printed");
+    }
+}

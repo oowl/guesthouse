@@ -371,7 +371,7 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 {
 	UMD_DEVICE *dev = umd_device(h);
 	ID3D11RenderTargetView *views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-	ID3D11UnorderedAccessView *uav_views[D3D11_PS_CS_UAV_REGISTER_COUNT];
+	ID3D11UnorderedAccessView *uav_views[D3D11_1_UAV_SLOT_COUNT];
 	UINT i;
 
 	UNREFERENCED_PARAMETER(clear_slots);
@@ -379,8 +379,10 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 	UNREFERENCED_PARAMETER(range_size);
 	if (count > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
 		count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
-	if (uav_count > D3D11_PS_CS_UAV_REGISTER_COUNT)
-		uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT;
+	if (uav_start >= D3D11_1_UAV_SLOT_COUNT)
+		uav_count = 0;
+	else if (uav_count > D3D11_1_UAV_SLOT_COUNT - uav_start)
+		uav_count = D3D11_1_UAV_SLOT_COUNT - uav_start;
 	for (i = 0; i < count; i++) {
 		UMD_VIEW *v = view_of(rtvs[i].pDrvPrivate);
 

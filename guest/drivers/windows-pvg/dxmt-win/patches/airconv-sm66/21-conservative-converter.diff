@@ -1,0 +1,878 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/dxbc_converter_conservative.cpp b/src/airconv/dxbc_converter_conservative.cpp
+new file mode 100644
+index 0000000..0a307d6
+--- /dev/null
++++ b/src/airconv/dxbc_converter_conservative.cpp
+@@ -0,0 +1,871 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// Conservative rasterization (D3D12 tier 1), which Metal does not have, in the mesh stage.
++//
++// The vertex shader runs in the object stage as it does for a geometry shader
++// (convert_dxbc_vertex_for_geometry_shader). The mesh stage made here runs the geometry shader, if there is one, and
++// draws in place of each triangle the outline of all pixel centers whose pixels touch it
++// (shaders/air_conservative.metal). Its corners lie outside of the triangle but in its plane: every output is the
++// triangle's plane equation there, in the way the pixel shader interpolates it, so the pixel shader stays as it is.
++//
++// With multisampling every sample of a touched pixel must be covered, and by one triangle, or the pixel is shaded once
++// for each. So a triangle around the outline is drawn instead, as long as it stays on this side of the plane's horizon,
++// and the pixel shader discards what does not touch the original (discard_untouched_pixel).
++
++#include "air_signature.hpp"
++#include "airconv_context.hpp"
++#include "airconv_error.hpp"
++#include "dxbc_conservative.hpp"
++#include "dxbc_converter.hpp"
++#include "dxil_converter.hpp"
++#include "nt/air_builder.hpp"
++#include "nt/dxbc_io_helper.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/Support/raw_ostream.h"
++
++#include <format>
++#include <map>
++
++namespace dxmt::dxbc {
++
++using namespace microsoft;
++
++// the sizes of air_conservative.metal's results for one triangle
++constexpr uint32_t kMostVertices = 16;
++constexpr uint32_t kMostTriangles = 16;
++constexpr uint32_t kVertexFloats = 9;
++constexpr uint32_t kTouchedFloats = 22;
++// Metal's limits for a mesh
++constexpr uint32_t kMostMeshVertices = 256;
++constexpr uint32_t kMostMeshTriangles = 512;
++constexpr uint32_t kMostMeshBytes = 32768;
++
++static std::string
++touched_user(uint32_t i) {
++  return "conservative" + std::to_string(i);
++}
++
++namespace {
++
++enum class Rule { Vertex0, Perspective, Screen };
++
++struct RasterOutput {
++  enum Kind { Position, RenderTargetArrayIndex, ViewportArrayIndex, PrimitiveID, Data } kind;
++  uint32_t reg;
++  uint32_t mask;
++  std::string user = {};
++  air::MSLScalerOrVectorType type = air::msl_float4;
++};
++
++struct PixelInputs {
++  std::map<std::string, Rule> rules;
++  bool primitive_id = false;
++};
++
++llvm::Error
++unsupported(const std::string &what) {
++  return llvm::make_error<UnsupportedFeature>("conservative rasterization: " + what);
++}
++
++// The last stage's outputs, under the names the pixel shader's inputs have.
++llvm::Expected<std::vector<RasterOutput>>
++raster_outputs(const SM50ShaderInternal *stage) {
++  std::vector<RasterOutput> outputs;
++  if (!stage->dxil) {
++    for (auto &out : stage->output_signature) {
++      if (out.stream() != 0 || !(out.mask() & 0xf))
++        continue;
++      uint32_t mask = out.mask() & 0xf;
++      switch (out.systemValue()) {
++      case D3D10_SB_NAME_POSITION:
++        outputs.push_back({RasterOutput::Position, out.reg(), mask});
++        break;
++      case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
++        outputs.push_back({RasterOutput::RenderTargetArrayIndex, out.reg(), mask});
++        break;
++      case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
++        outputs.push_back({RasterOutput::ViewportArrayIndex, out.reg(), mask});
++        break;
++      case D3D10_SB_NAME_PRIMITIVE_ID:
++        outputs.push_back({RasterOutput::PrimitiveID, out.reg(), mask});
++        break;
++      case D3D10_SB_NAME_CLIP_DISTANCE:
++        outputs.push_back({RasterOutput::Data, out.reg(), mask, std::format("SV_ClipDistance{}", out.semanticIndex())});
++        break;
++      case D3D10_SB_NAME_CULL_DISTANCE:
++        outputs.push_back({RasterOutput::Data, out.reg(), mask, std::format("SV_CullDistance{}", out.semanticIndex())});
++        break;
++      case D3D10_SB_NAME_UNDEFINED:
++        outputs.push_back(
++            {RasterOutput::Data, out.reg(), mask, out.consistentAttributeName(), to_msl_type(out.componentType())}
++        );
++        break;
++      default:
++        return unsupported("an output with system value " + std::to_string((uint32_t)out.systemValue()));
++      }
++    }
++    return outputs;
++  }
++  using dxil::SemanticKind;
++  for (auto &element : stage->dxil_entry.outputs) {
++    if (element.start_row < 0 || element.start_col < 0)
++      return unsupported("an output without a register");
++    uint32_t reg = element.start_row, mask = ((1u << element.cols) - 1u) << element.start_col;
++    switch (element.semantic_kind) {
++    case SemanticKind::Position:
++      outputs.push_back({RasterOutput::Position, reg, mask});
++      break;
++    case SemanticKind::RenderTargetArrayIndex:
++      outputs.push_back({RasterOutput::RenderTargetArrayIndex, reg, mask});
++      break;
++    case SemanticKind::ViewPortArrayIndex:
++      outputs.push_back({RasterOutput::ViewportArrayIndex, reg, mask});
++      break;
++    case SemanticKind::PrimitiveID:
++      outputs.push_back({RasterOutput::PrimitiveID, reg, mask});
++      break;
++    case SemanticKind::ShadingRate:
++      break; // not passed on, as elsewhere
++    case SemanticKind::Arbitrary:
++    case SemanticKind::ClipDistance:
++    case SemanticKind::CullDistance: {
++      std::optional<air::MSLScalerOrVectorType> type = air::msl_float4;
++      if (element.semantic_kind == SemanticKind::Arbitrary)
++        type = dxil::to_signature_msl_type(element.component_type);
++      if (!type)
++        return unsupported("an output's component type");
++      for (uint32_t row = 0; row < element.rows; row++) {
++        if (row >= element.semantic_indices.size())
++          return unsupported("an output's rows");
++        outputs.push_back(
++            {RasterOutput::Data, reg + row, mask, element.name + std::to_string(element.semantic_indices[row]), *type}
++        );
++      }
++      break;
++    }
++    default:
++      return unsupported("an output with semantic " + std::to_string((uint32_t)element.semantic_kind));
++    }
++  }
++  return outputs;
++}
++
++// How the pixel shader interpolates each of its inputs.
++llvm::Expected<PixelInputs>
++pixel_inputs(const SM50ShaderInternal *ps) {
++  PixelInputs result;
++  if (!ps)
++    return result;
++  auto signature = ps->func_signature; // copy
++  Prologues prologue;
++  Epilogues epilogue;
++  io_binding_map resource_map;
++  SignatureContext sig_ctx(prologue, epilogue, signature, resource_map);
++  for (auto &p : ps->signature_handlers)
++    p(sig_ctx);
++  for (auto &input : signature.Inputs()) {
++    if (std::holds_alternative<air::InputPrimitiveID>(input))
++      result.primitive_id = true;
++    if (std::holds_alternative<air::InputBarycentricCoord>(input))
++      return unsupported("a pixel shader that reads SV_Barycentrics");
++    auto *stage_in = std::get_if<air::InputFragmentStageIn>(&input);
++    if (!stage_in)
++      continue;
++    if (stage_in->vertex_value)
++      return unsupported("a pixel shader that uses GetAttributeAtVertex");
++    switch (stage_in->interpolation) {
++    case air::Interpolation::flat:
++      result.rules[stage_in->user] = Rule::Vertex0;
++      break;
++    case air::Interpolation::center_perspective:
++    case air::Interpolation::centroid_perspective:
++    case air::Interpolation::sample_perspective:
++      result.rules[stage_in->user] = Rule::Perspective;
++      break;
++    default:
++      result.rules[stage_in->user] = Rule::Screen;
++      break;
++    }
++  }
++  return result;
++}
++
++bool
++reads_primitive_id(const SM50ShaderInternal *gs) {
++  if (gs->dxil) {
++    for (auto &element : gs->dxil_entry.inputs)
++      if (element.semantic_kind == dxil::SemanticKind::PrimitiveID)
++        return true;
++    return false;
++  }
++  return true; // not known
++}
++
++float
++farthest_sample(uint32_t sample_count) {
++  // D3D's standard patterns (19.2.4), in x or y
++  switch (sample_count) {
++  case 0:
++  case 1:
++    return 0;
++  case 2:
++    return 4.0f / 16;
++  case 4:
++    return 6.0f / 16;
++  default:
++    return 8.0f / 16;
++  }
++}
++
++} // namespace
++
++bool
++conservative_reads_primitive_id(const SM50_SHADER_CONSERVATIVE_RASTER_DATA *mode) {
++  if (mode->geometry_shader)
++    return reads_primitive_id((SM50ShaderInternal *)mode->geometry_shader);
++  auto inputs = pixel_inputs((SM50ShaderInternal *)mode->pixel_shader);
++  if (inputs)
++    return inputs->primitive_id;
++  llvm::consumeError(inputs.takeError()); // the mesh function's to report
++  return false;
++}
++
++llvm::Error
++convert_conservative_mesh(
++    SM50ShaderInternal *vs, const char *name, llvm::LLVMContext &context, llvm::Module &module,
++    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  SM50_SHADER_CONSERVATIVE_RASTER_DATA *mode = nullptr;
++  if (!args_get_data<SM50_SHADER_CONSERVATIVE_RASTER, SM50_SHADER_CONSERVATIVE_RASTER_DATA>(pArgs, &mode))
++    return unsupported("no arguments");
++  auto gs = (SM50ShaderInternal *)mode->geometry_shader;
++  auto ps = (SM50ShaderInternal *)mode->pixel_shader;
++  auto last = gs ? gs : vs;
++
++  auto outputs = raster_outputs(last);
++  if (!outputs)
++    return outputs.takeError();
++  auto inputs = pixel_inputs(ps);
++  if (!inputs)
++    return inputs.takeError();
++  uint32_t position_reg = ~0u, viewport_reg = ~0u, viewport_mask = 0;
++  bool has_primitive_id = false;
++  for (auto &out : *outputs) {
++    if (out.kind == RasterOutput::Position)
++      position_reg = out.reg;
++    if (out.kind == RasterOutput::ViewportArrayIndex)
++      viewport_reg = out.reg, viewport_mask = out.mask;
++    has_primitive_id |= out.kind == RasterOutput::PrimitiveID;
++  }
++  if (position_reg == ~0u)
++    return unsupported("no SV_Position");
++
++  bool is_strip = false;
++  SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
++  if (args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data))
++    is_strip = pso_data->strip_topology;
++  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
++  SM50_SHADER_FLAG shader_flags = {};
++  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
++    metal_version = sm50_common->metal_version;
++    shader_flags = sm50_common->flags;
++  }
++  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
++  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
++
++  auto input_primitive = gs ? gs->gs_input_primitive : D3D10_SB_PRIMITIVE_TRIANGLE;
++  switch (input_primitive) {
++  case D3D10_SB_PRIMITIVE_POINT:
++  case D3D10_SB_PRIMITIVE_LINE:
++  case D3D10_SB_PRIMITIVE_TRIANGLE:
++    break;
++  case D3D10_SB_PRIMITIVE_LINE_ADJ:
++  case D3D10_SB_PRIMITIVE_TRIANGLE_ADJ:
++    if (!is_strip)
++      break;
++    [[fallthrough]];
++  default:
++    return unsupported("a geometry shader's input primitive " + std::to_string((uint32_t)input_primitive));
++  }
++  // The most vertices the geometry shader emits, and so the triangles.
++  uint32_t most_emitted = gs ? gs->gs_max_vertex_output : 3;
++  if (gs && gs->gs_output_topology != D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
++    return unsupported("a geometry shader that does not emit triangles");
++  uint32_t most_triangles = most_emitted > 2 ? most_emitted - 2 : 1;
++  if (most_triangles * kMostVertices > kMostMeshVertices || most_triangles * kMostTriangles > kMostMeshTriangles)
++    return unsupported(
++        "a geometry shader with maxvertexcount " + std::to_string(most_emitted) + ", more than " +
++        std::to_string(kMostMeshVertices / kMostVertices + 2)
++    );
++
++  air::FunctionSignatureBuilder func_signature;
++  Prologues prologue;
++  Epilogues epilogue;
++  io_binding_map resource_map;
++  air::AirType types(context);
++
++  ShaderInfo no_info{};
++  const ShaderInfo *shader_info = gs ? &gs->shader_info : &no_info;
++  std::unique_ptr<BindingMap> binding_map;
++  if (gs)
++    binding_map = rootsig ? setup_binding_rootsig(
++                                shader_info, func_signature, module, D3D10_SB_GEOMETRY_SHADER, rootsig->bytecode,
++                                rootsig->bytecode_length
++                            )
++                          : setup_binding_table2(shader_info, func_signature, module);
++
++  bool multisampled = mode->sample_count > 1;
++  std::vector<uint32_t> data_index;
++  uint32_t num_data = 0;
++  for (auto &out : *outputs) {
++    data_index.push_back(~0u);
++    switch (out.kind) {
++    case RasterOutput::Position:
++      func_signature.DefineMeshVertexOutput(air::OutputPosition{.type = air::msl_float4});
++      break;
++    case RasterOutput::RenderTargetArrayIndex:
++      func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
++      break;
++    case RasterOutput::ViewportArrayIndex:
++      func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
++      break;
++    case RasterOutput::PrimitiveID:
++      func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveID{});
++      break;
++    case RasterOutput::Data:
++      if (!inputs->rules.count(out.user))
++        break; // not read
++      data_index.back() = num_data++;
++      func_signature.DefineMeshVertexOutput(
++          air::OutputMeshData{.user = out.user, .type = out.type, .index = data_index.back()}
++      );
++      break;
++    }
++  }
++  // without a geometry shader's own, the number of the triangle in the draw
++  bool number_triangles = !has_primitive_id && inputs->primitive_id && !gs;
++  if (number_triangles)
++    func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveID{});
++  uint32_t touched_index = num_data;
++  if (multisampled) {
++    for (uint32_t i = 0; i < kTouchedInputs; i++)
++      func_signature.DefineMeshVertexOutput(
++          air::OutputMeshData{.user = touched_user(i), .type = air::msl_float4, .index = num_data++}
++      );
++  }
++  if (last->clip_distance_scalars.size() > 8)
++    return unsupported("more than 8 clip distances");
++  // With clip distances, pixels where the triangle's plane has w <= 0 must not be drawn (their distances have no
++  // meaning). One more distance sees to that, when Metal's 8 have room for it.
++  uint32_t clip_distances = last->clip_distance_scalars.size();
++  if (clip_distances && clip_distances < 8)
++    clip_distances++;
++  if (clip_distances)
++    func_signature.DefineMeshVertexOutput(air::OutputClipDistance{.count = clip_distances});
++
++  // Checked here because the pipeline is made on the Mac, whose refusal does not come back.
++  uint32_t vertex_bytes = 16 + clip_distances * 4 + (multisampled ? kTouchedInputs * 16 : 0), triangle_bytes = 0;
++  for (uint32_t k = 0; k < outputs->size(); k++) {
++    if (data_index[k] != ~0u)
++      vertex_bytes += air::get_llvm_type((*outputs)[k].type, context)->getPrimitiveSizeInBits() / 8;
++    else if ((*outputs)[k].kind != RasterOutput::Position && (*outputs)[k].kind != RasterOutput::Data)
++      triangle_bytes += 4;
++  }
++  uint32_t mesh_bytes = most_triangles * (kMostVertices * vertex_bytes + kMostTriangles * triangle_bytes);
++  if (mesh_bytes > kMostMeshBytes)
++    return unsupported(
++        "a geometry shader whose vertices may take " + std::to_string(mesh_bytes) + " bytes, more than " +
++        std::to_string(kMostMeshBytes)
++    );
++
++  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
++  uint32_t mesh_idx = func_signature.DefineInput(
++      air::InputMesh{most_triangles * kMostVertices, most_triangles * kMostTriangles, air::MeshOutputTopology::Triangle}
++  );
++  uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
++  uint32_t viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_CONSERVATIVE_VIEWPORTS,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::constant,
++      .type = air::msl_float4,
++      .arg_name = "viewports",
++      .raster_order_group = {}
++  });
++
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  auto active_bb = llvm::BasicBlock::Create(context, "active", function);
++  auto shaded_bb = llvm::BasicBlock::Create(context, "shaded", function);
++  auto end_bb = llvm::BasicBlock::Create(context, "end", function);
++  llvm::IRBuilder<> b(entry_bb);
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air(
++      {
++          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
++          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++      },
++      b, nulldbg
++  );
++  setup_metal_version(module, metal_version);
++
++  auto i32 = [&](uint32_t v) { return b.getInt32(v); };
++  // for (i = 0; i < count; i++) body(i)
++  auto repeat = [&](llvm::Value *count, const std::function<void(llvm::Value *)> &body) {
++    auto from = b.GetInsertBlock();
++    auto head = llvm::BasicBlock::Create(context, "loop", function);
++    auto run = llvm::BasicBlock::Create(context, "loop_body", function);
++    auto done = llvm::BasicBlock::Create(context, "loop_end", function);
++    b.CreateBr(head);
++    b.SetInsertPoint(head);
++    auto i = b.CreatePHI(types._int, 2);
++    i->addIncoming(i32(0), from);
++    b.CreateCondBr(b.CreateICmpULT(i, count), run, done);
++    b.SetInsertPoint(run);
++    body(i);
++    i->addIncoming(b.CreateAdd(i, i32(1)), b.GetInsertBlock());
++    b.CreateBr(head);
++    b.SetInsertPoint(done);
++  };
++
++  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
++      get_vertex_primitive_count_in_warp(input_primitive, is_strip);
++  auto position_in_grid = function->getArg(tg_in_grid_idx);
++  auto primitive_in_warp = b.CreateExtractElement(position_in_grid, (uint64_t)0);
++  resource_map.gs_instance_id = b.CreateExtractElement(position_in_grid, (uint64_t)1);
++  resource_map.mesh = function->getArg(mesh_idx);
++
++  // The payload, as convert_dxbc_vertex_for_geometry_shader fills it.
++  auto payload = function->getArg(payload_idx);
++  auto payload_word = [&](uint32_t i) {
++    return b.CreateLoad(types._int, b.CreateConstInBoundsGEP1_32(types._int, payload, i));
++  };
++  auto valid_primitives = payload_word(1);
++  auto warp_id = payload_word(2);
++  auto odd_primitives = payload_word(3);
++  auto bit = [&](llvm::Value *mask, llvm::Value *index) { return b.CreateAnd(b.CreateLShr(mask, index), i32(1)); };
++  if (is_strip && input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE) // cuts leave triangles out
++    resource_map.patch_id = b.CreateAdd(
++        payload_word(0), air.CreateIntUnOp(
++                             llvm::air::AIRBuilder::popcount,
++                             b.CreateAnd(valid_primitives, b.CreateSub(b.CreateShl(i32(1), primitive_in_warp), i32(1)))
++                         )
++    );
++  else
++    resource_map.patch_id = b.CreateAdd(b.CreateMul(warp_id, i32(warp_primitive_count)), primitive_in_warp);
++
++  auto vertex_regs = vs->max_output_register;
++  auto input_ty = llvm::ArrayType::get(llvm::ArrayType::get(types._int4, vertex_regs), vertex_per_primitive);
++  auto input = b.CreateAlloca(input_ty);
++  resource_map.input.ptr_int4 = input;
++  resource_map.input.ptr_float4 = b.CreateBitCast(
++      input,
++      llvm::ArrayType::get(llvm::ArrayType::get(types._float4, vertex_regs), vertex_per_primitive)->getPointerTo()
++  );
++  resource_map.input_element_count = vertex_regs;
++
++  // an output of the signature that the shader never writes is still one the pixel shader may name
++  uint32_t regs = last->max_output_register;
++  for (auto &out : *outputs)
++    regs = std::max(regs, out.reg + 1);
++  auto regs_ty = llvm::ArrayType::get(types._int4, regs);
++  auto regs_float_ty = llvm::ArrayType::get(types._float4, regs);
++  auto output = b.CreateAlloca(regs_ty);
++  resource_map.output.ptr_int4 = output;
++  resource_map.output.ptr_float4 = b.CreateBitCast(output, regs_float_ty->getPointerTo());
++  resource_map.output_element_count = regs;
++  b.CreateStore(llvm::ConstantAggregateZero::get(regs_ty), output);
++
++  // The vertices of the triangles to draw, and how many vertices of its strip come before each.
++  auto emitted_ty = llvm::ArrayType::get(regs_ty, most_emitted);
++  auto emitted = b.CreateAlloca(emitted_ty);
++  auto before_ty = llvm::ArrayType::get(types._int, most_emitted);
++  auto before = b.CreateAlloca(before_ty);
++  auto emitted_count = b.CreateAlloca(types._int);
++  auto strip_count = b.CreateAlloca(types._int);
++  auto vertex_total = b.CreateAlloca(types._int);
++  auto triangle_total = b.CreateAlloca(types._int);
++  for (auto *counter : {emitted_count, strip_count, vertex_total, triangle_total})
++    b.CreateStore(i32(0), counter);
++  auto position_ty = llvm::ArrayType::get(types._float4, 3);
++  auto position = b.CreateAlloca(position_ty);
++  auto vertices_ty = llvm::ArrayType::get(types._float, kMostVertices * kVertexFloats);
++  auto vertices = b.CreateAlloca(vertices_ty);
++  auto indices_ty = llvm::ArrayType::get(types._int, kMostTriangles * 3);
++  auto indices = b.CreateAlloca(indices_ty);
++  auto touched_ty = llvm::ArrayType::get(types._float, kTouchedInputs * 4);
++  auto touched = b.CreateAlloca(touched_ty);
++
++  IOHelper io(air, function, types, resource_map);
++
++  resource_map.call_emit = [&]() {
++    auto full_bb = llvm::BasicBlock::Create(context, "emitted", function);
++    auto keep_bb = llvm::BasicBlock::Create(context, "emit", function);
++    auto count = b.CreateLoad(types._int, emitted_count);
++    b.CreateCondBr(b.CreateICmpULT(count, i32(most_emitted)), keep_bb, full_bb);
++    b.SetInsertPoint(keep_bb);
++    b.CreateStore(
++        b.CreateLoad(regs_ty, output), b.CreateGEP(emitted_ty, emitted, {i32(0), count})
++    );
++    auto in_strip = b.CreateLoad(types._int, strip_count);
++    b.CreateStore(in_strip, b.CreateGEP(before_ty, before, {i32(0), count}));
++    b.CreateStore(b.CreateAdd(count, i32(1)), emitted_count);
++    b.CreateStore(b.CreateAdd(in_strip, i32(1)), strip_count);
++    b.CreateBr(full_bb);
++    b.SetInsertPoint(full_bb);
++  };
++  resource_map.call_cut = [&]() { b.CreateStore(i32(0), strip_count); };
++
++  if (gs) {
++    setup_temp_register(shader_info, resource_map, types, module, b);
++    setup_immediate_constant_buffer(shader_info, resource_map, types, module, b);
++  }
++  b.CreateCondBr(b.CreateICmpNE(bit(valid_primitives, primitive_in_warp), i32(0)), active_bb, end_bb);
++  b.SetInsertPoint(active_bb);
++
++  auto payload_vertices = b.CreateBitCast(
++      b.CreateConstInBoundsGEP1_32(types._int, payload, 4),
++      types._int4->getPointerTo((uint32_t)air::AddressSpace::object_data)
++  );
++  auto load_vertex = [&](llvm::Value *vertex, uint32_t slot) {
++    auto first = b.CreateMul(vertex, i32(vertex_regs));
++    for (uint32_t reg = 0; reg < vertex_regs; reg++)
++      b.CreateStore(
++          b.CreateLoad(types._int4, b.CreateGEP(types._int4, payload_vertices, {b.CreateAdd(first, i32(reg))})),
++          b.CreateGEP(input_ty, input, {i32(0), i32(slot), i32(reg)})
++      );
++  };
++  if (is_strip && input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE) {
++    // {n, n + 1, n + 2}, and {n, n + 2, n + 1} for every other one of a strip
++    auto odd = bit(odd_primitives, primitive_in_warp);
++    load_vertex(primitive_in_warp, 0);
++    load_vertex(b.CreateAdd(b.CreateAdd(primitive_in_warp, i32(1)), odd), 1);
++    load_vertex(b.CreateSub(b.CreateAdd(primitive_in_warp, i32(2)), odd), 2);
++  } else if (is_strip) {
++    for (uint32_t i = 0; i < vertex_per_primitive; i++)
++      load_vertex(b.CreateAdd(primitive_in_warp, i32(i)), i);
++  } else {
++    auto first = b.CreateMul(primitive_in_warp, i32(vertex_per_primitive));
++    for (uint32_t i = 0; i < vertex_per_primitive; i++)
++      load_vertex(b.CreateAdd(first, i32(i)), i);
++  }
++
++  if (gs) {
++    {
++      // the geometry shader's own system values
++      auto unused = gs->func_signature;
++      SignatureContext sig_ctx(prologue, epilogue, unused, resource_map);
++      for (auto &p : gs->signature_handlers)
++        p(sig_ctx);
++    }
++    struct context ctx {
++      .builder = b, .air = air, .binding = *binding_map, .llvm = context, .module = module, .function = function,
++      .resource = resource_map, .types = types, .pso_sample_mask = 0xffffffff, .shader_type = gs->shader_type,
++      .metal_version = metal_version,
++    };
++    if (auto err = prologue.Run(io))
++      return err;
++    auto body = gs->dxil ? dxil::convert_basicblocks(gs->dxil_entry, ctx, shaded_bb)
++                         : convert_basicblocks(gs->entry(), ctx, shaded_bb);
++    if (auto err = body.takeError())
++      return err;
++    b.CreateBr(body.get());
++  } else {
++    for (uint32_t i = 0; i < 3; i++) {
++      for (uint32_t reg = 0; reg < regs; reg++)
++        b.CreateStore(
++            reg < vertex_regs ? b.CreateLoad(types._int4, b.CreateGEP(input_ty, input, {i32(0), i32(i), i32(reg)}))
++                              : (llvm::Value *)llvm::ConstantAggregateZero::get(types._int4),
++            b.CreateGEP(emitted_ty, emitted, {i32(0), i32(i), i32(reg)})
++        );
++      b.CreateStore(i32(i), b.CreateGEP(before_ty, before, {i32(0), i32(i)}));
++    }
++    b.CreateStore(i32(3), emitted_count);
++    b.CreateBr(shaded_bb);
++  }
++  b.SetInsertPoint(shaded_bb);
++
++  auto expand = module.getOrInsertFunction(
++      "dxmt.conservative_triangle",
++      llvm::FunctionType::get(
++          types._int,
++          {types._float4->getPointerTo(), types._float4, types._int, types._float, types._float->getPointerTo(),
++           types._int->getPointerTo(), types._float->getPointerTo()},
++          false
++      )
++  );
++  auto float_ptr = [&](llvm::Value *vertex, uint32_t i) {
++    return b.CreateGEP(
++        vertices_ty, vertices, {i32(0), b.CreateAdd(b.CreateMul(vertex, i32(kVertexFloats)), i32(i))}
++    );
++  };
++  auto load_float = [&](llvm::Value *vertex, uint32_t i) { return b.CreateLoad(types._float, float_ptr(vertex, i)); };
++  auto load_float4 = [&](llvm::Value *vertex, uint32_t first) {
++    llvm::Value *v = llvm::UndefValue::get(types._float4);
++    for (uint32_t i = 0; i < 4; i++)
++      v = b.CreateInsertElement(v, load_float(vertex, first + i), (uint64_t)i);
++    return v;
++  };
++  auto emitted_reg = [&](llvm::Value *vertex, uint32_t reg) {
++    return b.CreateLoad(types._int4, b.CreateGEP(emitted_ty, emitted, {i32(0), vertex, i32(reg)}));
++  };
++
++  auto draw_triangle = [&](llvm::Value *v0, llvm::Value *v1, llvm::Value *v2) {
++    llvm::Value *corner[3] = {v0, v1, v2};
++    // the primitive's outputs come from its leading vertex
++    for (uint32_t reg = 0; reg < regs; reg++)
++      b.CreateStore(emitted_reg(v0, reg), b.CreateGEP(regs_ty, output, {i32(0), i32(reg)}));
++
++    // SV_CullDistance: gone when one is negative (or no number) at all three
++    llvm::Value *culled = b.getFalse();
++    for (auto &scalar : last->cull_distance_scalars) {
++      if (scalar.reg >= regs)
++        continue;
++      llvm::Value *all = b.getTrue();
++      for (auto *v : corner)
++        all = b.CreateAnd(
++            all, b.CreateFCmpULT(
++                     b.CreateExtractElement(
++                         b.CreateBitCast(emitted_reg(v, scalar.reg), types._float4), (uint64_t)scalar.component
++                     ),
++                     air.getFloat(0)
++                 )
++        );
++      culled = b.CreateOr(culled, all);
++    }
++
++    for (uint32_t i = 0; i < 3; i++)
++      b.CreateStore(
++          b.CreateBitCast(emitted_reg(corner[i], position_reg), types._float4),
++          b.CreateGEP(position_ty, position, {i32(0), i32(i)})
++      );
++    llvm::Value *viewport = i32(0);
++    if (viewport_reg != ~0u) {
++      viewport = b.CreateExtractElement(emitted_reg(v0, viewport_reg), (uint64_t)__builtin_ctz(viewport_mask));
++      viewport = b.CreateSelect(b.CreateICmpULT(viewport, i32(16)), viewport, i32(0));
++    }
++    auto size = b.CreateLoad(types._float4, b.CreateGEP(types._float4, function->getArg(viewports_idx), {viewport}));
++    llvm::Value *result = b.CreateCall(
++        expand, {b.CreateConstInBoundsGEP2_32(position_ty, position, 0, 0), size, i32(mode->depth_clip ? 1 : 0),
++                 air.getFloat(farthest_sample(mode->sample_count)),
++                 b.CreateConstInBoundsGEP2_32(vertices_ty, vertices, 0, 0),
++                 b.CreateConstInBoundsGEP2_32(indices_ty, indices, 0, 0),
++                 b.CreateConstInBoundsGEP2_32(touched_ty, touched, 0, 0)}
++    );
++    result = b.CreateSelect(culled, i32(0), result);
++    auto vertex_count = b.CreateAnd(result, i32(0xffff));
++    auto triangle_count = b.CreateLShr(result, i32(16));
++    auto first_vertex = b.CreateLoad(types._int, vertex_total);
++    auto first_triangle = b.CreateLoad(types._int, triangle_total);
++
++    repeat(vertex_count, [&](llvm::Value *i) {
++      auto vertex = b.CreateAdd(first_vertex, i);
++      llvm::Value *weight[2][2] = {
++          {load_float(i, 4), load_float(i, 5)}, // perspective correct
++          {load_float(i, 6), load_float(i, 7)}, // linear in screen space
++      };
++      // a + (b - a) * weight1 + (c - a) * weight2: exact where all three are the same
++      auto interpolate = [&](Rule rule, llvm::Value *x0, llvm::Value *x1, llvm::Value *x2) -> llvm::Value * {
++        auto w = weight[rule == Rule::Perspective ? 0 : 1];
++        return b.CreateFAdd(
++            x0, b.CreateFAdd(b.CreateFMul(b.CreateFSub(x1, x0), w[0]), b.CreateFMul(b.CreateFSub(x2, x0), w[1]))
++        );
++      };
++      for (uint32_t k = 0; k < outputs->size(); k++) {
++        auto &out = (*outputs)[k];
++        if (out.kind != RasterOutput::Data || data_index[k] == ~0u)
++          continue;
++        auto scalar = air::get_llvm_type(out.type, context)->getScalarType();
++        auto rule = inputs->rules.at(out.user);
++        llvm::Value *value = emitted_reg(v0, out.reg);
++        if (rule != Rule::Vertex0 && (scalar->isFloatTy() || scalar->isHalfTy())) {
++          llvm::Value *v[3] = {value, emitted_reg(v1, out.reg), emitted_reg(v2, out.reg)};
++          for (uint32_t c = 0; c < 4; c++) {
++            if (!(out.mask & (1u << c)))
++              continue;
++            llvm::Value *x[3];
++            for (uint32_t j = 0; j < 3; j++) {
++              x[j] = b.CreateExtractElement(v[j], (uint64_t)c);
++              // a register holds a half's 16 bits
++              x[j] = scalar->isHalfTy()
++                         ? b.CreateFPExt(b.CreateBitCast(b.CreateTrunc(x[j], b.getInt16Ty()), b.getHalfTy()), types._float)
++                         : b.CreateBitCast(x[j], types._float);
++            }
++            auto at = interpolate(rule, x[0], x[1], x[2]);
++            auto bits = scalar->isHalfTy()
++                            ? b.CreateZExt(b.CreateBitCast(b.CreateFPTrunc(at, b.getHalfTy()), b.getInt16Ty()), types._int)
++                            : b.CreateBitCast(at, types._int);
++            value = b.CreateInsertElement(value, bits, (uint64_t)c);
++          }
++        }
++        b.CreateStore(value, b.CreateGEP(regs_ty, output, {i32(0), i32(out.reg)}));
++        io.PopulateMeshOutputVertexData(out.reg, out.mask, data_index[k], vertex, out.type);
++      }
++      if (multisampled) {
++        for (uint32_t k = 0; k < kTouchedInputs; k++) {
++          llvm::Value *four = llvm::ConstantAggregateZero::get(types._float4);
++          for (uint32_t c = 0; c < 4 && k * 4 + c < kTouchedFloats; c++)
++            four = b.CreateInsertElement(
++                four, b.CreateLoad(types._float, b.CreateConstInBoundsGEP2_32(touched_ty, touched, 0, k * 4 + c)),
++                (uint64_t)c
++            );
++          air.CreateSetMeshVertexData(vertex, touched_index + k, four);
++        }
++      }
++      for (auto scalar : llvm::enumerate(last->clip_distance_scalars)) {
++        if (scalar.value().reg >= regs)
++          continue;
++        llvm::Value *x[3];
++        for (uint32_t j = 0; j < 3; j++)
++          x[j] = b.CreateExtractElement(
++              b.CreateBitCast(emitted_reg(corner[j], scalar.value().reg), types._float4),
++              (uint64_t)scalar.value().component
++          );
++        // (where 1 / w is held the weights do not add up to 1, and the sign counts here)
++        air.CreateSetMeshClipDistance(
++            vertex, i32(scalar.index()),
++            b.CreateFAdd(
++                interpolate(Rule::Perspective, x[0], x[1], x[2]),
++                b.CreateFMul(x[0], b.CreateFSub(load_float(i, 8), air.getFloat(1)))
++            )
++        );
++      }
++      if (clip_distances > last->clip_distance_scalars.size())
++        air.CreateSetMeshClipDistance(vertex, i32(clip_distances - 1), load_float(i, 8));
++      air.CreateSetMeshPosition(vertex, load_float4(i, 0));
++    });
++    repeat(b.CreateMul(triangle_count, i32(3)), [&](llvm::Value *i) {
++      air.CreateSetMeshIndex(
++          b.CreateAdd(b.CreateMul(first_triangle, i32(3)), i),
++          b.CreateAdd(first_vertex, b.CreateLoad(types._int, b.CreateGEP(indices_ty, indices, {i32(0), i})))
++      );
++    });
++    repeat(triangle_count, [&](llvm::Value *i) {
++      auto triangle = b.CreateAdd(first_triangle, i);
++      for (auto &out : *outputs) {
++        if (out.kind == RasterOutput::RenderTargetArrayIndex)
++          io.PopulateMeshOutputRenderTargetArrayIndex(out.reg, out.mask, triangle);
++        if (out.kind == RasterOutput::ViewportArrayIndex)
++          io.PopulateMeshOutputViewportArrayIndex(out.reg, out.mask, triangle);
++        if (out.kind == RasterOutput::PrimitiveID)
++          io.PopulateMeshOutputPrimitiveID(out.reg, out.mask, triangle);
++      }
++      if (number_triangles)
++        air.CreateSetMeshPrimitiveID(triangle, resource_map.patch_id);
++    });
++    b.CreateStore(b.CreateAdd(first_vertex, vertex_count), vertex_total);
++    b.CreateStore(b.CreateAdd(first_triangle, triangle_count), triangle_total);
++  };
++
++  if (!gs) {
++    draw_triangle(i32(0), i32(1), i32(2));
++  } else {
++    repeat(b.CreateLoad(types._int, emitted_count), [&](llvm::Value *i) {
++      auto draw_bb = llvm::BasicBlock::Create(context, "triangle", function);
++      auto next_bb = llvm::BasicBlock::Create(context, "next", function);
++      auto in_strip = b.CreateLoad(types._int, b.CreateGEP(before_ty, before, {i32(0), i}));
++      b.CreateCondBr(b.CreateICmpUGE(in_strip, i32(2)), draw_bb, next_bb);
++      b.SetInsertPoint(draw_bb);
++      auto odd = b.CreateAnd(in_strip, i32(1));
++      auto first = b.CreateSub(i, i32(2));
++      draw_triangle(first, b.CreateAdd(b.CreateAdd(first, i32(1)), odd), b.CreateSub(i, odd));
++      b.CreateBr(next_bb);
++      b.SetInsertPoint(next_bb);
++    });
++  }
++  b.CreateBr(end_bb);
++
++  b.SetInsertPoint(end_bb);
++  air.CreateSetMeshPrimitiveCount(b.CreateLoad(types._int, triangle_total));
++  b.CreateRetVoid();
++  module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
++// A pixel that only the enlargement for the outer samples reached is not drawn.
++void
++discard_untouched_pixel(
++    llvm::air::AIRBuilder &air, llvm::IRBuilder<> &b, llvm::Function *function, const TouchedInputs &inputs
++) {
++  auto touched = [&](uint32_t i) {
++    return b.CreateExtractElement(function->getArg(inputs.data[i / 4]), (uint64_t)(i % 4));
++  };
++  auto position = function->getArg(inputs.position);
++  auto x = b.CreateExtractElement(position, (uint64_t)0), y = b.CreateExtractElement(position, (uint64_t)1);
++  llvm::Value *outside = b.getFalse();
++  for (uint32_t i = 0; i < 6; i++) {
++    auto distance = b.CreateFAdd(
++        b.CreateFAdd(b.CreateFMul(touched(i * 3), x), b.CreateFMul(touched(i * 3 + 1), y)), touched(i * 3 + 2)
++    );
++    outside = b.CreateOr(outside, b.CreateFCmpOLT(distance, air.getFloat(0)));
++  }
++  outside = b.CreateOr(outside, b.CreateOr(b.CreateFCmpOLT(x, touched(18)), b.CreateFCmpOLT(y, touched(19))));
++  outside = b.CreateOr(outside, b.CreateOr(b.CreateFCmpOGT(x, touched(20)), b.CreateFCmpOGT(y, touched(21))));
++  auto discard_bb = llvm::BasicBlock::Create(function->getContext(), "untouched", function);
++  auto touched_bb = llvm::BasicBlock::Create(function->getContext(), "touched", function);
++  b.CreateCondBr(outside, discard_bb, touched_bb);
++  b.SetInsertPoint(discard_bb);
++  air.CreateDiscard();
++  b.CreateBr(touched_bb);
++  b.SetInsertPoint(touched_bb);
++}
++
++uint32_t
++define_touched_inputs(
++    air::FunctionSignatureBuilder &func_signature, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, TouchedInputs &inputs
++) {
++  SM50_SHADER_CONSERVATIVE_RASTER_DATA *mode = nullptr;
++  if (!args_get_data<SM50_SHADER_CONSERVATIVE_RASTER, SM50_SHADER_CONSERVATIVE_RASTER_DATA>(pArgs, &mode) ||
++      mode->sample_count <= 1)
++    return 0;
++  for (uint32_t i = 0; i < kTouchedInputs; i++)
++    inputs.data[i] = func_signature.DefineInput(air::InputFragmentStageIn{
++        .user = touched_user(i), .type = air::msl_float4, .interpolation = air::Interpolation::flat, .pull_mode = false
++    });
++  inputs.position =
++      func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
++  return mode->sample_count;
++}
++
++// A fragment function that does nothing else, for a multisampled pipeline without a pixel shader.
++llvm::Error
++convert_conservative_fragment(
++    const char *name, llvm::LLVMContext &context, llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  air::FunctionSignatureBuilder func_signature;
++  TouchedInputs touched;
++  if (!define_touched_inputs(func_signature, pArgs, touched))
++    return unsupported("a fragment function without multisampling");
++  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
++  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common))
++    metal_version = sm50_common->metal_version;
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", function));
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air({}, b, nulldbg);
++  setup_metal_version(module, metal_version);
++  discard_untouched_pixel(air, b, function, touched);
++  b.CreateRetVoid();
++  module.getOrInsertNamedMetadata("air.fragment")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
++} // namespace dxmt::dxbc

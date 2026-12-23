@@ -4,9 +4,9 @@
 
 use super::NetEngine;
 use super::dns_tcp::DnsTcpFilter;
-use super::kqueue::{TAG_TCP_CONN, make_tag};
 use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
 use super::sockets::{TcpTarget, configure_tcp_stream_fd, open_tcp_client};
+use super::tags::{TAG_TCP_CONN, make_tag};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
 use crate::shm::verify_peer_uid;
 use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
@@ -244,9 +244,10 @@ impl NetEngine {
         // SAFETY: `geteuid` has no preconditions and never fails.
         let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(|| unsafe { libc::geteuid() });
 
-        let (host_fd, connecting) = match open_tcp_client(target) {
+        let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface()) {
             Ok(pair) => pair,
-            Err(_) => {
+            Err(err) => {
+                self.note_if_cut(&err);
                 // Immediate connect error (ECONNREFUSED / ENOENT): feed SYN with no listener
                 // so smoltcp replies immediately with TCP RST!
                 self.enqueue_tcp_ingress(frame);
@@ -360,7 +361,7 @@ impl NetEngine {
             let total_buf = buf_sz * 2;
             self.tcp_buf_bytes = self.tcp_buf_bytes.saturating_add(total_buf);
             // Arm EVFILT_READ only once the guest completes the handshake (`can_send()`),
-            // preventing any kqueue spin while waiting in SynSent.
+            // preventing any polling loop while waiting in SynSent.
             self.tcp_tuples.insert(tuple, id);
             self.tcp_conns.insert(
                 id,
@@ -385,7 +386,7 @@ impl NetEngine {
         }
     }
 
-    pub(super) fn handle_tcp_host_event(&mut self, id: usize, filter: i16, _flags: u16) {
+    pub(super) fn handle_tcp_host_event(&mut self, id: usize, writable: bool) {
         let Some(conn) = self.tcp_conns.get_mut(&id) else {
             return;
         };
@@ -393,7 +394,7 @@ impl NetEngine {
             return;
         };
 
-        if conn.connecting && filter == libc::EVFILT_WRITE {
+        if conn.connecting && writable {
             let mut so_err: libc::c_int = 0;
             let mut len = size_of::<libc::c_int>() as libc::socklen_t;
             // SAFETY: `so_err` is valid mutable `c_int` of length `len`.
@@ -434,7 +435,7 @@ impl NetEngine {
         self.mark_tcp_ready(id);
     }
 
-    /// O(ready) TCP pump draining only connections activated by `kevent` readiness or guest TX.
+    /// O(ready) TCP pump draining only connections activated by socket readiness or guest TX.
     pub(super) fn pump_ready_tcp_conns(&mut self) -> bool {
         if self.ready_tcp_ids.is_empty() {
             return false;
@@ -490,7 +491,7 @@ impl NetEngine {
                     return (0, ());
                 }
                 // SAFETY: `fd` is a valid non-blocking stream socket with SO_NOSIGPIPE; `buf` is readable.
-                let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), 0) };
+                let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), crate::shm::SEND_FLAGS) };
                 if n > 0 {
                     wrote = n as usize;
                     (wrote, ())
@@ -717,7 +718,7 @@ mod tests {
     use super::*;
     use crate::net::nat::NetStats;
     use crate::net::ring::{NetRingSet, init_net_ring};
-    use crate::shm::{PipePair, ShmRegion};
+    use crate::shm::{Doorbell, PipePair, ShmRegion};
     use crate::{HostCallbacks, NetConfig};
     use guesthouse_kosm_bus_proto::{
         KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_PAGE_SIZE,
@@ -760,10 +761,10 @@ mod tests {
             KOSM_BUS_MSIX_NET_RX_BASE,
             false,
         );
-        let mut db_arr: [Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
+        let mut db_arr: [Option<Doorbell>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
             [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
-        db_arr[0] = Some(PipePair::new().unwrap());
-        db_arr[4] = Some(PipePair::new().unwrap());
+        db_arr[0] = Some(Doorbell::new().unwrap());
+        db_arr[4] = Some(Doorbell::new().unwrap());
         let rings = NetRingSet::new(Arc::clone(&shm), Arc::new(HostCallbacks::default()), 1, arena_size);
         let mut engine = NetEngine::prepare(
             &cfg,
@@ -817,7 +818,7 @@ mod tests {
             },
         );
 
-        engine.handle_tcp_host_event(id, libc::EVFILT_WRITE, 0);
+        engine.handle_tcp_host_event(id, true);
 
         assert!(engine.tcp_conns.is_empty(), "mismatched guestfwd connection must be removed");
         assert!(engine.tcp_tuples.is_empty());

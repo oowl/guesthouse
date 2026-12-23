@@ -1,219 +1,228 @@
-//! Where the pipes are: a key of the registry that is gone at the next restart, which only SYSTEM and
-//! administrators may change and everyone may read, with the session pipe's name, and in it a key
-//! only SYSTEM and administrators may read, with the control pipe's. And the Run value, which names
-//! the helper Windows starts at sign-in.
+//! Where the pipes' names are told: two keys of the registry that only SYSTEM and administrators can
+//! write, so a name found there is the service's. The names are random and new each time, so no
+//! program can have one of them first. The keys are volatile, and gone after a restart of Windows.
 
-use super::wide;
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, LocalFree};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use super::super::pipe_name;
+use super::sys::{Rules, narrow, wide};
+use std::io::{Error, Result};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE,
-    REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
-    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_CREATED_NEW_KEY,
+    REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
 };
 
-const PARENT: &str = r"SOFTWARE\Guesthouse";
-const NAME: &str = "Session";
-const AGENT_NAME: &str = "Agent";
-const CONTROL_VALUE: &str = "Control";
-/// SYSTEM and administrators may do anything with the key and those in it, and users may read them.
-/// Nothing from above.
-const SESSION_KEY_SECURITY: &str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)";
-/// The control pipe's key: SYSTEM's and administrators' alone.
-const AGENT_KEY_SECURITY: &str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
-const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "GuesthouseSession";
+const GUESTHOUSE: &str = r"SOFTWARE\Guesthouse";
+const SESSION: &str = r"SOFTWARE\Guesthouse\Session";
+const AGENT: &str = r"SOFTWARE\Guesthouse\Session\Agent";
+const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+/// Users may read the session pipe's name, for their helpers, and not the control pipe's.
+const SESSION_KEY_RULES: &str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)";
+const AGENT_KEY_RULES: &str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
 
-/// An open key, closed when it goes.
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    // RtlGenRandom, by the name it has in the library.
+    #[link_name = "SystemFunction036"]
+    fn rtl_gen_random(buffer: *mut u8, length: u32) -> u8;
+}
+
+/// The bare names of the two pipes.
+pub struct Names {
+    pub session: String,
+    pub control: String,
+}
+
+impl Names {
+    /// New ones, or none at all when Windows gives no random bytes.
+    pub fn new() -> Result<Self> {
+        Ok(Self { session: pipe_name(random()?), control: pipe_name(random()?) })
+    }
+
+    /// Tells the names, once both pipes are there. Whatever was told before goes first.
+    pub fn tell(&self) -> Result<()> {
+        take_away()?;
+        let told = self.write();
+        if told.is_err() {
+            let _ = take_away();
+        }
+        told
+    }
+
+    /// Each key is made with its rules on it, so there is no moment when a user can read the control
+    /// pipe's name. The session pipe's comes last, as that is what helpers look for.
+    fn write(&self) -> Result<()> {
+        Key::make(GUESTHOUSE, None)?;
+        let session = Key::make(SESSION, Some(SESSION_KEY_RULES))?;
+        Key::make(AGENT, Some(AGENT_KEY_RULES))?.set("Control", &self.control)?;
+        session.set("Pipe", &self.session)
+    }
+
+    /// Takes the names away, unless another service has told its own since.
+    pub fn withdraw(&self) {
+        if text_value(HKEY_LOCAL_MACHINE, SESSION, "Pipe").is_none_or(|told| told == self.session) {
+            let _ = take_away();
+        }
+    }
+}
+
+/// The bare name of the control pipe, or nothing while no service has told one.
+pub fn control_pipe() -> Option<String> {
+    text_value(HKEY_LOCAL_MACHINE, AGENT, "Control")
+}
+
+/// What Windows starts at each sign-in as the session's helper.
+pub fn helper_value() -> Option<String> {
+    text_value(HKEY_LOCAL_MACHINE, RUN, "GuesthouseSession")
+}
+
+fn random() -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    // SAFETY: the call fills the buffer of the length given.
+    let is_filled = unsafe { rtl_gen_random(bytes.as_mut_ptr(), 16) } != 0;
+    if is_filled { Ok(bytes) } else { Err(Error::other("Windows gave no random bytes")) }
+}
+
+fn take_away() -> Result<()> {
+    let path = wide(SESSION);
+    // SAFETY: the path ends with a nul.
+    match unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, path.as_ptr()) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        error => checked(error),
+    }
+}
+
+fn checked(error: WIN32_ERROR) -> Result<()> {
+    if error == ERROR_SUCCESS { Ok(()) } else { Err(Error::from_raw_os_error(error as i32)) }
+}
+
 struct Key(HKEY);
+
+impl Key {
+    /// Makes a key in the machine's part of the registry. One with rules is volatile, and has to be
+    /// new: one that is there already may have other rules. Without rules it may be there.
+    fn make(path: &str, rules: Option<&str>) -> Result<Self> {
+        let rules = rules.map(Rules::new).transpose()?;
+        let options = if rules.is_some() { REG_OPTION_VOLATILE } else { REG_OPTION_NON_VOLATILE };
+        let (key, is_new) =
+            Self::open(HKEY_LOCAL_MACHINE, path, rules.as_ref(), options, KEY_CREATE_SUB_KEY)?;
+        if rules.is_some() && !is_new {
+            return Err(Error::other("another program made the registry's key first"));
+        }
+        Ok(key)
+    }
+
+    fn open(
+        root: HKEY,
+        path: &str,
+        rules: Option<&Rules>,
+        options: REG_OPEN_CREATE_OPTIONS,
+        more_access: REG_SAM_FLAGS,
+    ) -> Result<(Self, bool)> {
+        let path = wide(path);
+        let attributes = rules.map(Rules::attributes);
+        let mut key: HKEY = std::ptr::null_mut();
+        let mut disposition = 0;
+        // SAFETY: the path ends with a nul, and the rules live until after the call, which writes the
+        // key and whether it is new.
+        checked(unsafe {
+            RegCreateKeyExW(
+                root,
+                path.as_ptr(),
+                0,
+                std::ptr::null(),
+                options,
+                KEY_SET_VALUE | more_access,
+                attributes.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                &mut key,
+                &mut disposition,
+            )
+        })?;
+        Ok((Self(key), disposition == REG_CREATED_NEW_KEY))
+    }
+
+    fn set(&self, name: &str, text: &str) -> Result<()> {
+        self.set_units(name, &wide(text), REG_SZ)
+    }
+
+    fn set_units(&self, name: &str, units: &[u16], kind: u32) -> Result<()> {
+        let name = wide(name);
+        // SAFETY: the name ends with a nul, and the size is that of the units.
+        checked(unsafe {
+            RegSetValueExW(self.0, name.as_ptr(), 0, kind, units.as_ptr().cast(), size_of_val(units) as u32)
+        })
+    }
+}
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: opened by this module and closed only here.
+        // SAFETY: the key was opened by this and is closed once.
         unsafe { RegCloseKey(self.0) };
     }
 }
 
-fn failed(what: &str, error: u32) -> String {
-    format!("{what}: {}", std::io::Error::from_raw_os_error(error as i32))
-}
-
-/// Makes a key, or opens the one there, with these rules for a new one.
-fn create(
-    parent: HKEY,
-    name: &str,
-    options: REG_OPEN_CREATE_OPTIONS,
-    sddl: Option<&str>,
-) -> Result<Key, String> {
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    if let Some(sddl) = sddl {
-        let rules = wide(sddl);
-        // SAFETY: the text ends with a nul; the descriptor is written by the call and freed below.
-        let made = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                rules.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            )
-        };
-        if made == 0 {
-            return Err(failed(name, std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32));
-        }
-    }
-    let security = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let text = wide(name);
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: the name ends with a nul, the rules live until after the call, and the key is written
-    // by it.
-    let error = unsafe {
-        let error = RegCreateKeyExW(
-            parent,
-            text.as_ptr(),
-            0,
-            std::ptr::null(),
-            options,
-            KEY_READ | KEY_WRITE,
-            if descriptor.is_null() { std::ptr::null() } else { &security },
-            &mut key,
-            std::ptr::null_mut(),
-        );
-        if !descriptor.is_null() {
-            LocalFree(descriptor);
-        }
-        error
-    };
-    if error != ERROR_SUCCESS {
-        return Err(failed(name, error));
-    }
-    Ok(Key(key))
-}
-
-/// Deletes a key and all in it; one that isn't there is fine.
-fn delete_tree(parent: &Key, name: &str) -> Result<(), String> {
-    let text = wide(name);
-    // SAFETY: the name ends with a nul.
-    match unsafe { RegDeleteTreeW(parent.0, text.as_ptr()) } {
-        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
-        error => Err(failed(name, error)),
-    }
-}
-
-fn set_text(key: &Key, name: &str, value: &str) -> Result<(), String> {
-    let text = wide(name);
-    let data = wide(value);
-    // SAFETY: the name ends with a nul; the data is the value's characters and its nul, in bytes.
-    let error = unsafe {
-        RegSetValueExW(key.0, text.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32)
-    };
-    if error != ERROR_SUCCESS {
-        return Err(failed(name, error));
-    }
-    Ok(())
-}
-
-/// Tells where the pipes are, in place of whatever was told before.
-pub fn publish(session: &str, control: &str) -> Result<(), String> {
-    let parent = create(HKEY_LOCAL_MACHINE, PARENT, REG_OPTION_NON_VOLATILE, None)?;
-    delete_tree(&parent, NAME)?;
-    let key = create(parent.0, NAME, REG_OPTION_VOLATILE, Some(SESSION_KEY_SECURITY))?;
-    set_text(&key, "Pipe", session)?;
-    // The control pipe's name only for those who may use it: nothing a user runs has any business
-    // with it. A service from before, in the same boot, put it here.
-    let control_name = wide(CONTROL_VALUE);
-    // SAFETY: the name ends with a nul.
-    unsafe { RegDeleteValueW(key.0, control_name.as_ptr()) };
-    let agent = create(key.0, AGENT_NAME, REG_OPTION_VOLATILE, Some(AGENT_KEY_SECURITY))?;
-    set_text(&agent, CONTROL_VALUE, control)
-}
-
-/// Says the pipes are gone, as well as it can.
-pub fn withdraw() {
-    let text = wide(PARENT);
-    let mut parent: HKEY = std::ptr::null_mut();
-    // SAFETY: the name ends with a nul, and the key is written by the call.
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, text.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut parent) }
-        == ERROR_SUCCESS
-    {
-        let parent = Key(parent);
-        let _ = delete_tree(&parent, NAME);
-    }
-}
-
-/// The Run value that starts the helper at sign-in, with what it names in it, if it is text.
-pub fn run_value() -> Option<String> {
-    text_value(RUN_KEY, RUN_VALUE)
-}
-
-/// The control pipe's name, as [`publish`] told it, for one who may read it.
-pub fn control_pipe() -> Option<String> {
-    text_value(&format!(r"{PARENT}\{NAME}\{AGENT_NAME}"), CONTROL_VALUE)
-}
-
-fn text_value(key: &str, value: &str) -> Option<String> {
-    let key = wide(key);
-    let value = wide(value);
-    let mut buffer: Vec<u16> = vec![0; 260];
+/// A text value up to its nul, with the variables in it filled in; nothing for one that is missing or
+/// isn't text.
+fn text_value(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let (path, name) = (wide(path), wide(name));
+    let mut text = vec![0u16; 1024];
+    // A longer one says how long it is; it may have changed again by the next read.
     for _ in 0..4 {
-        let mut size = (buffer.len() * 2) as u32;
-        // SAFETY: the names end with a nul, and the buffer holds `size` bytes.
+        let mut size = size_of_val(&text[..]) as u32;
+        // SAFETY: both names end with a nul, and the call writes no more than the size it is given.
         let error = unsafe {
             RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                value.as_ptr(),
-                // Takes text with variables in it too, and fills them in. Asking for that type by name
-                // as well is refused, but for a caller that wants them left alone.
+                root,
+                path.as_ptr(),
+                name.as_ptr(),
                 RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
-                buffer.as_mut_ptr().cast(),
+                text.as_mut_ptr().cast(),
                 &mut size,
             )
         };
-        if error == ERROR_MORE_DATA {
-            buffer.resize((size as usize).div_ceil(2) + 1, 0);
-            continue;
+        match error {
+            ERROR_SUCCESS => return Some(narrow(&text[..(size as usize / 2).min(text.len())])),
+            ERROR_MORE_DATA => text = vec![0; (size as usize).div_ceil(2) + 256],
+            _ => return None,
         }
-        if error != ERROR_SUCCESS {
-            return None;
-        }
-        return Some(until_nul(&buffer[..(size as usize / 2).min(buffer.len())]));
     }
     None
-}
-
-/// The text before the first nul. Windows gives the size the text had before its variables were filled
-/// in, so where that made it shorter, the end of the old text comes after the nul.
-fn until_nul(text: &[u16]) -> String {
-    let end = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
-    String::from_utf16_lossy(&text[..end])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_EXPAND_SZ};
 
-    /// Windows has `windir` as `%SystemRoot%`, filled in where it is read, as a Run value may be.
     #[test]
-    fn text_is_read_with_its_variables_filled_in() {
-        let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-        let windows = text_value(key, "windir").unwrap();
-        assert!(!windows.contains(['%', '\0']) && windows.contains('\\'), "{windows}");
-        assert_eq!(text_value(key, "guesthouse-no-such-value"), None);
+    fn a_text_value_is_read_up_to_its_nul_with_its_variables() {
+        let path = format!(r"Software\GuesthouseTest-{}", std::process::id());
+        let (key, _) = Key::open(HKEY_CURRENT_USER, &path, None, REG_OPTION_VOLATILE, 0).unwrap();
+        key.set("plain", r"C:\Zoë").unwrap();
+        key.set_units("filled in", &wide(r"%SystemRoot%\x"), REG_EXPAND_SZ).unwrap();
+        key.set_units("past its nul", &wide("one\0two"), REG_SZ).unwrap();
+        key.set("long", &"x".repeat(5000)).unwrap();
+        key.set_units("a number", &[7, 0], REG_DWORD).unwrap();
+        let read = |name| text_value(HKEY_CURRENT_USER, &path, name);
+        let values = ["plain", "filled in", "past its nul", "long", "a number", "missing"].map(read);
+        let root = std::env::var("SystemRoot").unwrap();
+        drop(key);
+        let path = wide(&path);
+        // SAFETY: the path ends with a nul; the key is this test's own.
+        assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) }, ERROR_SUCCESS);
+        let filled_in = format!(r"{root}\x");
+        let long = "x".repeat(5000);
+        assert_eq!(
+            values.each_ref().map(Option::as_deref),
+            [Some(r"C:\Zoë"), Some(filled_in.as_str()), Some("one"), Some(long.as_str()), None, None]
+        );
     }
 
     #[test]
-    fn what_is_left_behind_the_end_of_a_text_is_not_read() {
-        let units: Vec<u16> = "C:\\Windows\0%\0".encode_utf16().collect();
-        assert_eq!(until_nul(&units), "C:\\Windows");
-        assert_eq!(until_nul(&units[..4]), "C:\\W");
-        assert_eq!(until_nul(&[]), "");
+    fn the_names_are_new_each_time() {
+        let (one, other) = (Names::new().unwrap(), Names::new().unwrap());
+        assert_ne!(one.session, one.control);
+        assert_ne!(one.session, other.session);
     }
 }

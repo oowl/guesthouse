@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! On-demand `kqueue`-driven audio manager thread (`kosm-audio-mgr`).
+//! On-demand audio manager thread (`kosm-audio-mgr`).
 
+#[cfg(target_os = "macos")]
 use super::coreaudio::CoreAudioOutput;
 use super::mic::MicIngest;
 use super::render::{
@@ -8,19 +9,18 @@ use super::render::{
     playback_ring_unread_bytes, produce_capture_frames, render_playback_frames,
 };
 use crate::HostCallbacks;
-use crate::shm::{PipePair, set_cloexec};
+use crate::os_poll::Poller;
+use crate::shm::{Doorbell, PipePair};
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_NUM_QUEUES, KOSM_AUDIO_PLAYBACK_RING_OFF,
     KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_IRQ_ALWAYS,
 };
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) const SILENCE_TIMEOUT_NS: u64 = 500_000_000; // 500 ms
+#[cfg(target_os = "macos")]
 const COREAUDIO_IDLE_POLL: Duration = Duration::from_millis(100);
 const SW_PACE_MIN_MS: u64 = 2;
 const SW_PACE_MAX_MS: u64 = 8;
@@ -35,95 +35,14 @@ pub(super) const TAG_PB_IRQ: usize = 5;
 pub(super) const TAG_MIC_LISTENER: usize = 6;
 pub(super) const TAG_MIC_CLIENT: usize = 7;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum BackendPreference {
+    #[cfg(target_os = "macos")]
+    #[default]
     CoreAudioWithFallback,
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
+    #[cfg_attr(target_os = "linux", default)]
     SoftwareSinkOnly,
-}
-
-pub(super) struct AudioKqueue {
-    fd: OwnedFd,
-}
-
-impl AudioKqueue {
-    pub(super) fn new() -> io::Result<Self> {
-        // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
-        let raw = unsafe { libc::kqueue() };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` was just returned by `kqueue`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_cloexec(fd.as_raw_fd())?;
-        Ok(Self { fd })
-    }
-
-    fn apply_change(&self, fd: RawFd, filter: i16, flags: u16, tag: usize) -> io::Result<()> {
-        let kev = libc::kevent {
-            ident: fd as libc::uintptr_t,
-            filter,
-            flags,
-            fflags: 0,
-            data: 0,
-            udata: tag as *mut libc::c_void,
-        };
-        // SAFETY: `kev` points to one initialized `kevent` struct.
-        let rc = unsafe { libc::kevent(self.fd.as_raw_fd(), &kev, 1, ptr::null_mut(), 0, ptr::null()) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub(super) fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub(super) fn delete_read(&self, fd: RawFd) {
-        let _ = self.apply_change(fd, libc::EVFILT_READ, libc::EV_DELETE, 0);
-    }
-
-    pub(super) fn add_write(&self, fd: RawFd, tag: usize) -> io::Result<()> {
-        self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_ADD | libc::EV_ENABLE, tag)
-    }
-
-    pub(super) fn delete_write(&self, fd: RawFd) {
-        let _ = self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
-    }
-
-    /// Waits for events. When `timeout` is `None`, blocks indefinitely (0 wakeups/s).
-    pub(super) fn wait(&self, events: &mut [libc::kevent], timeout: Option<Duration>) -> io::Result<usize> {
-        let ts = timeout.map(|d| libc::timespec {
-            tv_sec: d.as_secs() as libc::time_t,
-            tv_nsec: d.subsec_nanos() as libc::c_long,
-        });
-        let ts_ptr = match ts.as_ref() {
-            Some(t) => t as *const libc::timespec,
-            None => ptr::null(),
-        };
-        loop {
-            // SAFETY: `events` is a valid mutable slice and `ts_ptr` is either null or valid.
-            let n = unsafe {
-                libc::kevent(
-                    self.fd.as_raw_fd(),
-                    ptr::null(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    ts_ptr,
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
-    }
 }
 
 pub(super) struct ControlSync {
@@ -188,6 +107,7 @@ impl ControlSync {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlaybackRunMode {
     Stopped,
+    #[cfg(target_os = "macos")]
     CoreAudio,
     SoftwareSink,
 }
@@ -199,6 +119,7 @@ pub(super) struct ManagerRuntime {
     pub(super) enable_capture: bool,
     pub(super) backend_pref: BackendPreference,
     pub(super) silence_timeout_ns: u64,
+    #[cfg(target_os = "macos")]
     coreaudio: Option<CoreAudioOutput>,
     playback_mode: PlaybackRunMode,
     sw_pb_pace: PacingClock,
@@ -227,6 +148,7 @@ impl ManagerRuntime {
             enable_capture,
             backend_pref,
             silence_timeout_ns,
+            #[cfg(target_os = "macos")]
             coreaudio: None,
             playback_mode: PlaybackRunMode::Stopped,
             sw_pb_pace: PacingClock::new(now_ns),
@@ -246,18 +168,17 @@ impl ManagerRuntime {
         let now_ns = self.render_state.now_ns();
         self.render_state.last_audio_ns.store(now_ns, Ordering::Release);
 
-        let started_hw = if self.backend_pref == BackendPreference::CoreAudioWithFallback {
-            self.try_start_coreaudio()
-        } else {
-            false
+        let backend = self.backend_pref;
+        self.playback_mode = match backend {
+            #[cfg(target_os = "macos")]
+            BackendPreference::CoreAudioWithFallback if self.try_start_coreaudio() => {
+                PlaybackRunMode::CoreAudio
+            }
+            _ => {
+                self.sw_pb_pace.reset(now_ns);
+                PlaybackRunMode::SoftwareSink
+            }
         };
-
-        if started_hw {
-            self.playback_mode = PlaybackRunMode::CoreAudio;
-        } else {
-            self.sw_pb_pace.reset(now_ns);
-            self.playback_mode = PlaybackRunMode::SoftwareSink;
-        }
 
         let hdr = self.shm.audio_header();
         let pb_ring = self.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
@@ -265,6 +186,7 @@ impl ManagerRuntime {
         hdr.host_playback_running.store(1, Ordering::Release);
     }
 
+    #[cfg(target_os = "macos")]
     fn try_start_coreaudio(&mut self) -> bool {
         if let Some(ref mut au) = self.coreaudio {
             if au.start().is_ok() {
@@ -296,6 +218,7 @@ impl ManagerRuntime {
         if self.playback_mode == PlaybackRunMode::Stopped {
             return;
         }
+        #[cfg(target_os = "macos")]
         if let Some(ref mut au) = self.coreaudio {
             au.stop();
         }
@@ -503,18 +426,21 @@ impl ManagerRuntime {
                 (u64::from(period_frames) * 1000 / u64::from(rate)).clamp(SW_PACE_MIN_MS, SW_PACE_MAX_MS);
             return Some(Duration::from_millis(period_ms));
         }
+        #[cfg(target_os = "macos")]
         if self.playback_mode == PlaybackRunMode::CoreAudio {
             return Some(COREAUDIO_IDLE_POLL);
         }
-        // Completely idle: block in kevent(timeout = NULL) -> 0.0 wakeups/s.
+        // An idle manager needs no timer.
         None
     }
 
     pub(super) fn shutdown(&mut self) {
         self.stop_playback();
         self.stop_capture();
-        // Explicitly dispose the AudioUnit BEFORE `render_state` can be dropped.
-        self.coreaudio = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.coreaudio = None;
+        }
     }
 }
 
@@ -524,7 +450,7 @@ impl Drop for ManagerRuntime {
     }
 }
 
-pub(super) fn handle_mic_listener_event(kq: &AudioKqueue, mic: &mut MicIngest) {
+pub(super) fn handle_mic_listener_event(kq: &Poller, mic: &mut MicIngest) {
     if let Some(client_fd) = mic.on_listener_readable() {
         if kq.add_read(client_fd, TAG_MIC_CLIENT).is_err() {
             mic.disconnect_client();
@@ -542,16 +468,15 @@ pub(super) fn handle_mic_client_event(ev_ident: libc::uintptr_t, mic: &mut MicIn
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn audio_manager_loop(
-    kq: AudioKqueue,
-    doorbells: Arc<[PipePair; KOSM_AUDIO_NUM_QUEUES as usize]>,
+    kq: Poller,
+    doorbells: Arc<[Doorbell; KOSM_AUDIO_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     ctrl_pipe: Arc<PipePair>,
     ctrl_sync: Arc<ControlSync>,
     mut mic_ingest: Option<MicIngest>,
     mut rt: ManagerRuntime,
 ) {
-    // SAFETY: `libc::kevent` is a plain C struct safe to zero-initialize.
-    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 16];
+    let mut events = [crate::os_poll::Event::default(); 16];
 
     loop {
         let timeout = rt.next_timeout();
@@ -566,7 +491,7 @@ pub(super) fn audio_manager_loop(
         let mut saw_pb_irq = false;
 
         for ev in &events[..n] {
-            match ev.udata as usize {
+            match ev.tag {
                 TAG_STOP => {
                     stop_pipe.drain();
                     should_stop = true;

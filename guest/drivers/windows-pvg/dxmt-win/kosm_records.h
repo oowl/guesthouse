@@ -140,6 +140,8 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_blend) == 8, "blend");
 #define KOSM_PL_LOGIC_ENABLE (1u << 4)
 #define KOSM_PL_LOGIC_SHIFT  5u
 #define KOSM_PL_LOGIC_MASK   (15u << KOSM_PL_LOGIC_SHIFT)
+/* KOSM_FEATURE_MULTI_DRAW, render pipelines only: S_MULTI_DRAW may use it. */
+#define KOSM_PL_MULTI_DRAW   (1u << 9)
 
 /* KOSM_OP_CREATE_RENDER_PIPELINE: the whole render pipeline descriptor. The
  * helper builds it asynchronously; the id is usable at once. */
@@ -791,6 +793,44 @@ struct kosm_s_mesh_range {
    struct kosm_u64 count;
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_mesh_range) == 12, "s mesh range");
+
+/* KOSM_OP_S_MULTI_PREPARE (0x8e, KOSM_FEATURE_MULTI_DRAW), in a compute
+ * encoder, arg = slot, below KOSM_MULTI_SLOTS. The GPU reads the arguments of
+ * max_count draws of one kind and builds them for one S_MULTI_DRAW with that
+ * slot, in a later render encoder of the same commit. Command i's arguments
+ * are at args + i * stride, laid out as for S_DRAW_INDIRECT or
+ * S_DRAW_INDEXED_INDIRECT. With a count address only the first
+ * *count - first commands draw, at most max_count; first is what came before
+ * args in the application's list when it was cut into several records. An
+ * indexed draw reads no index past index_length. The encoder's pipeline is
+ * unset after.
+ * The arguments and the count are read in the encoder's dispatch stage: the
+ * guest orders the record behind what writes them, as it would a dispatch.
+ * A slot prepared again before its draw has only the new draws. */
+#define KOSM_MULTI_SLOTS       1024u
+#define KOSM_MULTI_COUNT_MOST  (1u << 18) /* max_count of one record */
+#define KOSM_MULTI_COMMIT_MOST (1u << 20) /* max_count summed over a commit's
+                                             slots waiting for their draw */
+#define KOSM_MULTI_STRIDE_MOST 4096u
+/* flags: KOSM_DRAW_ARG(primitive, index type, 0) and */
+#define KOSM_MULTI_INDEXED     (1u << 4)
+struct kosm_s_multi_prepare {
+   uint32_t hdr;
+   uint32_t flags;
+   struct kosm_u64 args;
+   struct kosm_u64 count;         /* 0: max_count commands */
+   uint32_t stride;               /* bytes, a multiple of 4 */
+   uint32_t max_count;
+   uint32_t first;                /* 0 without a count address */
+   uint32_t pad;
+   struct kosm_u64 index_address; /* 0 without KOSM_MULTI_INDEXED, as the length */
+   struct kosm_u64 index_length;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_multi_prepare) == 56, "s multi prepare");
+
+/* KOSM_OP_S_MULTI_DRAW (0x8f), header alone, arg = slot: the prepared draws in
+ * order, with the encoder's pipeline (KOSM_PL_MULTI_DRAW), tables and state.
+ * The slot is empty afterwards. */
 
 /* KOSM_OP_VDEC_IMPORT (0x97): arg = plane (KOSM_VDEC_PLANE_Y / UV / BGRA).
  * Imports a zero-copy decoded video IOSurface plane bound in the helper as a

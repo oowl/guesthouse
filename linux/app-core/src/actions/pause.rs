@@ -8,7 +8,7 @@ use crate::failure::{Failure, Result};
 use crate::guest_shell::ShellAnswer;
 use crate::machine::Kind;
 use crate::pause;
-use crate::vm_control::{QmpControl, VmmControl};
+use crate::vm_control::{VmmControl, vm_in_slot};
 use guesthouse_daemon::park::Op;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,13 +39,13 @@ const CLOCK_SLACK_MS: u64 = 2000;
 enum Step {
     /// The note that the machine is paused on purpose, so nothing resumes it.
     Note,
-    /// QMP `stop`, and `query-status` to see it held.
+    /// The VM is held ([`VmmControl::stop`]).
     Hold,
     /// The daemon is parked, so none of the guest's deadlines runs out while it is held.
     Park,
     /// The daemon is unparked. One that doesn't answer is a line on the row, and the guest goes on.
     Unpark,
-    /// QMP `cont`, and `query-status` to see it go on.
+    /// The VM goes on, and is asked whether it does.
     Release,
     /// The note goes.
     Unnote,
@@ -192,15 +192,16 @@ fn log(task: &Task, line: &str) {
 }
 
 /// The VM in this task's slot.
-fn vm<'a>(task: &Task<'a>) -> QmpControl<'a> {
-    QmpControl::new(task.context, None)
+fn vm<'a>(task: &Task<'a>) -> Box<dyn VmmControl + 'a> {
+    vm_in_slot(task.context, None)
 }
 
 /// Lets the guest go, then asks QEMU where it stands. A busy monitor that answered the command is
 /// taken at its word, as it is for a stop.
 fn release(task: &Task) -> Result<()> {
-    let answered = vm(task).cont();
-    match vm(task).is_running() {
+    let vm = vm(task);
+    let answered = vm.cont();
+    match vm.is_running() {
         Ok(Some(true)) => Ok(()),
         Ok(None) | Err(_) if answered.is_ok() => Ok(()),
         _ => Err(Failure::new(CONT_REFUSED)),

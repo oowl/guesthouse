@@ -598,7 +598,7 @@ fn remove(
     });
     let mut rows = vec![DevicesRow::Note(row)];
     if let Some(Asked::Remove { owned }) = asked {
-        let (title, body, label) = if *owned {
+        let (title, mut body, label) = if *owned {
             (
                 format!("Delete {}?", machine.name),
                 format!(
@@ -614,6 +614,9 @@ fn remove(
                 "Remove",
             )
         };
+        if !facts.will_stay.is_empty() {
+            body = format!("{body} {}.", facts.will_stay);
+        }
         rows.push(DevicesRow::Question(QuestionVm {
             id: "remove-question".to_owned(),
             title,

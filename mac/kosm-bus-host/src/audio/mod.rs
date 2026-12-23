@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Service 6 (`KOSM_BUS_SVC_AUDIO`): On-demand macOS CoreAudio PCM engine.
+//! Service 6 (`KOSM_BUS_SVC_AUDIO`): On-demand PCM playback and capture.
 //!
-//! - Uses macOS CoreAudio `AudioUnit` (`kAudioUnitType_Output` /
+//! - Linux uses a paced software sink for playback.
+//! - macOS uses CoreAudio `AudioUnit` (`kAudioUnitType_Output` /
 //!   `kAudioUnitSubType_DefaultOutput`) reading interleaved `S16_LE` or `F32_LE`
 //!   PCM directly from the BAR 4 Write-Back shared-memory playback ring.
 //! - Real-time render callback performs zero locks, zero heap allocations, and
 //!   zero blocking syscalls while applying lock-free atomic mixer gain/mute.
-//! - Zero idle wakeups/s: the `AudioUnit` is stopped at boot and automatically
-//!   stops after 500 ms of silence/emptiness, parking `kosm-audio-mgr` in a
-//!   blocking `kevent(timeout = NULL)`.
+//! - Playback stops after 500 ms of silence or an empty ring. The idle manager
+//!   waits indefinitely for a doorbell, microphone activity, or a control request.
 //! - Host-gated microphone capture via `<run_dir>/mic.sock` delivers real PCM
 //!   only when capture is enabled, an authenticated same-UID host viewer holds
 //!   `mic.sock` open, and guest `capture_active == 1`; otherwise emits exact `+0`
@@ -17,6 +17,7 @@
 //!   and [`helper::AudioHelperServer`] so `guesthouse-vmm` needs zero CoreAudio
 //!   Mach lookups and zero `mic.sock` binds inside strict Seatbelt.
 
+#[cfg(target_os = "macos")]
 mod coreaudio;
 pub mod helper;
 mod helper_client;
@@ -25,19 +26,28 @@ mod helper_proto;
 mod helper_tests;
 mod manager;
 mod mic;
+#[cfg(target_os = "macos")]
 mod peer_identity;
+#[cfg(target_os = "linux")]
+mod peer_identity {
+    pub(super) fn verify_mic_peer(fd: std::os::fd::RawFd, uid: libc::uid_t) -> std::io::Result<()> {
+        crate::shm::verify_peer_uid(fd, uid).map(|_| ())
+    }
+}
 mod render;
 #[cfg(test)]
 mod tests;
 
 use self::helper_client::AudioHelperClient;
 use self::manager::{
-    AudioKqueue, BackendPreference, ControlSync, ManagerRuntime, SILENCE_TIMEOUT_NS, TAG_CTRL,
-    TAG_DB_CAPTURE, TAG_DB_PLAYBACK, TAG_MIC_LISTENER, TAG_PB_IRQ, TAG_STOP, audio_manager_loop,
+    BackendPreference, ControlSync, ManagerRuntime, SILENCE_TIMEOUT_NS, TAG_CTRL, TAG_DB_CAPTURE,
+    TAG_DB_PLAYBACK, TAG_MIC_LISTENER, TAG_PB_IRQ, TAG_STOP, audio_manager_loop,
 };
 use self::mic::MicIngest;
 use self::render::{AudioShm, MonotonicClock, PlaybackRenderState, clamp_audio_rate, init_audio_ring};
-use crate::shm::{PipePair, ShmRegion};
+use crate::os_poll::Poller;
+use crate::shm::{Doorbell, PipePair, ShmRegion};
+use crate::worker::ServiceWorker;
 use crate::{AudioConfig, HostCallbacks};
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAP_CAPTURE, KOSM_AUDIO_CAP_FMT_F32_LE, KOSM_AUDIO_CAP_FMT_S16_LE, KOSM_AUDIO_CAP_PLAYBACK,
@@ -54,23 +64,23 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread::{self, JoinHandle};
+#[cfg(test)]
+use std::thread;
 
 enum AudioBackend {
     Local {
-        doorbells: Arc<[PipePair; KOSM_AUDIO_NUM_QUEUES as usize]>,
-        stop_pipe: Arc<PipePair>,
+        worker: ServiceWorker,
+        doorbells: Arc<[Doorbell; KOSM_AUDIO_NUM_QUEUES as usize]>,
         ctrl_pipe: Arc<PipePair>,
         ctrl_sync: Arc<ControlSync>,
         render_state: Arc<PlaybackRenderState>,
-        worker: Option<JoinHandle<()>>,
     },
     Helper(AudioHelperClient),
 }
 
 pub struct AudioService {
-    shm: Arc<ShmRegion>,
     backend: AudioBackend,
+    shm: Arc<ShmRegion>,
 }
 
 fn init_audio_shm(run_dir: &Path, cfg: &AudioConfig) -> io::Result<(Arc<ShmRegion>, u32, u16)> {
@@ -148,19 +158,9 @@ impl AudioService {
     /// Starts Kosm-Audio in local in-process mode, auto-binding `<run_dir>/mic.sock` when
     /// `cfg.enable_capture == true` and `run_dir` is non-empty.
     pub fn start(run_dir: &Path, cfg: &AudioConfig, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
-        let mic_path = if cfg.enable_capture && !run_dir.as_os_str().is_empty() {
-            Some(run_dir.join("mic.sock"))
-        } else {
-            None
-        };
-        Self::start_internal(
-            run_dir,
-            cfg,
-            mic_path,
-            callbacks,
-            BackendPreference::CoreAudioWithFallback,
-            SILENCE_TIMEOUT_NS,
-        )
+        let service = Self::prepare(run_dir, cfg, None, callbacks)?;
+        service.start_workers()?;
+        Ok(service)
     }
 
     /// Starts Kosm-Audio in local in-process mode with an explicit optional `mic.sock` path.
@@ -176,7 +176,7 @@ impl AudioService {
             cfg,
             mic_path,
             callbacks,
-            BackendPreference::CoreAudioWithFallback,
+            BackendPreference::default(),
             SILENCE_TIMEOUT_NS,
         )
     }
@@ -189,6 +189,29 @@ impl AudioService {
         helper_socket: &Path,
         callbacks: Arc<HostCallbacks>,
     ) -> io::Result<Self> {
+        let service = Self::prepare(run_dir, cfg, Some(helper_socket), callbacks)?;
+        service.start_workers()?;
+        Ok(service)
+    }
+
+    pub(crate) fn prepare(
+        run_dir: &Path,
+        cfg: &AudioConfig,
+        helper_socket: Option<&Path>,
+        callbacks: Arc<HostCallbacks>,
+    ) -> io::Result<Self> {
+        let Some(helper_socket) = helper_socket else {
+            let mic_path =
+                (cfg.enable_capture && !run_dir.as_os_str().is_empty()).then(|| run_dir.join("mic.sock"));
+            return Self::prepare_local(
+                run_dir,
+                cfg,
+                mic_path,
+                callbacks,
+                BackendPreference::default(),
+                SILENCE_TIMEOUT_NS,
+            );
+        };
         let (shm, rate, channels) = init_audio_shm(run_dir, cfg)?;
         let client =
             AudioHelperClient::connect(helper_socket, shm.as_raw_fd(), rate, channels, cfg, callbacks)?;
@@ -196,6 +219,20 @@ impl AudioService {
     }
 
     fn start_internal(
+        run_dir: &Path,
+        cfg: &AudioConfig,
+        mic_socket_path: Option<PathBuf>,
+        callbacks: Arc<HostCallbacks>,
+        backend_pref: BackendPreference,
+        silence_timeout_ns: u64,
+    ) -> io::Result<Self> {
+        let service =
+            Self::prepare_local(run_dir, cfg, mic_socket_path, callbacks, backend_pref, silence_timeout_ns)?;
+        service.start_workers()?;
+        Ok(service)
+    }
+
+    fn prepare_local(
         run_dir: &Path,
         cfg: &AudioConfig,
         mic_socket_path: Option<PathBuf>,
@@ -214,13 +251,13 @@ impl AudioService {
             None
         };
 
-        let doorbells = Arc::new([PipePair::new()?, PipePair::new()?]);
+        let doorbells = Arc::new([Doorbell::new()?, Doorbell::new()?]);
         let stop_pipe = Arc::new(PipePair::new()?);
         let ctrl_pipe = Arc::new(PipePair::new()?);
         let pb_irq_pipe = Arc::new(PipePair::new()?);
         let ctrl_sync = Arc::new(ControlSync::new());
 
-        let kq = AudioKqueue::new()?;
+        let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(ctrl_pipe.read_fd(), TAG_CTRL)?;
         kq.add_read(doorbells[KOSM_AUDIO_QUEUE_PLAYBACK as usize].read_fd(), TAG_DB_PLAYBACK)?;
@@ -232,7 +269,6 @@ impl AudioService {
 
         let audio_shm = AudioShm::Region(Arc::clone(&shm));
         let clock = MonotonicClock::new();
-        let now_ns = clock.now_ns();
         let render_state = Arc::new(PlaybackRenderState::new(
             audio_shm.clone(),
             Arc::clone(&callbacks),
@@ -251,7 +287,8 @@ impl AudioService {
         let w_sync = Arc::clone(&ctrl_sync);
         let enable_capture = cfg.enable_capture;
 
-        let worker = thread::Builder::new().name("kosm-audio-mgr".to_owned()).spawn(move || {
+        let worker = ServiceWorker::new("kosm-audio-mgr", stop_pipe, move || {
+            let now_ns = w_render.now_ns();
             let rt = ManagerRuntime::new(
                 audio_shm,
                 callbacks,
@@ -262,19 +299,19 @@ impl AudioService {
                 now_ns,
             );
             audio_manager_loop(kq, w_dbs, w_stop, w_ctrl, w_sync, mic_ingest, rt);
-        })?;
+        });
 
         Ok(Self {
             shm,
-            backend: AudioBackend::Local {
-                doorbells,
-                stop_pipe,
-                ctrl_pipe,
-                ctrl_sync,
-                render_state,
-                worker: Some(worker),
-            },
+            backend: AudioBackend::Local { doorbells, ctrl_pipe, ctrl_sync, render_state, worker },
         })
+    }
+
+    pub(crate) fn start_workers(&self) -> io::Result<()> {
+        match &self.backend {
+            AudioBackend::Local { worker, .. } => worker.start(),
+            AudioBackend::Helper(client) => client.start_workers(),
+        }
     }
 
     #[inline]
@@ -285,7 +322,7 @@ impl AudioService {
     #[inline]
     pub fn doorbell_write_fd(&self, queue_id: u32) -> Option<RawFd> {
         match &self.backend {
-            AudioBackend::Local { doorbells, .. } => doorbells.get(queue_id as usize).map(PipePair::write_fd),
+            AudioBackend::Local { doorbells, .. } => doorbells.get(queue_id as usize).map(Doorbell::write_fd),
             AudioBackend::Helper(client) => client.doorbell_write_fd(queue_id),
         }
     }
@@ -329,11 +366,13 @@ impl AudioService {
     /// Stops audio output immediately when the VM pauses and resumes seamlessly if active.
     pub fn vm_state_change(&self, running: bool) {
         match &self.backend {
-            AudioBackend::Local { render_state, ctrl_pipe, ctrl_sync, .. } => {
+            AudioBackend::Local { render_state, ctrl_pipe, ctrl_sync, worker, .. } => {
                 render_state.vm_paused.store(!running, Ordering::Release);
                 let seq = ctrl_sync.bump_request();
                 ctrl_pipe.kick();
-                ctrl_sync.wait_for(seq);
+                if worker.started() {
+                    ctrl_sync.wait_for(seq);
+                }
             }
             AudioBackend::Helper(client) => client.vm_state_change(running),
         }
@@ -342,14 +381,16 @@ impl AudioService {
     /// Stops playback/capture, clears active flags, and resets ring pointers.
     pub fn reset(&self) {
         match &self.backend {
-            AudioBackend::Local { render_state, ctrl_pipe, ctrl_sync, .. } => {
+            AudioBackend::Local { render_state, ctrl_pipe, ctrl_sync, worker, .. } => {
                 let hdr = self.shm.audio_header();
                 hdr.playback_active.store(0, Ordering::Release);
                 hdr.capture_active.store(0, Ordering::Release);
                 render_state.reset_requested.store(true, Ordering::Release);
                 let seq = ctrl_sync.bump_request();
                 ctrl_pipe.kick();
-                ctrl_sync.wait_for(seq);
+                if worker.started() {
+                    ctrl_sync.wait_for(seq);
+                }
             }
             AudioBackend::Helper(client) => client.reset(),
         }
@@ -360,17 +401,6 @@ impl AudioService {
         match &self.backend {
             AudioBackend::Local { render_state, .. } => render_state,
             AudioBackend::Helper(_) => panic!("render_state() is only available in local mode"),
-        }
-    }
-}
-
-impl Drop for AudioService {
-    fn drop(&mut self) {
-        if let AudioBackend::Local { stop_pipe, worker, .. } = &mut self.backend {
-            stop_pipe.kick();
-            if let Some(handle) = worker.take() {
-                let _ = handle.join();
-            }
         }
     }
 }

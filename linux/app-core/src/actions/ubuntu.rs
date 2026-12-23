@@ -4,6 +4,7 @@
 use super::amd_start::{Waited, stop_for_venus, wait_for_guest};
 use super::{KEY_POLL, Task, plan_for, start_if_there_is_room};
 use crate::disk_image::disk_size_gib;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::iso::kernel_package;
@@ -60,6 +61,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
     }
+    crate::native_limits::check_install(context, &task.machine)?;
     let mut found = start_problems(context, &task.machine)?;
     found.retain(|problem| !problem.contains("is missing"));
     if !Path::new(&task.machine.iso).exists() {
@@ -83,8 +85,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     let (kernel, initrd) = (boot.join("vmlinuz"), boot.join("initrd"));
     extract(&iso, "/casper/vmlinuz", &kernel)?;
     extract(&iso, "/casper/initrd", &initrd)?;
-    let size = disk_size_gib(&task.machine.disk)? as u32;
-    fs::remove_file(&task.machine.disk)?;
+    let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
     make_disk(context, &task.machine, size)?;
     task.step("Installing Ubuntu");
     let install = UbuntuInstall { iso, seed, kernel, initrd };
@@ -110,7 +111,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_poweroff(task: &Task) -> Result<()> {
+pub(super) fn wait_for_poweroff(task: &Task) -> Result<()> {
     let end = task.now() + Duration::from_secs(INSTALL_HOURS * 3600);
     while task.pid().is_some() {
         if task.now() >= end {
@@ -118,7 +119,8 @@ fn wait_for_poweroff(task: &Task) -> Result<()> {
         }
         task.sleep(KEY_POLL);
     }
-    Ok(())
+    // One that is not whole on the disk is no install, whatever its log says.
+    crate::stopped::saved(task.context, &task.machine)
 }
 
 /// A boot with no GPU, whose reason reaches the guest.

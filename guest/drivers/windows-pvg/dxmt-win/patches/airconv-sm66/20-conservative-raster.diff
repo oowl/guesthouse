@@ -1,0 +1,630 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/air_signature.hpp b/src/airconv/air_signature.hpp
+index e9e629d..4c63fa3 100644
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -652,6 +652,7 @@ public:
+   uint32_t DefineOutput(const FunctionOutput &output);
+   uint32_t DefineMeshVertexOutput(const MeshVertexOutput &output);
+   uint32_t DefineMeshPrimitiveOutput(const MeshPrimitiveOutput &output);
++  const std::vector<FunctionInput> &Inputs() const { return inputs; }
+   void UseEarlyFragmentTests() { early_fragment_tests = true; }
+   void UseMaxWorkgroupSize(uint32_t size) { max_work_group_size = size; }
+   void UseMaxMeshWorkgroupSize(uint32_t size) { max_mesh_work_group_size = size; }
+diff --git a/src/airconv/air_type.cpp b/src/airconv/air_type.cpp
+index acbfcff..072c50c 100644
+--- a/src/airconv/air_type.cpp
++++ b/src/airconv/air_type.cpp
+@@ -106,6 +106,24 @@ AirType::AirType(LLVMContext &context) : context(context) {
+     "dxmt_draw_dyn_ib_arguments"
+   );
+ 
++  _dxmt_draw_strip_arguments = StructType::create(
++    context,
++    {
++      _int, // these as in dxmt_draw_dyn_ib_arguments
++      _int,
++      _int,
++      _int,
++      _int,
++      _int,
++      _byte->getPointerTo((uint32_t)AddressSpace::device),
++      _int, // the mesh draw's size, not read here
++      _int,
++      _int,
++      _int, // SM50_CONSERVATIVE_STRIP_WORD
++    },
++    "dxmt_draw_strip_arguments"
++  );
++
+   auto tyOpaque = get_or_create_struct(context, "opaque");
+   _ptr_device = PointerType::get(tyOpaque, 1);
+   _ptr_constant = PointerType::get(tyOpaque, 2);
+diff --git a/src/airconv/air_type.hpp b/src/airconv/air_type.hpp
+index 042f10c..7230012 100644
+--- a/src/airconv/air_type.hpp
++++ b/src/airconv/air_type.hpp
+@@ -43,6 +43,7 @@ public:
+   llvm::Type *_dxmt_draw_indexed_arguments;
+   llvm::Type *_dxmt_stream_output_buffer_entry;
+   llvm::Type *_dxmt_draw_dyn_ib_arguments;
++  llvm::Type *_dxmt_draw_strip_arguments;
+ 
+   llvm::Type *_sampler;
+ 
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index ffa2596..0a6a49e 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -29,6 +29,7 @@
+ #include "air_msad.h"
+ #include "air_samplepos.h"
+ #include "air_tessellation.h"
++#include "air_conservative.h"
+ 
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
+@@ -200,4 +201,9 @@ linkTessellation(llvm::Module &M) {
+   linkShader(M, air_tessellation);
+ }
+ 
++void
++linkConservativeRaster(llvm::Module &M) {
++  linkShader(M, air_conservative);
++}
++
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/airconv/airconv_context.hpp b/src/airconv/airconv_context.hpp
+index 5f75096..3c03b56 100644
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -14,4 +14,6 @@ void linkSamplePos(llvm::Module &M);
+ 
+ void linkTessellation(llvm::Module &M);
+ 
++void linkConservativeRaster(llvm::Module &M);
++
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index e08c3fb..c533cb1 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -35,6 +35,13 @@ enum SM50_BINDING_INDEX: uint32_t {
+   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
+   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
+ 
++  /* conservative rasterization (SM50CompileConservativeRasterObject): the strip table, see
++     SM50_CONSERVATIVE_STRIP_WORD */
++  SM50_BINDING_INDEX_CONSERVATIVE_STRIPS = 18,
++  /* conservative rasterization (SM50CompileConservativeRasterMesh): 16 float4, each viewport's width,
++     height, left and top */
++  SM50_BINDING_INDEX_CONSERVATIVE_VIEWPORTS = 19,
++
+   /* geometry shaders in compute (SM50CompileGeometryPipelineCompute*, SM50CompileGeometryPipelineDrawVertex) */
+   SM50_BINDING_INDEX_GS_VS_OUTPUT = 20, /* the vertex kernel's output registers, the geometry kernel's input */
+   SM50_BINDING_INDEX_GS_VERTICES = 21,  /* the geometry kernel's vertices, the draw vertex function's input */
+@@ -236,6 +243,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
+   SM50_SHADER_GS_STREAM_OUTPUT = 10,
++  SM50_SHADER_CONSERVATIVE_RASTER = 32,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+ 
+@@ -357,6 +365,27 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
+   bool strip_topology;
+ };
+ 
++/* What an object function for a triangle strip needs to know about an indexed draw: how many triangles come before
++   each group of 30 indices, and whether an odd number of indices since the last cut do. The word at this index of
++   the draw arguments says where that is found:
++     SM50_CONSERVATIVE_STRIP_SCAN     nowhere: every group reads the indices before it, so for short draws only
++     SM50_CONSERVATIVE_STRIP_UNCUT    the strip has no cuts
++     other                            the table at SM50_BINDING_INDEX_CONSERVATIVE_STRIPS from its uint n - 1 on, one
++                                      a group: the triangles, and in the top bit the odd number */
++#define SM50_CONSERVATIVE_STRIP_WORD 11
++#define SM50_CONSERVATIVE_STRIP_SCAN 0u
++#define SM50_CONSERVATIVE_STRIP_UNCUT 0xffffffffu
++
++/* Conservative rasterization, see SM50CompileConservativeRaster*. It must be the first of the arguments. */
++struct SM50_SHADER_CONSERVATIVE_RASTER_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t sample_count;         /* of the render targets */
++  bool depth_clip;               /* DepthClipEnable */
++  sm50_shader_t geometry_shader; /* or null */
++  sm50_shader_t pixel_shader;    /* or null; the mesh function has its interpolation modes */
++};
++
+ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
+   void *next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+@@ -431,6 +460,28 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
+   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+ );
+ 
++/* Conservative rasterization, tier 1, on object and mesh stages (dxbc_converter_conservative.cpp). The object
++   function has the vertex shader (arguments as SM50CompileGeometryPipelineVertex), the mesh function the geometry
++   shader if there is one, and draws every pixel each triangle touches; both are made per input topology
++   (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA). Bind the mesh function's viewport sizes at
++   SM50_BINDING_INDEX_CONSERVATIVE_VIEWPORTS, draw like a geometry pipeline (triangle list or strip), and set the
++   depth clip mode to clamp: DepthClipEnable is dealt with in the mesh function, and extrapolated depth must be
++   clamped. With more than one sample per pixel the pixel shader has to be compiled with this data among its
++   SM50Compile arguments too; the fragment function is for a pipeline that has none.
++   All arguments begin with SM50_SHADER_CONSERVATIVE_RASTER_DATA. */
++AIRCONV_API int SM50CompileConservativeRasterObject(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileConservativeRasterMesh(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileConservativeRasterFragment(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++
+ /* Geometry shaders without a mesh stage (dxbc_converter_gs_compute.cpp): a vertex kernel, a geometry kernel
+    and a draw vertex function. Arguments as SM50CompileGeometryPipelineVertex/Geometry (common data, root
+    signature, IA layout for the vertex kernel, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA.strip_topology for the
+diff --git a/src/airconv/dxbc_conservative.hpp b/src/airconv/dxbc_conservative.hpp
+new file mode 100644
+index 0000000..1ae8388
+--- /dev/null
++++ b/src/airconv/dxbc_conservative.hpp
+@@ -0,0 +1,49 @@
++#pragma once
++#include "airconv_public.h"
++#include "dxbc_converter.hpp"
++#include "nt/air_builder.hpp"
++
++// dxbc_converter_conservative.cpp
++
++#include <optional>
++#include <tuple>
++
++namespace dxmt::dxil {
++std::optional<air::MSLScalerOrVectorType> to_signature_msl_type(ComponentType type); // dxil_converter.cpp
++}
++
++namespace dxmt::dxbc {
++
++// dxbc_converter_gs.cpp: vertices and primitives of an object threadgroup, vertices of a primitive
++std::tuple<uint32_t, uint32_t, uint32_t>
++get_vertex_primitive_count_in_warp(microsoft::D3D10_SB_PRIMITIVE primitive, bool strip);
++
++llvm::Error convert_conservative_mesh(
++    SM50ShaderInternal *vs, const char *name, llvm::LLVMContext &context, llvm::Module &module,
++    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++
++// Whether the object function has to number a strip's triangles exactly (with cuts that means counting).
++bool conservative_reads_primitive_id(const SM50_SHADER_CONSERVATIVE_RASTER_DATA *mode);
++
++llvm::Error convert_conservative_fragment(
++    const char *name, llvm::LLVMContext &context, llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++
++constexpr uint32_t kTouchedInputs = 6;
++
++struct TouchedInputs {
++  uint32_t data[kTouchedInputs];
++  uint32_t position;
++};
++
++// For a pixel shader compiled with SM50_SHADER_CONSERVATIVE_RASTER_DATA: the inputs of the test. Returns the number of
++// samples, or 0 when it needs none.
++uint32_t define_touched_inputs(
++    air::FunctionSignatureBuilder &func_signature, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, TouchedInputs &inputs
++);
++void discard_untouched_pixel(
++    llvm::air::AIRBuilder &air, llvm::IRBuilder<> &b, llvm::Function *function, const TouchedInputs &inputs
++);
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index b5df25e..7c6580e 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1,3 +1,4 @@
++#include "dxbc_conservative.hpp"
+ #include "dxbc_converter.hpp"
+ #include "dxbc_gs_compute.hpp"
+ #include "DXBCParser/BlobContainer.h"
+@@ -376,6 +377,9 @@ llvm::Error convert_dxbc_pixel_shader(
+       p(sig_ctx);
+     }
+   }
++  TouchedInputs conservative_inputs;
++  uint32_t conservative_samples = define_touched_inputs(func_signature, pArgs, conservative_inputs);
++  bool conservative_multisample = conservative_samples > 1;
+   if (pso_sample_mask != 0xffffffff) {
+     auto assigned_index =
+       func_signature.DefineOutput(air::OutputCoverageMask{});
+@@ -442,11 +446,17 @@ llvm::Error convert_dxbc_pixel_shader(
+       .metal_version = metal_version,
+   };
+ 
++  if (conservative_multisample)
++    discard_untouched_pixel(air, builder, function, conservative_inputs);
++
+   IOHelper io(air, function, types, resource_map);
+ 
+   if (auto err = prologue.Run(io)) {
+     return err;
+   }
++  // A pixel that is drawn is covered whole, even where two triangles of an outline share it.
++  if (conservative_multisample && resource_map.coverage_mask_arg)
++    resource_map.coverage_mask_arg = builder.getInt32((1u << conservative_samples) - 1u);
+   llvm::Expected<llvm::BasicBlock *> real_entry =
+       pShaderInternal->dxil ? dxil::convert_basicblocks(pShaderInternal->dxil_entry, ctx, epilogue_bb)
+                             : convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
+@@ -1542,6 +1552,74 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
+   return 0;
+ }
+ 
++static int
++compile_conservative_part(
++    int part, sm50_shader_t pVertexShader, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++    sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  using namespace llvm;
++  using namespace dxmt::dxbc;
++  if (ppError)
++    *ppError = nullptr;
++  auto errorObj = std::make_unique<SM50ErrorInternal>();
++  llvm::raw_svector_ostream errorOut(errorObj->buf);
++  SM50_SHADER_CONSERVATIVE_RASTER_DATA *mode = nullptr;
++  if (!ppBitcode ||
++      !args_get_data<SM50_SHADER_CONSERVATIVE_RASTER, SM50_SHADER_CONSERVATIVE_RASTER_DATA>(pArgs, &mode)) {
++    errorOut << "conservative rasterization: missing arguments";
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  LLVMContext context;
++  context.setOpaquePointers(false);
++  auto vs = (SM50ShaderInternal *)pVertexShader, gs = (SM50ShaderInternal *)mode->geometry_shader;
++  auto pModule = std::make_unique<Module>("shader.air", context);
++  dxmt::initializeModule(*pModule);
++  llvm::Error err = part == 0   ? convert_dxbc_vertex_for_geometry_shader(vs, FunctionName, gs, context, *pModule, pArgs)
++                    : part == 1 ? convert_conservative_mesh(vs, FunctionName, context, *pModule, pArgs)
++                                : convert_conservative_fragment(FunctionName, context, *pModule, pArgs);
++  if (err) {
++    errorOut << llvm::toString(std::move(err));
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  if (auto stage = part == 0 ? vs : part == 1 ? gs : nullptr) {
++    if (stage->shader_info.use_msad)
++      dxmt::linkMSAD(*pModule);
++    if (stage->shader_info.use_samplepos)
++      dxmt::linkSamplePos(*pModule);
++  }
++  if (part == 1)
++    dxmt::linkConservativeRaster(*pModule);
++  dxmt::runOptimizationPasses(*pModule);
++  auto compiled = new SM50CompiledBitcodeInternal();
++  raw_svector_ostream OS(compiled->vec);
++  dxmt::metallib::MetallibWriter writer;
++  writer.Write(*pModule, OS);
++  pModule.reset();
++  *ppBitcode = (sm50_bitcode_t)compiled;
++  return 0;
++}
++
++AIRCONV_API int SM50CompileConservativeRasterObject(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_conservative_part(0, pVertexShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileConservativeRasterMesh(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_conservative_part(1, pVertexShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileConservativeRasterFragment(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_conservative_part(2, pVertexShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
+ AIRCONV_API int SM50CompileGeometryPipelineVertex(
+   sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader,
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pVertexShaderArgs,
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 82aa68e..bfac08e 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -339,6 +339,8 @@ public:
+ 
+   uint32_t reg() const { return register_; }
+ 
++  microsoft::D3D10_SB_NAME systemValue() const { return system_value_; }
++
+   bool isSystemValue() const {
+     return system_value_ != microsoft::D3D10_SB_NAME_UNDEFINED;
+   }
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index d97798d..02166bc 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -1,5 +1,6 @@
+ #include "air_signature.hpp"
+ #include "airconv_error.hpp"
++#include "dxbc_conservative.hpp"
+ #include "dxbc_converter.hpp"
+ #include "dxil_converter.hpp"
+ #include "nt/air_builder.hpp"
+@@ -545,7 +546,13 @@ convert_dxbc_vertex_for_geometry_shader(
+   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
+   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
+ 
+-  bool is_triadj_strip = is_strip && pGeometryStage->gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
++  // conservative rasterization puts a mesh stage behind a vertex shader alone, too
++  SM50_SHADER_CONSERVATIVE_RASTER_DATA *conservative = nullptr;
++  args_get_data<SM50_SHADER_CONSERVATIVE_RASTER, SM50_SHADER_CONSERVATIVE_RASTER_DATA>(pArgs, &conservative);
++  auto const input_primitive = pGeometryStage ? pGeometryStage->gs_input_primitive : D3D10_SB_PRIMITIVE_TRIANGLE;
++  auto const gs_instance_count = pGeometryStage ? pGeometryStage->gs_instance_count : 1;
++
++  bool is_triadj_strip = is_strip && input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
+   bool is_indexed_draw = ia_layout && ia_layout->index_buffer_format > 0;
+   bool is_dyanmic_ib = is_indexed_draw && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_DYNAMIC;
+ 
+@@ -570,6 +577,9 @@ convert_dxbc_vertex_for_geometry_shader(
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
+ 
++  bool const conservative_strip = conservative && is_strip && input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE;
++  auto const dynamic_arguments = conservative_strip ? types._dxmt_draw_strip_arguments : types._dxmt_draw_dyn_ib_arguments;
++
+   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
+   // (warp_size, 1, 1)
+   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
+@@ -585,13 +595,27 @@ convert_dxbc_vertex_for_geometry_shader(
+       .address_space = air::AddressSpace::constant,
+       .type = is_indexed_draw //
+           ? is_dyanmic_ib
+-              ? air::MSLWhateverStruct{"draw_indexed_dynamic_arguments", types._dxmt_draw_dyn_ib_arguments}
++              ? air::MSLWhateverStruct{"draw_indexed_dynamic_arguments", dynamic_arguments}
+               : air::MSLWhateverStruct{"draw_indexed_arguments", types._dxmt_draw_indexed_arguments}
+           : air::MSLWhateverStruct{"draw_arguments", types._dxmt_draw_arguments},
+       .arg_name = "draw_arguments",
+       .raster_order_group = {}
+   });
+ 
++  uint32_t strip_table_idx = ~0u;
++  if (conservative_strip && is_dyanmic_ib) {
++    strip_table_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_CONSERVATIVE_STRIPS,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::read,
++        .address_space = air::AddressSpace::device,
++        .type = air::MSLUint{},
++        .arg_name = "strip_table",
++        .raster_order_group = {}
++    });
++  }
++
+   uint32_t index_buffer_idx = ~0u;
+   if (is_indexed_draw && !is_dyanmic_ib) {
+     index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+@@ -637,7 +661,7 @@ convert_dxbc_vertex_for_geometry_shader(
+   auto instance_id = builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1);
+ 
+   auto draw_arguments = builder.CreateLoad(
+-    is_indexed_draw ? is_dyanmic_ib ? types._dxmt_draw_dyn_ib_arguments : types._dxmt_draw_indexed_arguments
++    is_indexed_draw ? is_dyanmic_ib ? dynamic_arguments : types._dxmt_draw_indexed_arguments
+                     : types._dxmt_draw_arguments,
+     function->getArg(draw_argument_idx)
+   );
+@@ -651,7 +675,7 @@ convert_dxbc_vertex_for_geometry_shader(
+   resource_map.input_element_count = max_input_register;
+ 
+   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
+-      get_vertex_primitive_count_in_warp(pGeometryStage->gs_input_primitive, is_strip);
++      get_vertex_primitive_count_in_warp(input_primitive, is_strip);
+ 
+   auto payload_output_ptr = builder.CreateConstInBoundsGEP1_32(
+       types._int, payload, 4
+@@ -827,6 +851,11 @@ convert_dxbc_vertex_for_geometry_shader(
+   );
+ 
+   resource_map.base_vertex_id = builder.CreateExtractValue(draw_arguments, is_indexed_draw ? 3 : 2);
++  if (conservative && is_dyanmic_ib) // without an index buffer the start vertex is what the vertex fetch begins with
++    resource_map.base_vertex_id = builder.CreateSelect(
++        builder.CreateICmpEQ(builder.CreateExtractValue(draw_arguments, 5), builder.getInt32(0)),
++        builder.CreateExtractValue(draw_arguments, 2), resource_map.base_vertex_id
++    );
+   resource_map.instance_id = instance_id;
+   resource_map.vertex_id_with_base = builder.CreateAdd(resource_map.vertex_id, resource_map.base_vertex_id);
+   resource_map.base_instance_id = builder.CreateExtractValue(draw_arguments, is_indexed_draw ? 4 : 3);
+@@ -879,8 +908,8 @@ convert_dxbc_vertex_for_geometry_shader(
+     pvalue primitive_valid_result = builder.getInt1(1);
+     uint32_t primitive_vertices_mask = 0;
+     // TODO: check primitive is valid
+-    if (is_strip && pGeometryStage->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT) {
+-      switch (pGeometryStage->gs_input_primitive) {
++    if (is_strip && input_primitive != D3D10_SB_PRIMITIVE_POINT) {
++      switch (input_primitive) {
+       case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
+         primitive_vertices_mask = 0b111 << primitive_id;
+         break;
+@@ -906,7 +935,7 @@ convert_dxbc_vertex_for_geometry_shader(
+       }
+       default:
+         return llvm::make_error<UnsupportedFeature>(std::format(
+-            "unhandled geometry shader input primitive strip: {}", (uint32_t)pGeometryStage->gs_input_primitive
++            "unhandled geometry shader input primitive strip: {}", (uint32_t)input_primitive
+         ));
+       }
+     } else {
+@@ -932,7 +961,136 @@ convert_dxbc_vertex_for_geometry_shader(
+ 
+   builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+ 
+-  air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, pGeometryStage->gs_instance_count, 1));
++  if (conservative_strip) {
++    // Which triangles are an odd one of their strip, and so turned around: counted from the last cut, and that may be
++    // before this group's vertices. Long draws bring a table (SM50_CONSERVATIVE_STRIP_WORD), as every group's own
++    // search for it takes time that grows with the square of the draw's length.
++    pvalue odd = builder.getInt32(0);
++    auto first = builder.CreateMul(warp_id, builder.getInt32(warp_vertex_count));
++    pvalue first_primitive = first; // the number in the draw of this group's first complete triangle
++    if (is_dyanmic_ib) {
++      auto before = llvm::BasicBlock::Create(context, "strip_before", function);
++      auto table = llvm::BasicBlock::Create(context, "strip_table", function);
++      auto scan = llvm::BasicBlock::Create(context, "strip_scan", function);
++      auto count = llvm::BasicBlock::Create(context, "strip_count", function);
++      auto counted = llvm::BasicBlock::Create(context, "strip_counted", function);
++      auto look = llvm::BasicBlock::Create(context, "strip_look", function);
++      auto step = llvm::BasicBlock::Create(context, "strip_step", function);
++      auto found = llvm::BasicBlock::Create(context, "strip_found", function);
++      auto done = llvm::BasicBlock::Create(context, "strip_done", function);
++      auto start_index = builder.CreateExtractValue(draw_arguments, 2);
++      auto index_format = builder.CreateExtractValue(draw_arguments, 5);
++      auto halves = builder.CreatePointerCast(
++          builder.CreateExtractValue(draw_arguments, 6),
++          builder.getInt16Ty()->getPointerTo((unsigned)air::AddressSpace::device)
++      );
++      auto is_r16 = builder.CreateICmpEQ(index_format, builder.getInt32(57));
++      auto is_cut = [&](pvalue position) {
++        auto index_at = builder.CreateAdd(start_index, position);
++        auto twice = builder.CreateShl(index_at, 1);
++        auto low = builder.CreateSelect(is_r16, index_at, twice);
++        auto high = builder.CreateSelect(is_r16, index_at, builder.CreateOr(twice, builder.getInt32(1)));
++        auto load = [&](pvalue at) {
++          return builder.CreateLoad(builder.getInt16Ty(), builder.CreateGEP(builder.getInt16Ty(), halves, {at}));
++        };
++        return builder.CreateICmpEQ(builder.CreateAnd(load(low), load(high)), builder.getInt16(0xffff));
++      };
++      auto word = builder.CreateExtractValue(draw_arguments, 10);
++      auto nothing_before = builder.CreateOr(
++          builder.CreateOr(
++              builder.CreateICmpEQ(index_format, builder.getInt32(0)), builder.CreateICmpEQ(first, builder.getInt32(0))
++          ),
++          builder.CreateICmpEQ(word, builder.getInt32(SM50_CONSERVATIVE_STRIP_UNCUT))
++      );
++      auto from_start = builder.GetInsertBlock();
++      builder.CreateCondBr(nothing_before, done, before);
++      builder.SetInsertPoint(before);
++      builder.CreateCondBr(builder.CreateICmpEQ(word, builder.getInt32(SM50_CONSERVATIVE_STRIP_SCAN)), scan, table);
++
++      builder.SetInsertPoint(table);
++      auto entry = builder.CreateLoad(
++          types._int, builder.CreateGEP(
++                          types._int, function->getArg(strip_table_idx),
++                          {builder.CreateAdd(builder.CreateSub(word, builder.getInt32(1)), warp_id)}
++                      )
++      );
++      auto table_odd = builder.CreateLShr(entry, 31);
++      auto table_number = builder.CreateAnd(entry, 0x7fffffff);
++      builder.CreateBr(done);
++
++      builder.SetInsertPoint(scan);
++      pvalue scan_number = first;
++      auto from = scan;
++      if (conservative_reads_primitive_id(conservative)) {
++        // the complete triangles that begin before `first`: every third and later vertex since a cut ends one
++        builder.CreateBr(count);
++        builder.SetInsertPoint(count);
++        auto i = builder.CreatePHI(types._int, 2);
++        auto run = builder.CreatePHI(types._int, 2);
++        auto total = builder.CreatePHI(types._int, 2);
++        for (auto *phi : {i, run, total})
++          phi->addIncoming(builder.getInt32(0), from);
++        auto longer = builder.CreateSelect(
++            is_cut(i), builder.getInt32(0), builder.CreateAdd(run, builder.getInt32(1))
++        );
++        auto more = builder.CreateAdd(
++            total, builder.CreateZExt(builder.CreateICmpUGE(longer, builder.getInt32(3)), types._int)
++        );
++        auto next = builder.CreateAdd(i, builder.getInt32(1));
++        i->addIncoming(next, count);
++        run->addIncoming(longer, count);
++        total->addIncoming(more, count);
++        auto end = builder.CreateAdd(first, builder.getInt32(2));
++        end = builder.CreateSelect(builder.CreateICmpULT(end, vertex_count), end, vertex_count);
++        builder.CreateCondBr(builder.CreateICmpULT(next, end), count, counted);
++        builder.SetInsertPoint(counted);
++        scan_number = more;
++        from = counted;
++      } else {
++        counted->eraseFromParent();
++        count->eraseFromParent();
++      }
++      builder.CreateBr(look);
++      builder.SetInsertPoint(look);
++      auto at = builder.CreatePHI(types._int, 2); // no cut from here to `first`, and not 0
++      at->addIncoming(first, from);
++      auto cut = is_cut(builder.CreateSub(at, builder.getInt32(1)));
++      builder.CreateCondBr(cut, found, step);
++      builder.SetInsertPoint(step);
++      auto previous = builder.CreateSub(at, builder.getInt32(1));
++      at->addIncoming(previous, step);
++      builder.CreateCondBr(builder.CreateICmpEQ(previous, builder.getInt32(0)), found, look);
++      builder.SetInsertPoint(found);
++      auto start = builder.CreatePHI(types._int, 2);
++      start->addIncoming(at, look);
++      start->addIncoming(builder.getInt32(0), step);
++      auto scan_odd = builder.CreateAnd(builder.CreateSub(first, start), 1);
++      builder.CreateBr(done);
++
++      builder.SetInsertPoint(done);
++      auto odd_phi = builder.CreatePHI(types._int, 3);
++      auto number_phi = builder.CreatePHI(types._int, 3);
++      odd_phi->addIncoming(builder.getInt32(0), from_start);
++      number_phi->addIncoming(first, from_start);
++      odd_phi->addIncoming(table_odd, table);
++      number_phi->addIncoming(table_number, table);
++      odd_phi->addIncoming(scan_odd, found);
++      number_phi->addIncoming(scan_number, found);
++      odd = odd_phi;
++      first_primitive = number_phi;
++    }
++    // (30 vertices a group: without an index buffer every group starts at an even one)
++    pvalue odd_primitives = builder.getInt32(0);
++    for (unsigned i = 0; i < warp_primitive_count; i++) {
++      odd_primitives = builder.CreateOr(odd_primitives, builder.CreateShl(odd, i));
++      auto valid = builder.CreateAnd(builder.CreateLShr(valid_vertex_result, i), 1);
++      odd = builder.CreateAnd(valid, builder.CreateXor(odd, 1));
++    }
++    builder.CreateStore(odd_primitives, builder.CreateConstInBoundsGEP1_32(types._int, payload, 3));
++    builder.CreateStore(first_primitive, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
++  }
++
++  air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, gs_instance_count, 1));
+ 
+   builder.CreateBr(return_);
+ 
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index e2ed908..f35f71e 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -9,6 +9,7 @@ airconv_src = files([
+  'dxbc_converter_gs_compute.cpp',
+  'dxbc_gs_compute_input.cpp',
+  'dxbc_converter_gs_so.cpp',
++ 'dxbc_converter_conservative.cpp',
+  'dxbc_converter_ts_compute.cpp',
+  'dxbc_converter_ts_native.cpp',
+  'dxbc_gs_fold.cpp',
+@@ -95,6 +96,12 @@ airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
+ 
+ airconv_src += airconv_shaders_header
+ 
++# its rounding matters
++airconv_src += hexdump_generator.process(metalir_generator.process(
++  'shaders/air_conservative.metal',
++  extra_args: ['-std=metal3.1', '--target=air64-apple-macos14.0', '-fno-fast-math'],
++))
++
+ build_airconv_for_windows = get_option('build_airconv_for_windows')
+ 
+ if build_airconv_for_windows

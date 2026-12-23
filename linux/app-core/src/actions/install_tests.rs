@@ -256,8 +256,8 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
     }
     let token = fs::read_to_string(vm.token_file(&context)).unwrap();
     assert_eq!(String::from_utf8_lossy(&on_disc(&path, "/token.txt")).trim(), token.trim());
-    let rights = String::from_utf8_lossy(&on_disc(&path, "/guest-rights.ps1")).into_owned();
-    assert_eq!(rights, "keep the folder", "setup runs it as it is, for any account");
+    let rights = on_disc(&path, "/guest-rights.ps1");
+    assert!(rights == b"keep the folder", "with nothing filled in, as setup runs it for any account");
     assert!(!vm.folder(&context).join("answer-disc.new").exists(), "the files for the disc are gone");
 }
 
@@ -275,16 +275,17 @@ fn the_answer_disc_always_has_the_tools_setup_and_setup_runs_it_signed_or_not() 
         !String::from_utf8_lossy(&listing).contains(DISPLAY_DRIVER_OFF),
         "an NVIDIA machine's setup puts the driver in"
     );
-    // The disc's setup.ps1 runs it whatever its signature, only logs that, and has no other way.
+    // The disc's setup.ps1 knows both by these names, and has no other way to put the tools in. What it
+    // does with them is guest/scripts' to test (install_disc.rs).
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let setup_ps1 = fs::read_to_string(repo.join("guest/windows/setup.ps1")).unwrap();
     assert!(setup_ps1.contains(&format!("'{}'", super::guest_tools::TOOLS_SETUP)));
     assert!(setup_ps1.contains(&format!("'{DISPLAY_DRIVER_OFF}'")));
     assert!(!setup_ps1.contains("guest-tools.ps1"), "no scripts in its place");
-    assert!(setup_ps1.contains("not validly signed ($($signature.Status)), and runs all the same"));
     let tools_setup = fs::read_to_string(repo.join("guest/windows-tools/setup.ps1")).unwrap();
-    assert!(setup_ps1.contains("$env:GUESTHOUSE_DISPLAY_DRIVER = 'off'"));
-    assert!(tools_setup.contains("$env:GUESTHOUSE_DISPLAY_DRIVER -eq 'off'"));
+    for script in [&setup_ps1, &tools_setup] {
+        assert!(script.contains("$env:GUESTHOUSE_DISPLAY_DRIVER"), "one sets it and the other reads it");
+    }
     // A setup that fails is what the check after the install says first.
     let check = fs::read_to_string(repo.join("guest/windows/check.ps1")).unwrap();
     assert!(setup_ps1.contains("'tools-setup.txt'") && check.contains(r"Guesthouse\tools-setup.txt'"));
@@ -481,6 +482,31 @@ fn install_setup(scratch: &Scratch) -> (Context, Machine) {
     (context, vm)
 }
 
+/// There is no guesthouse-vmm to start what the install would write over the disk.
+#[test]
+fn a_machine_whose_backend_could_not_start_after_an_install_keeps_its_disk() {
+    let scratch = Scratch::new();
+    let (context, vm) = install_setup(&scratch);
+    let raw = vm.folder(&context).join("disk.raw");
+    fs::write(&raw, "all the user has").unwrap();
+    let native = Machine {
+        disk: raw.display().to_string(),
+        tpm: false,
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..vm
+    };
+    native.save(&context).unwrap();
+    let vars = fs::read(&native.vars).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", native.clone());
+    let refused = install(&mut task).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
+    assert_eq!(fs::read(&raw).unwrap(), b"all the user has");
+    assert_eq!(fs::read(&native.vars).unwrap(), vars);
+    assert_eq!(crate::machine::load(&context, &native.id).unwrap(), native, "nor are its settings changed");
+    assert!(host.said().is_empty() && task.said.lock().unwrap().is_empty());
+}
+
 /// A host whose VM shows up when started, and goes when the guest would shut it down.
 struct InstallHost<'a> {
     inner: RecordingHost,
@@ -616,7 +642,15 @@ const RECIPE: &str =
 /// Installs to the end, as a guest that shuts down does, with the recipe if there is one. There is no
 /// room to start the machine after it, so it ends off, which is the one end that needs no GPU.
 fn install_to_the_end(scratch: &Scratch, recipe: Option<&str>) -> (Context, Machine, Vec<String>, String) {
-    let (mut context, vm) = install_setup(scratch);
+    let (context, vm) = install_setup(scratch);
+    install_on(context, vm, recipe)
+}
+
+fn install_on(
+    mut context: Context,
+    vm: Machine,
+    recipe: Option<&str>,
+) -> (Context, Machine, Vec<String>, String) {
     let guest = Arc::new(ShutdownGuest { process: context.processes.join("40"), asked: Mutex::default() });
     context.agent = guest.clone();
     context.ram_limit = Some(1);
@@ -643,6 +677,34 @@ fn an_install_with_no_recipe_ends_as_it_did_and_asks_a_guest_nothing_after_its_s
     assert!(!made.installing);
     assert_eq!(error, "Windows is installed. There isn't room to start it right now.");
     assert_eq!(asked.last().map(String::as_str), Some("Stop-Computer -Force"), "{asked:?}");
+}
+
+#[test]
+fn a_windows_made_for_the_native_backend_that_ends_off_can_still_be_switched_and_says_how() {
+    let scratch = Scratch::new();
+    let (context, vm) = install_setup(&scratch);
+    crate::made_for_native::keep(&context, &vm).unwrap();
+    let (context, made, _, error) = install_on(context, vm, None);
+    assert!(error.contains("stays on QEMU") && error.contains("switch it in its settings"), "{error}");
+    assert_eq!(crate::made_for_native::take(&context, &made), Ok(false), "it is tried once");
+    let [_, kept_off_virtio] = crate::actions::virtio_disk_state_files(&context, &made);
+    assert!(kept_off_virtio.is_file(), "the start it asks for leaves the disk where a switch can take it");
+}
+
+#[test]
+fn a_first_start_that_fails_says_where_a_windows_made_for_the_native_backend_is_left() {
+    let scratch = Scratch::new();
+    let (mut context, vm) = install_setup(&scratch);
+    crate::made_for_native::keep(&context, &vm).unwrap();
+    context.agent =
+        Arc::new(ShutdownGuest { process: context.processes.join("40"), asked: Mutex::default() });
+    let host = InstallHost { inner: RecordingHost::default(), context: &context };
+    let mut task = Task::new(&context, &host, "install", vm.clone());
+    let error = install(&mut task).unwrap_err().0;
+    assert!(error.contains("Windows is installed, and stays on QEMU"), "{error}");
+    let made = load(&context, &vm.id).unwrap();
+    assert!(!made.installing);
+    assert_eq!(crate::made_for_native::take(&context, &made), Ok(false), "nothing is left waiting");
 }
 
 #[test]

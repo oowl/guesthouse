@@ -62,10 +62,10 @@ fn slot_reallocation_tracks_format_as_well_as_size() {
 }
 
 #[test]
-fn zero_copy_env_default_on_and_opt_out() {
-    assert!(zero_copy_scanout_from_env(None));
+fn zero_copy_env_default_off_and_opt_in() {
+    assert!(!zero_copy_scanout_from_env(None));
     assert!(zero_copy_scanout_from_env(Some("1")));
-    assert!(zero_copy_scanout_from_env(Some("")));
+    assert!(!zero_copy_scanout_from_env(Some("")));
     assert!(!zero_copy_scanout_from_env(Some("0")));
 }
 

@@ -7,11 +7,11 @@ use super::forward::{forward_word, running_machine_has_forward};
 use super::link::{HelperStarter, LinkConfig, Status};
 use super::switch::{is_on, off_text};
 use super::viewer_lock;
-use crate::agent::{HelperStart, read_token, start_helper, stop_helper};
+use crate::agent::{self, Launch};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::guest_end::GuestEnd;
-use crate::helper_key::HelperKey;
+use crate::helper_key;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use guesthouse_daemon::slot::Slot;
@@ -27,9 +27,11 @@ pub const HELPER: &str = "app-windows";
 const START_SCRIPT_FILE: &str = "helper-start.ps1";
 /// The first start also opens the port in the firewall.
 const START_SECONDS: u64 = 30;
-/// How often a command that waits looks at the link.
+/// The most of a failed start's answer that goes in the log, in characters.
+const MOST_LOGGED: usize = 200;
 /// What the link says of a line it could not use, which a log shows and a command quotes.
 const LEFT_OUT: &str = "was left out";
+/// How often a command that waits looks at the link.
 const LOOK: Duration = Duration::from_millis(100);
 
 /// Starts the machine's helper through its agent.
@@ -99,31 +101,38 @@ impl AgentStarter {
                 "This program folder has no app windows helper for the guest. Update Guesthouse.".into()
             );
         }
-        let started =
-            start_helper(context, machine, self.slot, HELPER, START_SECONDS).map_err(|failure| failure.0)?;
-        let said = match started {
-            HelperStart::Started => return Ok(()),
-            HelperStart::Nobody => {
-                self.may_pass.store(true, Ordering::Relaxed);
-                return Err(format!("Nobody is signed in to {name}; app windows helper cannot start."));
+        let launch = agent::launch_helper(context, machine, self.slot, HELPER, START_SECONDS)
+            .map_err(|failure| failure.0)?;
+        // A guest that is still coming up has no agent at first, and then nobody signed in. Those two
+        // mend themselves, and the others need the user.
+        let (mends_itself, why) = match launch {
+            Launch::Running => return Ok(()),
+            Launch::NoSession => {
+                (true, format!("Nobody is signed in to {name}; app windows helper cannot start."))
             }
-            HelperStart::ToolsBehind => {
-                return Err(format!(
+            Launch::ToolsBehind => (
+                false,
+                format!(
                     "Guesthouse Tools in {name} are too old for app windows, and could not be updated. \
                      Restart {name} to try again, or install Guesthouse Tools in it."
-                ));
+                ),
+            ),
+            Launch::NotStarted(answer) => {
+                let answer = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+                if answer.is_empty() {
+                    let _ =
+                        write_log(context, "app windows: guest agent did not answer when starting helper");
+                    let why = "agent did not answer, so the app windows helper could not be started.";
+                    (true, format!("{name}'s {why}"))
+                } else {
+                    let start: String = answer.chars().take(MOST_LOGGED).collect();
+                    let _ = write_log(context, &format!("app windows: helper start said: {start}"));
+                    (false, format!("The app windows helper did not start in {name}."))
+                }
             }
-            HelperStart::Failed(said) => said,
         };
-        self.may_pass.store(said.trim().is_empty(), Ordering::Relaxed);
-        Err(if said.trim().is_empty() {
-            let _ = write_log(context, "app windows: guest agent did not answer when starting helper");
-            format!("{name}'s agent did not answer, so the app windows helper could not be started.")
-        } else {
-            let line: String = said.trim().replace(['\r', '\n'], " ").chars().take(200).collect();
-            let _ = write_log(context, &format!("app windows: helper start said: {line}"));
-            format!("The app windows helper did not start in {name}.")
-        })
+        self.may_pass.store(mends_itself, Ordering::Relaxed);
+        Err(why)
     }
 }
 
@@ -183,12 +192,13 @@ fn connect_as(
     if !is_on(context, machine) {
         return Err(Failure(off_text(machine)));
     }
-    read_token(context, machine)
-        .ok_or_else(|| Failure(format!("{name} has no token, so there is no agent to start the helper.")))?;
+    if agent::read_token(context, machine).is_none() {
+        return Err(Failure(format!("{name} has no token, so there is no agent to start the helper.")));
+    }
     let starter = Arc::new(AgentStarter::new(context.clone(), machine.clone(), slot, side));
     let config = LinkConfig {
         end: GuestEnd::new(context, machine, slot, crate::network::GUEST_APP_WINDOWS_PORT),
-        key: HelperKey::of(context, slot, HELPER),
+        key: helper_key::HelperKey::of(context, slot, HELPER),
         side,
         starter: Some(starter.clone()),
         timing: context.app_windows.timing,
@@ -260,7 +270,7 @@ impl MachineLink {
         let started = self.starter.did_start() && !self.starter.viewer_runs();
         drop(self);
         if started {
-            stop_helper(&context, &machine, slot, HELPER);
+            agent::stop_helper(&context, &machine, slot, HELPER);
         }
     }
 }

@@ -4,7 +4,7 @@ use super::caps::{CAPS_SIZE, caps_answer};
 use super::guid::name_based_guid;
 use super::nodes::{ENGINE_3D, ENGINE_COPY, ENGINE_VIDEO_ENCODE, Node, node_metadata};
 use super::queries::fixed_answers;
-use super::registry::{AdapterRegistry, DRIVER_STORE};
+use super::registry::AdapterRegistry;
 use crate::profile::RecordLayout;
 use guesthouse_backend::guest_text::{self, QUERY_USER_DRIVER_NAME};
 use guesthouse_backend::{Status, VendorQuery};
@@ -129,19 +129,25 @@ impl AdapterAnswers {
         }
     }
 
-    fn user_driver_name(query: &VendorQuery<'_>, out: &mut Vec<u8>) {
-        let name = if query.process_is_32_bit { USER_DRIVER_32_BIT } else { USER_DRIVER };
-        guest_text::user_driver_name(query, &format!("{DRIVER_STORE}\\{name}"), out);
+    fn user_driver_name(&self, query: &VendorQuery<'_>, out: &mut Vec<u8>) {
+        let version =
+            query.data.first_chunk().map_or(usize::MAX, |bytes| u32::from_le_bytes(*bytes) as usize);
+        let fallback = if query.process_is_32_bit { USER_DRIVER_32_BIT } else { USER_DRIVER };
+        let name = self.registry.user_driver(query.process_is_32_bit, version).unwrap_or(fallback);
+        let folder = self.registry.driver_store();
+        guest_text::user_driver_name(query, &format!("{folder}\\{name}"), out);
     }
 
     fn opengl_info(&self, query: &VendorQuery<'_>, out: &mut Vec<u8>) -> Option<()> {
         let suffix = if query.process_is_32_bit { "wow" } else { "" };
         let path = self.registry.bytes(&format!("opengldrivername{suffix}"))?;
+        let version = self.registry.bytes(&format!("openglversion{suffix}"))?;
+        let flags = self.registry.bytes(&format!("openglflags{suffix}"))?;
         let start = out.len();
         out.extend_from_slice(path);
         out.resize((start + OPENGL_NAME_BYTES).max(out.len()), 0);
-        out.extend_from_slice(self.registry.bytes(&format!("openglversion{suffix}"))?);
-        out.extend_from_slice(self.registry.bytes(&format!("openglflags{suffix}"))?);
+        out.extend_from_slice(version);
+        out.extend_from_slice(flags);
         Some(())
     }
 
@@ -163,7 +169,7 @@ impl AdapterAnswers {
                 caps_answer(&self.record, self.layout, &self.rm_engines, query.data, out)
             }
             QUERY_RECORD => self.record_answer(query.size, out),
-            QUERY_USER_DRIVER_NAME => Self::user_driver_name(query, out),
+            QUERY_USER_DRIVER_NAME => self.user_driver_name(query, out),
             QUERY_OPENGL => self.opengl_info(query, out)?,
             QUERY_NODE => return Some(self.node_answer(query, out)),
             QUERY_GPU_MMU_CAPS => {

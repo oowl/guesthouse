@@ -15,5 +15,9 @@ path = "src/main.rs"
 guesthouse-helper-mac.workspace = true
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+guesthouse-kosm-bus-host = { path = "../kosm-bus-host" }
+guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
+
 [lints]
 workspace = true

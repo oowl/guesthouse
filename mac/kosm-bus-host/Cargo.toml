@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-kosm-bus-host"
-description = "Shared macOS Kosm-Bus v1.0 host core (BAR 0 MMIO, Service Directory, BAR 4 SHM slices, Input, FS, Stream/VDEC, Net, and Audio services) usable via Rust API or C FFI."
+description = "Shared macOS and Linux Kosm-Bus v1.0 host core (BAR 0 MMIO, Service Directory, BAR 4 SHM slices, Input, FS, Stream/VDEC, Net, and Audio services) usable via Rust API or C FFI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,10 +18,13 @@ path = "src/bin/kosm_helper/main.rs"
 [dependencies]
 guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-guesthouse-jail = { path = "../../shared/jail" }
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "socket-raw"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "iface-max-addr-count-4", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "socket-raw"] }
+
+# The Linux seccomp implementation in guesthouse-jail requires x86_64.
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+guesthouse-jail = { path = "../../shared/jail" }
 
 [lints]
 workspace = true

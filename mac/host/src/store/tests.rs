@@ -391,21 +391,21 @@ fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
         ((machine.tso, launch.tso), (machine.memory_give_back, launch.memory_give_back))
     };
     assert_eq!(both("lin"), ((false, false), (false, false)), "off without the keys");
-    set_tso(&machines, "lin", true).unwrap();
+    set_tso(&machines, "lin", Some(true)).unwrap();
     assert_eq!(both("lin"), ((true, true), (false, false)));
     set_memory_give_back(&machines, "lin", true).unwrap();
     assert_eq!(both("lin"), ((true, true), (true, true)));
-    set_tso(&machines, "lin", false).unwrap();
+    set_tso(&machines, "lin", Some(false)).unwrap();
     assert_eq!(both("lin"), ((false, false), (true, true)));
     let file: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap()).unwrap();
     assert_eq!((file["tso"].as_bool(), file["memory_give_back"].as_bool()), (Some(false), Some(true)));
     assert_eq!(file["sound"], false, "every other setting stays");
-    assert!(set_tso(&machines, "win", true).unwrap_err().contains("Linux"));
+    assert!(set_tso(&machines, "win", Some(true)).unwrap_err().contains("Linux"));
     assert!(set_memory_give_back(&machines, "win", true).is_err());
     let win = fs::read_to_string(machines.join("win").join(MACHINE_FILE)).unwrap();
     assert!(!win.contains("tso") && !win.contains("memory_give_back"), "nothing written for Windows");
-    assert!(set_tso(&machines, "nobody", true).is_err());
+    assert!(set_tso(&machines, "nobody", Some(true)).is_err());
 }
 
 #[test]

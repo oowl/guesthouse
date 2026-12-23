@@ -6,8 +6,9 @@
 use super::message::{
     Layout, PROTOCOL_VERSION, SIDE_WORD, Size, answer_line, desktop_line, hello_line, layout_line,
 };
+use crate::context::Context;
 use crate::guest_end::GuestEnd;
-use crate::helper_key::HelperKey;
+use crate::helper_key::{self, HelperKey};
 use crate::testing::{QemuStandIn, Scratch};
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::Value;
@@ -56,11 +57,9 @@ pub struct FakeHelper {
     inner: Arc<Mutex<Inner>>,
     responder: Arc<Mutex<Responder>>,
     stop: Arc<AtomicBool>,
-    /// Temp directory storing the helper's active key file.
-    kept: Scratch,
+    /// Stands in for the app's folder of keys, for a test that has no context.
+    app: Scratch,
 }
-
-const KEY_FILE: &str = "app-windows.key";
 
 /// Answers every request that has an `n` with `ok`, and a `layout` request with the layout too.
 fn answer_all(request: &Value, inner: &Mutex<Inner>) -> Vec<String> {
@@ -78,9 +77,23 @@ impl FakeHelper {
         self.qemu.end()
     }
 
-    /// Returns a [`HelperKey`] handle backed by this stand-in's key file.
+    /// Where the app keeps what it believes to be this helper's key. That is the right one, until a test
+    /// says otherwise with [`Self::app_believes`].
     pub fn key(&self) -> HelperKey {
-        HelperKey::in_file(self.kept.path(KEY_FILE))
+        HelperKey::in_file(self.app.path("key"))
+    }
+
+    /// Has the app keep another key, as it does when the helper that runs isn't of its last start.
+    pub fn app_believes(&self, key: &str) {
+        self.app.write("key", key);
+    }
+
+    /// A helper that an earlier start left running in the guest of the machine in slot 0, so the app
+    /// has its key in the place where it looks for it.
+    pub fn left_running(context: &Context) -> Self {
+        let key = "3c".repeat(16);
+        HelperKey::of(context, None, super::HELPER).keep(&key).unwrap();
+        Self::start(&key)
     }
 
     pub fn start(token: &str) -> Self {
@@ -105,10 +118,15 @@ impl FakeHelper {
         let responder: Arc<Mutex<Responder>> = Arc::new(Mutex::new(Box::new(answer_all)));
         let stop = Arc::new(AtomicBool::new(false));
         let qemu = QemuStandIn::forwarding(crate::network::GUEST_APP_WINDOWS_PORT, port);
-        let kept = Scratch::new();
-        kept.write(KEY_FILE, token);
-        let helper =
-            Self { port, qemu, inner: inner.clone(), responder: responder.clone(), stop: stop.clone(), kept };
+        let helper = Self {
+            port,
+            qemu,
+            inner: inner.clone(),
+            responder: responder.clone(),
+            stop: stop.clone(),
+            app: Scratch::new(),
+        };
+        helper.app_believes(token);
         let token = token.to_owned();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -195,13 +213,17 @@ impl Drop for FakeHelper {
 /// The longest line a connection is read for.
 const MOST_LINE: usize = 1 << 16;
 
-fn serve(mut stream: TcpStream, token: &str, inner: &Mutex<Inner>, responder: &Mutex<Responder>) {
-    let Some(more) = crate::helper_key::stand_in::answer(&mut stream, token) else {
-        inner.lock().unwrap().tokens_refused += 1;
-        let _ = stream.shutdown(Shutdown::Both);
-        return;
+/// One connection, from the proof of the key to its end.
+fn serve(mut stream: TcpStream, key: &str, inner: &Mutex<Inner>, responder: &Mutex<Responder>) {
+    // What the caller said beyond the proof: nothing to drive the windows, or that it is a side one.
+    let side = match helper_key::stand_in::answer(&mut stream, key) {
+        Some(beyond) => beyond.iter().any(|word| word == SIDE_WORD),
+        None => {
+            inner.lock().unwrap().tokens_refused += 1;
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
     };
-    let side = more == [SIDE_WORD];
     let Ok(reading) = stream.try_clone() else { return };
     let mut reader = BufReader::new(reading);
     let mut writer = stream.try_clone().unwrap();

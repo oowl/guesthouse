@@ -27,7 +27,6 @@ const PROBE_VARIABLE: &str = "JAIL_PROBE";
 /// What the probe writes to the guest's serial port and to QEMU's output, which reach the app by pipes.
 const SERIAL_WORDS: &[u8] = b"BdsDxe: starting Boot0001\n";
 const OUTPUT_WORDS: &[u8] = b"qemu-system-x86_64: the probe's own words\n";
-const HELPER_VARIABLE: &str = "JAIL_PROBE_HELPER";
 /// What the pretend bridge helper hands back for the device.
 const PRETEND_DEVICE: &str = "/dev/null";
 
@@ -357,7 +356,7 @@ fn run_jailed(namespaces: bool, on: Case) -> bool {
         run.env("PROBE_PASST", "1");
     }
     if bridged {
-        run.env("PROBE_BRIDGED", "1").env(HELPER_VARIABLE, "1");
+        run.env("PROBE_BRIDGED", "1");
     }
     if on == Case::Install {
         run.env("PROBE_DISCS", env::join_paths(&discs).unwrap());
@@ -454,7 +453,8 @@ fn tpm_runs_jailed() -> bool {
 }
 
 pub fn main() {
-    if env::var_os(HELPER_VARIABLE).is_some() && env::args().any(|word| word.starts_with("--fd=")) {
+    // The launcher gives its bridge helper no variables, so only its arguments tell it apart.
+    if ["--fd=", "--br="].iter().all(|flag| env::args().any(|word| word.starts_with(flag))) {
         pretend_bridge_helper();
         return;
     }

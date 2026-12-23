@@ -11,11 +11,11 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_PAGE_SIZE, KOSM_BUS_RING_F_GUEST_TO_HOST,
     KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
     KOSM_BUS_SVC_NET, KOSM_IRQ_ALWAYS, KOSM_NET_ARENA_ALIGN, KOSM_NET_ARENAS_BASE_OFF,
-    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_HDR_OFF, KOSM_NET_MIN_FRAME_LEN,
-    KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES, KOSM_NET_RING_REGION_SIZE,
-    KosmNetDesc, KosmNetHeader, KosmNetRingCtrl, KosmRingHdr, RingGeometry, dekker_clear_sleeping,
-    dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire, net_rx_queue, net_rx_ring_offset,
-    net_tx_queue, net_tx_ring_offset,
+    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_HDR_OFF, KOSM_NET_MAX_MTU,
+    KOSM_NET_MIN_FRAME_LEN, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES,
+    KOSM_NET_RING_REGION_SIZE, KosmNetDesc, KosmNetHeader, KosmNetRingCtrl, KosmRingHdr, RingGeometry,
+    dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
+    net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
 };
 use std::io;
 use std::mem::{align_of, size_of};
@@ -157,8 +157,8 @@ impl NetShm {
     }
 }
 
-/// Maximum Ethernet frame size accepted from guest descriptors (65535 B IP + 14 B Eth + margin).
-pub(crate) const MAX_ACCEPT_FRAME_LEN: usize = 65_550;
+/// Maximum Ethernet frame size accepted on packet rings (65535 B max MTU + 14 B Eth + 8 B QinQ VLAN).
+pub(crate) const MAX_ACCEPT_FRAME_LEN: usize = KOSM_NET_MAX_MTU as usize + 22;
 
 /// Maximum descriptors drained from a single TX ring in one batch turn.
 pub(crate) const TX_BATCH_LIMIT: usize = 64;

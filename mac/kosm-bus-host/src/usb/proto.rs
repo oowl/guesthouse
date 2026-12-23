@@ -3,10 +3,17 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 
-use super::UsbDeviceSpeed;
+use super::{UsbDeviceSpeed, UsbEvent, UsbTransferReply};
 
 /// Hard ceiling for a single length-prefixed `usb-helper` message (4 MiB).
 pub const MAX_USB_MSG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Non-EP0 request overhead is opcode, handle, endpoint, IN limit and OUT length.
+/// A Data reply needs an opcode and length, and in an event also its opcode, handle and endpoint. The outer
+/// frame length is separate.
+pub const MAX_USB_TRANSFER_PAYLOAD_BYTES: usize = MAX_USB_MSG_BYTES - (2 + 3 * size_of::<u32>());
+/// Control requests carry an eight-byte setup packet, handle, opcode and OUT length.
+pub const MAX_USB_CONTROL_PAYLOAD_BYTES: usize = MAX_USB_MSG_BYTES - (1 + 8 + 2 * size_of::<u32>());
 
 // Request opcodes.
 const REQ_OPEN: u8 = 1;
@@ -14,6 +21,9 @@ const REQ_CLOSE: u8 = 2;
 const REQ_RESET: u8 = 3;
 const REQ_CONTROL: u8 = 4;
 const REQ_TRANSFER: u8 = 5;
+const REQ_CANCEL: u8 = 6;
+const REQ_WAIT: u8 = 7;
+const REQ_KICK: u8 = 8;
 
 // Response opcodes.
 const RSP_OPENED: u8 = 1;
@@ -22,14 +32,47 @@ const RSP_DATA: u8 = 3;
 const RSP_NAK: u8 = 4;
 const RSP_STALL: u8 = 5;
 const RSP_ERR: u8 = 6;
+const RSP_PENDING: u8 = 7;
+const RSP_GONE: u8 = 8;
+const RSP_DONE: u8 = 9;
+const RSP_UNPLUGGED: u8 = 10;
+const RSP_IDLE: u8 = 11;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UsbRequest {
-    Open { device_id: String, vendor_id: u16, product_id: u16 },
-    Close { handle: u32 },
-    Reset { handle: u32 },
-    Control { handle: u32, setup: [u8; 8], data_out: Vec<u8> },
-    Transfer { handle: u32, ep_addr: u8, data_out: Vec<u8>, max_in_len: u32 },
+    Open {
+        device_id: String,
+        vendor_id: u16,
+        product_id: u16,
+    },
+    Close {
+        handle: u32,
+    },
+    Reset {
+        handle: u32,
+    },
+    Control {
+        handle: u32,
+        setup: [u8; 8],
+        data_out: Vec<u8>,
+    },
+    Transfer {
+        handle: u32,
+        ep_addr: u8,
+        data_out: Vec<u8>,
+        max_in_len: u32,
+    },
+    Cancel {
+        handle: u32,
+        ep_addr: u8,
+        keep: bool,
+    },
+    /// Answered with the next [`UsbEvent`], or `Idle` after `millis` or when another request arrives.
+    Wait {
+        millis: u32,
+    },
+    /// Ends a `Wait`. It has no answer of its own.
+    Kick,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +83,9 @@ pub enum UsbResponse {
     Nak,
     Stall,
     Err(String),
+    Pending,
+    Gone,
+    Event(UsbEvent),
 }
 
 impl UsbRequest {
@@ -83,6 +129,16 @@ impl UsbRequest {
                 buf.extend_from_slice(&len.to_le_bytes());
                 buf.extend_from_slice(data_out);
             }
+            Self::Cancel { handle, ep_addr, keep } => {
+                buf.push(REQ_CANCEL);
+                buf.extend_from_slice(&handle.to_le_bytes());
+                buf.extend_from_slice(&[*ep_addr, u8::from(*keep)]);
+            }
+            Self::Wait { millis } => {
+                buf.push(REQ_WAIT);
+                buf.extend_from_slice(&millis.to_le_bytes());
+            }
+            Self::Kick => buf.push(REQ_KICK),
         }
         if buf.len() > MAX_USB_MSG_BYTES {
             return Err(io::Error::new(ErrorKind::InvalidInput, "USB RPC request exceeds 4 MiB cap"));
@@ -121,6 +177,9 @@ impl UsbRequest {
                 let data_out = r.slice(len)?.to_vec();
                 Ok(Self::Transfer { handle, ep_addr, data_out, max_in_len })
             }
+            REQ_CANCEL => Ok(Self::Cancel { handle: r.u32()?, ep_addr: r.u8()?, keep: r.u8()? != 0 }),
+            REQ_WAIT => Ok(Self::Wait { millis: r.u32()? }),
+            REQ_KICK => Ok(Self::Kick),
             op => Err(io::Error::new(ErrorKind::InvalidData, format!("unknown USB request opcode {op}"))),
         }
     }
@@ -152,6 +211,26 @@ impl UsbResponse {
                 buf.extend_from_slice(&(len as u16).to_le_bytes());
                 buf.extend_from_slice(&b[..len]);
             }
+            Self::Pending => buf.push(RSP_PENDING),
+            Self::Gone => buf.push(RSP_GONE),
+            Self::Event(UsbEvent::Done { handle, ep_addr, reply }) => {
+                buf.push(RSP_DONE);
+                buf.extend_from_slice(&handle.to_le_bytes());
+                buf.push(*ep_addr);
+                match reply {
+                    UsbTransferReply::Data(data) => {
+                        buf.push(RSP_DATA);
+                        buf.extend_from_slice(data);
+                    }
+                    // A transfer that is still open has not ended, so what else there is failed.
+                    _ => buf.push(RSP_STALL),
+                }
+            }
+            Self::Event(UsbEvent::Unplugged { handle }) => {
+                buf.push(RSP_UNPLUGGED);
+                buf.extend_from_slice(&handle.to_le_bytes());
+            }
+            Self::Event(UsbEvent::Idle) => buf.push(RSP_IDLE),
         }
         if buf.len() > MAX_USB_MSG_BYTES {
             return Err(io::Error::new(ErrorKind::InvalidInput, "USB RPC response exceeds 4 MiB cap"));
@@ -175,6 +254,22 @@ impl UsbResponse {
                 let msg = String::from_utf8_lossy(r.slice(len)?).into_owned();
                 Ok(Self::Err(msg))
             }
+            RSP_PENDING => Ok(Self::Pending),
+            RSP_GONE => Ok(Self::Gone),
+            RSP_DONE => {
+                let (handle, ep_addr) = (r.u32()?, r.u8()?);
+                let reply = match r.u8()? {
+                    RSP_DATA => UsbTransferReply::Data(r.rest().to_vec()),
+                    RSP_STALL => UsbTransferReply::Stall,
+                    op => {
+                        let said = format!("unknown end of a USB transfer {op}");
+                        return Err(io::Error::new(ErrorKind::InvalidData, said));
+                    }
+                };
+                Ok(Self::Event(UsbEvent::Done { handle, ep_addr, reply }))
+            }
+            RSP_UNPLUGGED => Ok(Self::Event(UsbEvent::Unplugged { handle: r.u32()? })),
+            RSP_IDLE => Ok(Self::Event(UsbEvent::Idle)),
             op => Err(io::Error::new(ErrorKind::InvalidData, format!("unknown USB response opcode {op}"))),
         }
     }
@@ -184,9 +279,15 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_USB_MSG_BYTES {
         return Err(io::Error::new(ErrorKind::InvalidInput, "frame exceeds 4 MiB cap"));
     }
+    // write_all retries interrupted writes without replaying bytes from a partial write.
     w.write_all(&(payload.len() as u32).to_le_bytes())?;
     w.write_all(payload)?;
-    w.flush()
+    loop {
+        match w.flush() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
 }
 
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -226,6 +327,12 @@ impl<'a> Cursor<'a> {
         let s = &self.data[self.pos..end];
         self.pos = end;
         Ok(s)
+    }
+
+    fn rest(&mut self) -> &'a [u8] {
+        let s = &self.data[self.pos..];
+        self.pos = self.data.len();
+        s
     }
 
     fn u8(&mut self) -> io::Result<u8> {

@@ -5,6 +5,9 @@
 //! Carried as they are, as only the guest or a program for this guest reads them:
 //! - `disk.qcow2`, and the OpenCore image the settings name: qcow2s that stand alone, checked
 //!   from their headers and by qemu-img.
+//! - `disk.raw.packed` and `snapshots/TAG.raw.packed`, for a machine of the native backend: raw disks
+//!   without their holes, written out again as `disk.raw` and `snapshots/TAG.raw`, and never read as
+//!   anything else.
 //! - `vars.fd`, `OVMF_CODE.fd` beside the OpenCore image, `snapshots/TAG.fd`: firmware, read by the
 //!   guest's firmware in QEMU.
 //! - `tpm/FILE` and `snapshots/TAG.tpm/FILE`: the TPM's state, read by swtpm. That runs outside the
@@ -17,7 +20,7 @@
 //!
 //! Made again here from what they hold:
 //! - `display.json`, `gpu-identity.json`: read as the app's own notes and written out again.
-//! - `snapshots/TAG.json`: a snapshot's name, and whether its disk was on NVMe or virtio and its card
+//! - `snapshots/TAG.json`: a snapshot's name, when one of a raw disk was taken, and whether its disk was on NVMe or virtio and its card
 //!   on virtio, written out again. Going back puts the disk and card where that disk's Windows boots
 //!   and has a network.
 //! - `snapshots/TAG.state/`: the same notes and marks as above, as the snapshot kept them, so going
@@ -46,6 +49,7 @@
 //!   guest, and its settings and `show` say what the guest answered.
 //! - `amd-fallback`, `intel-software-desktop`: what the other PC's card did, learnt again here.
 //! - `thumbnail.png`: a picture this PC's image loader would read. The next run makes one.
+//! - `system-drive/`: what belongs to the Windows on a drive of the other PC, its agent's token with it.
 //! - `gpu-cache/`: shaders compiled by the other PC's driver, which this PC's would load.
 //! - `throwaway/` and `delete-when-stopped`: a run's own, and a choice made here.
 //! - `guest.token.next.again`, `guest.token.lock` and `guest.token.refused`: the other PC's own
@@ -58,11 +62,16 @@
 //! - Whatever an install, a report or a log left: `answer.iso`, `boot/`, the rest of `seed/`,
 //!   `test-report/`, and the like.
 
+use crate::disk_image::format::RAW_DISK_FILE;
+use crate::disk_image::packed::PACKED_SUFFIX;
 use crate::display::DisplayState;
 use crate::failure::{Failure, Result};
+use crate::firmware::MOST_SETTINGS_BYTES;
 use crate::gpu_identity::IdentityState;
 use crate::machine::Machine;
 use crate::settings::write_json;
+use crate::snapshots::raw::{DISK_SUFFIX, TAKEN};
+use crate::vmm_backend::VmmBackend;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -94,8 +103,20 @@ const SNAPSHOT_NOTES: &str = ".state";
 pub(super) enum Handling {
     /// Written as it is. A large one: a disk, firmware or the TPM.
     AsItIs,
+    /// Written as it is, if it is no larger than firmware settings are.
+    Settings,
+    /// A raw disk without its holes, written as the disk it was, without `.packed` in its name.
+    Packed,
     /// Written, and checked or made again once all are in: see [`finish`].
     Small,
+}
+
+/// Whether these settings are of a machine with raw disks.
+pub(super) fn is_native(carried: &Machine) -> bool {
+    carried.vmm_backend == VmmBackend::Native
+        && carried.disk == RAW_DISK_FILE
+        && !carried.macos()
+        && !carried.android()
 }
 
 fn in_folder(path: &Path, folder: &str) -> Option<String> {
@@ -117,18 +138,26 @@ pub(super) fn handling(path: &Path, carried: &Machine) -> Option<Handling> {
     let name = path.to_string_lossy();
     let opencore = Path::new(&carried.opencore);
     let opencore_firmware = opencore.parent().map(|folder| folder.join(OPENCORE_FIRMWARE));
+    let native = is_native(carried);
+    if native && name.strip_suffix(PACKED_SUFFIX) == Some(RAW_DISK_FILE) {
+        return Some(Handling::Packed);
+    }
     let extra = |named: &str| !named.is_empty() && is_extra_image(carried, named);
-    if [crate::library::DISK_FILE, crate::library::FIRMWARE_FILE].contains(&name.as_ref())
+    if (name == crate::library::DISK_FILE && !native)
         || (extra(&carried.opencore) && (path == opencore || Some(path) == opencore_firmware.as_deref()))
         || (extra(&carried.android_data) && path == Path::new(&carried.android_data))
         || in_folder(path, "tpm").is_some()
     {
         return Some(Handling::AsItIs);
     }
+    if name == crate::library::FIRMWARE_FILE {
+        return Some(Handling::Settings);
+    }
     if let Some(file) = in_folder(path, "snapshots") {
-        let (tag, kind) = file.rsplit_once('.')?;
+        let (tag, kind) = file.split_once('.')?;
         return match kind {
-            "fd" if super::is_snapshot_tag(tag) => Some(Handling::AsItIs),
+            "raw.packed" if native && super::is_snapshot_tag(tag) => Some(Handling::Packed),
+            "fd" if super::is_snapshot_tag(tag) => Some(Handling::Settings),
             "json" if super::is_snapshot_tag(tag) => Some(Handling::Small),
             _ => None,
         };
@@ -211,8 +240,23 @@ fn remade<T: serde::de::DeserializeOwned + serde::Serialize + std::any::Any>(
     }
 }
 
-/// Checks or makes again each small file, once all are written.
-pub(super) fn finish(folder: &Path, notes: &mut Vec<String>) -> Result<()> {
+/// Leaves out the disk of a snapshot whose other files the export doesn't have. No list would show it, so
+/// nobody could delete it, and the machine would have a snapshot that keeps it from being switched.
+fn drop_half_snapshots(snapshots: &Path, firmware: bool, notes: &mut Vec<String>) -> Result<()> {
+    for name in crate::machine::sorted_names(snapshots) {
+        let Some(tag) = name.strip_suffix(DISK_SUFFIX) else { continue };
+        let has = |suffix: &str| snapshots.join(format!("{tag}{suffix}")).is_file();
+        if !has(".json") || (firmware && !has(".fd")) {
+            fs::remove_file(snapshots.join(&name))?;
+            notes.push("A snapshot in the export was not whole, so it was left out.".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Checks or makes again each small file, once all are written. `firmware` is whether the machine has
+/// settings of its own for it, which each snapshot then has too.
+pub(super) fn finish(folder: &Path, firmware: bool, notes: &mut Vec<String>) -> Result<()> {
     const BAD_TOKEN: &str =
         "The agent's token in the export wasn't one, so the app can't reach the guest's agent.";
     const BAD_PASSWORD: &str = "The account's password in the export wasn't one, so it was left out.";
@@ -227,6 +271,7 @@ pub(super) fn finish(folder: &Path, notes: &mut Vec<String>) -> Result<()> {
     remake_notes(folder)?;
     crate::lean::remake_imported(folder)?;
     let snapshots = folder.join("snapshots");
+    drop_half_snapshots(&snapshots, firmware, notes)?;
     for entry in fs::read_dir(&snapshots).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() && path.to_string_lossy().ends_with(SNAPSHOT_NOTES) {
@@ -244,15 +289,23 @@ pub(super) fn finish(folder: &Path, notes: &mut Vec<String>) -> Result<()> {
                     kept[place] = on.into();
                 }
             }
+            if let Some(taken) = said[TAKEN].as_i64() {
+                kept[TAKEN] = taken.into();
+            }
             fs::write(&path, guesthouse_basics::json_text::compact(&kept))?;
         }
     }
     Ok(())
 }
 
-/// Refuses a small file that's too big to be what it says.
-pub(super) fn small_enough(path: &Path, size: u64) -> Result<()> {
-    if size > MOST_SMALL_BYTES {
+/// Refuses a file that's too big to be what it says, before any of it is written.
+pub(super) fn small_enough(path: &Path, handling: Handling, size: u64) -> Result<()> {
+    let most = match handling {
+        Handling::Small => MOST_SMALL_BYTES,
+        Handling::Settings => MOST_SETTINGS_BYTES,
+        Handling::AsItIs | Handling::Packed => return Ok(()),
+    };
+    if size > most {
         return Err(Failure(format!("{} in the export is far bigger than it can be.", path.display())));
     }
     Ok(())

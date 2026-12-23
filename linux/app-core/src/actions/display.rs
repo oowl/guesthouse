@@ -86,6 +86,15 @@ const BLANK_BOOT: &str = "The display driver sent no picture on this boot. If th
                           it's taken out.";
 const KEPT_OFF: &str = "An Intel card's desktop is drawn in software at this stage, and the display driver would \
                         stop it, so Windows stays on its basic display.";
+/// A Windows on a drive of this PC keeps the driver it has, or its lack of one.
+const NOT_PUT_IN: &str = "This Windows starts from a drive of this PC and has no Guesthouse display driver, so it's on \
+                          its basic display. Guesthouse Tools' setup, run there, puts one in.";
+const NOT_REPAIRED: &str = "Guesthouse's display driver in this Windows does not work, so it's on its basic display. \
+                            Guesthouse Tools' setup, run there, puts it in again.";
+const BLANK_AND_KEPT: &str = "The display driver sent no picture on this boot. If that happens again on the next one, \
+                              Windows goes back to its basic display.";
+const LEFT_IN: &str = "Guesthouse's display driver in this Windows sent no picture. It is left there, as this \
+                       machine starts from a drive of this PC. Guesthouse Tools' setup, run there, puts it in again.";
 const RESTART_OWED: &str = "Windows needs a restart to finish updating the display driver.";
 
 /// Why the screen is being set. A boot can give up on the driver, and a change to a running machine
@@ -157,8 +166,9 @@ impl Wanted {
 const MEMORY_FRAMES_SDR: &str =
     "This screen is on another GPU than the machine's card, so Windows stays in SDR.";
 
+/// Where a file of the driver's goes in the guest.
 fn guest_file(name: &str) -> String {
-    in_program(&format!("idd\\{name}"))
+    in_program("idd\\") + name
 }
 
 /// Goes by the hardware id, as any other indirect display would have the same kind of device name.
@@ -281,8 +291,8 @@ fn install(
         return Ok(());
     }
     let folder = guest_file("").trim_end_matches('\\').to_owned();
-    let said =
-        task.ask_guest(&format!("& '{}' '{folder}'", guest_file("sign-and-install.ps1")), INSTALL_SECONDS);
+    let installer = guest_file("sign-and-install.ps1");
+    let said = task.ask_guest(&format!("& '{installer}' '{folder}'"), INSTALL_SECONDS);
     write_log(task.context, &format!("display driver: {}", said.trim()))?;
     if !went_in(&said) {
         take_out(task)?;
@@ -301,8 +311,8 @@ fn take_over(task: &Task) {
     let wanted = Wanted::of(task);
     let hz = if REFRESH_RATES.contains(&wanted.hz) { wanted.hz } else { SAFE_HZ };
     let (width, height) = (wanted.width, wanted.height);
-    let script = format!("& '{}' {width} {height} {hz}", guest_file("install-take-over.ps1"));
-    task.ask_guest(&script, TAKE_OVER_SECONDS);
+    let leave_it = guest_file("install-take-over.ps1");
+    task.ask_guest(&format!("& '{leave_it}' {width} {height} {hz}"), TAKE_OVER_SECONDS);
 }
 
 /// `package` went in, and has yet to show a picture.
@@ -399,10 +409,31 @@ fn keep_off(task: &Task, state: &mut DisplayState) -> Result<()> {
     Ok(())
 }
 
+/// A Windows on a drive of this PC is only looked at: the driver there is used if it works.
+fn use_what_windows_has(task: &Task, state: &mut DisplayState) -> Result<()> {
+    task.step("Checking the display driver");
+    let (driver, reason) = match device(task) {
+        Some(Device::Working) => (Driver::Installed, ""),
+        Some(Device::Missing) => (Driver::Absent, NOT_PUT_IN),
+        Some(Device::Broken) => (Driver::Absent, NOT_REPAIRED),
+        None => {
+            write_log(task.context, "display driver: the agent did not say how the device is")?;
+            return Ok(());
+        }
+    };
+    state.driver = driver;
+    state.reason = reason.to_owned();
+    state.package.clear();
+    Ok(())
+}
+
 /// Sees that the driver is in, if it can be. `again` is someone asking for another try. A driver kept
 /// off is taken out instead. A guest whose Guesthouse Tools are later than this app has the driver
 /// their setup gave it, which this app's older build mustn't go over, so it is neither checked nor sent.
 fn make_sure_of_driver(task: &Task, state: &mut DisplayState, again: bool) -> Result<()> {
+    if task.machine.starts_from_drive() {
+        return use_what_windows_has(task, state);
+    }
     if kept_off(task) {
         return keep_off(task, state);
     }
@@ -524,6 +555,12 @@ fn settle_on_basic(task: &mut Task, state: &mut DisplayState, wanted: &Wanted) -
 }
 
 fn give_up(task: &mut Task, state: &mut DisplayState, wanted: &Wanted, reason: &str) -> Result<()> {
+    if task.machine.starts_from_drive() {
+        write_log(task.context, "display driver: no picture, and it stays as it is in this Windows")?;
+        settle_on_basic(task, state, wanted)?;
+        state.note = LEFT_IN.to_owned();
+        return Ok(());
+    }
     take_out(task)?;
     let package = std::mem::take(&mut state.package);
     mark_failed(state, package);
@@ -563,8 +600,13 @@ fn no_picture(
     if !screen.on_driver {
         settle_on_basic(task, state, wanted)?;
     }
-    state.note = BLANK_BOOT.to_owned();
+    state.note = blank_boot(task).to_owned();
     Ok(())
+}
+
+/// A first boot with no picture, and what a second one leads to.
+fn blank_boot(task: &Task) -> &'static str {
+    if task.machine.starts_from_drive() { BLANK_AND_KEPT } else { BLANK_BOOT }
 }
 
 /// The session gave no answer, as it does at a password logon. Frames are the truth then too. With none
@@ -595,7 +637,7 @@ fn no_word_from_windows(
     if state.blank_boots >= BLANK_BOOTS_ALLOWED {
         return give_up(task, state, wanted, NOT_UP);
     }
-    state.note = BLANK_BOOT.to_owned();
+    state.note = blank_boot(task).to_owned();
     Ok(())
 }
 
@@ -612,7 +654,9 @@ fn apply(task: &mut Task, state: &mut DisplayState, occasion: Occasion) -> Resul
     };
     // A rate is offered once. After that the driver has it in its settings, and if Windows still
     // shows no such mode, asking at every start would only make each one longer.
-    let lacks_mode = screen.on_driver && !wanted.is(screen) && state.offered_hz != wanted.hz;
+    // The settings of a driver in a Windows on a drive of this PC stay as they are.
+    let offered = state.offered_hz == wanted.hz || task.machine.starts_from_drive();
+    let lacks_mode = screen.on_driver && !wanted.is(screen) && !offered;
     if lacks_mode && let Some(settings) = settings_with_mode(task, &wanted) {
         // The driver takes its monitor away to show a new mode. It's only asked to once it has sent a
         // picture, so a monitor that doesn't come back can't pass for a driver that never worked.

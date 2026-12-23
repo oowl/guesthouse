@@ -4,7 +4,7 @@
 static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 			const uint8_t *nv12, size_t bytes) {
 	if (s->send_err) return;
-	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)w & 0xffffu) << 16);
+	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)chroma_row(w) & 0xffffu) << 16);
 	/* The guest serial driver consumes each frame in thousands of small transfers.
 	 * Limit temporary space to one block and skip compression unless it saves at least 1/8. */
 	s->frame_count++;
@@ -101,8 +101,8 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 	(void)sourceFrameRefCon;
 	(void)infoFlags;
 	(void)dur;
-	if (status != noErr || !imageBuffer) s->send_err = 1;
-	if (s->send_err) return;
+	if (status != noErr || !imageBuffer) s->send_err = s->dec_err = 1;
+	if (s->send_err || s->unseen) return;
 #ifdef VDEC_TIMING
 	struct vdec_timing *tm = s->timing && s->ntiming < VDEC_TIMING_MAX ? &s->timing[s->ntiming] : NULL;
 	if (tm) tm->callback = mach_absolute_time();
@@ -121,7 +121,7 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 #endif
 		if (s->display_order) {
 			size_t bpc = pb_fourcc(pb) == VDEC_FOURCC_P010 ? 2 : 1;
-			size_t est = w * bpc * (h + (h + 1) / 2);
+			size_t est = bpc * (w * h + chroma_row(w) * ((h + 1) / 2));
 			held_insert(s, NULL, CVPixelBufferRetain(pb), est, w, h, pts_val);
 			return;
 		}
@@ -196,6 +196,9 @@ static void session_reorder(struct vdec_session *s) {
 	s->reorder = want;
 }
 
+static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt);
+
+/* The decoder for the parameter sets the session has (H.264 and HEVC). */
 static bool ensure_decoder(struct vdec_session *s) {
 	if (s->dec && !s->params_dirty) return true;
 	s->too_large = false;
@@ -220,8 +223,12 @@ static bool ensure_decoder(struct vdec_session *s) {
 		for (size_t i = 0; i < s->npps; i++) { ptrs[cnt] = s->pps[i].data; sizes[cnt++] = s->pps[i].len; }
 		st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, cnt, ptrs, sizes, 4, NULL, &fmt);
 	}
-	if (st != noErr || !fmt) return false;
-	/* The picture size is the guest's word (its parameter sets). A decoder is made only for one
+	return st == noErr && fmt && decoder_for(s, fmt);
+}
+
+/* Makes the session's decoder one for `fmt`, which it takes. */
+static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt) {
+	/* The picture size is the guest's word (its stream's headers). A decoder is made only for one
 	 * that a frame may have (frame_pack takes no larger one), and only while all decoders of the
 	 * connection stay within MAX_PICTURE_AREA; the decoder there was stays as it is. */
 	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
@@ -268,10 +275,10 @@ static bool ensure_decoder(struct vdec_session *s) {
 		(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
 	};
 	VTDecompressionOutputCallbackRecord cb = { .decompressionOutputCallback = dec_callback, .decompressionOutputRefCon = s };
-	st = VTDecompressionSessionCreate(kCFAllocatorDefault, s->fmt,
-					  (__bridge CFDictionaryRef)spec,
-					  (__bridge CFDictionaryRef)attrs,
-					  &cb, &s->dec);
+	OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault, s->fmt,
+						   (__bridge CFDictionaryRef)spec,
+						   (__bridge CFDictionaryRef)attrs,
+						   &cb, &s->dec);
 	s->params_dirty = false;
 	if (st == noErr && s->dec && s->display_order && log_line()) {
 		CFTypeRef hardware = NULL;
@@ -323,6 +330,43 @@ static bool h264_consecutive(struct vdec_session *s, const uint8_t *slice, size_
 	return true;
 }
 
+/* One unit into the session's decoder. The callback has run when it returns. */
+static bool submit_unit(struct vdec_session *s, const uint8_t *unit, size_t len, uint64_t pts) {
+	bool ok = true;
+	CMBlockBufferRef bb = NULL;
+	OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, (void *)unit, len,
+							 kCFAllocatorNull, NULL, 0, len, 0, &bb);
+	if (st == noErr && bb) {
+		CMSampleBufferRef sb = NULL;
+		CMSampleTimingInfo ti = {
+			.duration = kCMTimeInvalid,
+			.presentationTimeStamp = CMTimeMake((int64_t)pts, 10000000),
+			.decodeTimeStamp = kCMTimeInvalid,
+		};
+		st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, s->fmt, 1, 1, &ti, 1, &len, &sb);
+		if (st == noErr && sb) {
+#ifdef VDEC_TIMING
+			if (!s->timing) s->timing = calloc(VDEC_TIMING_MAX, sizeof(*s->timing));
+			if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming].submit = mach_absolute_time();
+#endif
+			/* With neither asynchronous nor temporal processing enabled,
+			 * VideoToolbox completes the callback before returning. */
+			st = VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
+#ifdef VDEC_TIMING
+			if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
+#endif
+			CFRelease(sb);
+		}
+		CFRelease(bb);
+		if (st != noErr) ok = false;
+	} else {
+		if (bb) CFRelease(bb);
+		ok = false;
+	}
+	return ok;
+}
+
+/* H.264 and HEVC: an Annex B access unit. */
 static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts, bool decode_vcl) {
 	/* A unit behind a 3-byte start code grows by one byte (its 4-byte length), and every unit
 	 * takes at least 4 bytes of the input, so the AVCC copy is at most len + len / 4. */
@@ -391,36 +435,7 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 		s->cur_idr = idr;
 		s->order.consecutive = s->display_order && !s->nheld && s->codec == VDEC_CODEC_H264 &&
 				       h264_consecutive(s, slice, slice_len, idr);
-		CMBlockBufferRef bb = NULL;
-		OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, avcc, avcc_len,
-								 kCFAllocatorNull, NULL, 0, avcc_len, 0, &bb);
-		if (st == noErr && bb) {
-			CMSampleBufferRef sb = NULL;
-			CMSampleTimingInfo ti = {
-				.duration = kCMTimeInvalid,
-				.presentationTimeStamp = CMTimeMake((int64_t)pts, 10000000),
-				.decodeTimeStamp = kCMTimeInvalid,
-			};
-			st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, s->fmt, 1, 1, &ti, 1, &avcc_len, &sb);
-			if (st == noErr && sb) {
-#ifdef VDEC_TIMING
-				if (!s->timing) s->timing = calloc(VDEC_TIMING_MAX, sizeof(*s->timing));
-				if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming].submit = mach_absolute_time();
-#endif
-				/* With neither asynchronous nor temporal processing enabled,
-				 * VideoToolbox completes the callback before returning. */
-				st = VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
-#ifdef VDEC_TIMING
-				if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
-#endif
-				CFRelease(sb);
-			}
-			CFRelease(bb);
-			if (st != noErr) ok = false;
-		} else {
-			if (bb) CFRelease(bb);
-			ok = false;
-		}
+		ok = submit_unit(s, avcc, avcc_len, pts);
 		/* H.264 IDRs and HEVC random access pictures without leading
 		 * pictures are first in display order. Don't wait for the DPB
 		 * to fill before a player can paint a seek preview. */
@@ -433,3 +448,141 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 	return ok;
 }
 
+/* A VP9 format description: no parameter sets, but a vpcC atom. The range is written as limited
+ * whatever the stream says: VideoToolbox then hands the samples out as they are in the stream, and
+ * the guest, which reads the stream's headers itself, knows what they mean. */
+static CMVideoFormatDescriptionRef vp9_format_description(const struct vp9_format *f) {
+	const uint8_t atom[12] = {
+		1, 0, 0, 0,                                /* version 1 */
+		(uint8_t)f->profile,
+		62,                                        /* level 6.2: the most there is */
+		(uint8_t)(f->bits << 4 | 1u << 1),         /* 4:2:0, limited range */
+		1, 1, 1,                                   /* BT.709 */
+		0, 0,
+	};
+	NSDictionary *extensions = @{
+		(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : @{
+			@"vpcC" : [NSData dataWithBytes:atom length:sizeof(atom)],
+		},
+	};
+	CMVideoFormatDescriptionRef fmt = NULL;
+	OSStatus st = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_VP9, (int32_t)f->w,
+						     (int32_t)f->h, (__bridge CFDictionaryRef)extensions, &fmt);
+	return st == noErr ? fmt : NULL;
+}
+
+/* VP9: a frame or a superframe. One picture comes out of it, that of its last frame, whether the
+ * frame is to be shown or not: a program that is handed frames one by one keeps a hidden one for
+ * the show_existing_frame that may follow. */
+static bool decode_vp9(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
+	struct vp9_format fmt = s->vp9;
+	uint8_t have = s->vp9_have;
+	s->vp9_have = 0; /* until this unit is decoded: only a whole frame helps after one that was not */
+	s->too_large = false;
+	if (!vp9_unit_read(buf, len, &fmt, &have)) return false;
+	if (!s->dec || memcmp(&fmt, &s->vp9, sizeof(fmt)) != 0) {
+		CMVideoFormatDescriptionRef desc = vp9_format_description(&fmt);
+		if (!desc || !decoder_for(s, desc)) return false;
+		s->vp9 = fmt;
+	}
+	/* Pictures come in the order they are shown in, and time may start again at any of them. */
+	s->cur_idr = true;
+	s->dec_err = 0;
+	if (!submit_unit(s, buf, len, pts) || s->dec_err) return false;
+	s->vp9_have = have;
+	if (s->display_order) held_emit(s, 0);
+	return true;
+}
+
+/* An AV1 format description: an av1C atom, which has the sequence header in it. */
+static CMVideoFormatDescriptionRef av1_format_description(const struct av1_sequence *q, const struct av1_obu *obu) {
+	NSMutableData *atom = [NSMutableData dataWithBytes:(const uint8_t[4]){
+		0x81,                                      /* version 1 */
+		(uint8_t)q->level,                         /* profile 0 */
+		(uint8_t)(q->tier << 7 | (q->bits == 10 ? 0x40u : 0u) | 0x0cu), /* 4:2:0 */
+		0,
+	} length:4];
+	[atom appendBytes:obu->whole length:obu->whole_len];
+	NSDictionary *extensions = @{
+		(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : @{@"av1C" : atom},
+	};
+	CMVideoFormatDescriptionRef fmt = NULL;
+	OSStatus st = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_AV1, (int32_t)q->max_w,
+						     (int32_t)q->max_h, (__bridge CFDictionaryRef)extensions, &fmt);
+	return st == noErr ? fmt : NULL;
+}
+
+/* AV1: a sequence header and one frame or more. As with VP9 the picture of the last one comes out,
+ * hidden or not, and after a frame that was not decoded only one that needs no other helps.
+ *
+ * VideoToolbox makes pictures of the size the stream says, whatever the format description does, so
+ * the sizes in the stream are the ones to look at. */
+static bool decode_av1(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
+	struct av1_obu sequence, frames[AV1_MAX_FRAMES];
+	struct av1_sequence q;
+	uint8_t have = s->av1_have;
+	s->av1_have = 0;
+	s->too_large = false;
+	const size_t n = av1_unit_read(buf, len, &sequence, frames);
+	if (!n || !av1_sequence_read(sequence.payload, sequence.payload_len, &q)) return false;
+	const bool same = s->dec && s->av1_sequence_len == sequence.whole_len &&
+			  memcmp(s->av1_sequence, sequence.whole, sequence.whole_len) == 0;
+	if (!same) have = 0;
+	for (size_t i = 0; i < n; i++)
+		if (!av1_frame_read(frames[i].payload, frames[i].payload_len, &q, &have)) return false;
+	if (!same) {
+		s->av1_sequence_len = 0;
+		CMVideoFormatDescriptionRef desc = av1_format_description(&q, &sequence);
+		if (!desc || !decoder_for(s, desc)) return false;
+		memcpy(s->av1_sequence, sequence.whole, sequence.whole_len);
+		s->av1_sequence_len = sequence.whole_len;
+	}
+	s->cur_idr = true; /* as with VP9: pictures come in the order they are shown in */
+	s->dec_err = 0;
+	for (size_t i = 0; i < n; i++) {
+		s->unseen = i + 1 < n;
+		const bool ok = submit_unit(s, frames[i].whole, frames[i].whole_len, pts);
+		s->unseen = false;
+		if (!ok || s->dec_err) return false;
+	}
+	s->av1_have = have;
+	if (s->display_order) held_emit(s, 0);
+	return true;
+}
+
+/* Whether this Mac decodes the codec. Its answer to an OPEN is how a guest learns that. */
+static bool codec_known(uint32_t codec) {
+	static int vp9 = -1, av1 = -1;
+	switch (codec) {
+	case VDEC_CODEC_H264:
+	case VDEC_CODEC_HEVC:
+		return true;
+	case VDEC_CODEC_VP9:
+		if (vp9 < 0) {
+			VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+			vp9 = VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9);
+		}
+		return vp9 > 0;
+	case VDEC_CODEC_AV1: /* from M3 on */
+		if (av1 < 0) av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+		return av1 > 0;
+	default:
+		return false;
+	}
+}
+
+static bool codec_has_parameter_sets(uint32_t codec) {
+	return codec == VDEC_CODEC_H264 || codec == VDEC_CODEC_HEVC;
+}
+
+/* What a DECODE brings. */
+static bool decode_unit(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
+	switch (s->codec) {
+	case VDEC_CODEC_VP9:
+		return decode_vp9(s, buf, len, pts);
+	case VDEC_CODEC_AV1:
+		return decode_av1(s, buf, len, pts);
+	default:
+		return parse_and_decode(s, buf, len, pts, true);
+	}
+}

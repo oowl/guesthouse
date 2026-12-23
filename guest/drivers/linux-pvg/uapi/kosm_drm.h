@@ -87,6 +87,12 @@ struct drm_pvg_bypass_open {
  * the kernel maps it to the mapper at once and announces its mapping id,
  * size, pitch and format; size is then 0 in and the buffer's bytes out, and
  * mmap_offset is 0 (the buffer is mapped through GEM as before).
+ *
+ * A GUEST region with a handle (PVG_FEATURE_BO_MEMORY, pvg_drm.h) is such a
+ * buffer's pages as plain memory: buffers and linear textures of any format
+ * lie in it at any offset, as the planes of a video frame do. Sizes and
+ * mmap_offset are as for SURFACE. EBUSY: the buffer was a SURFACE region or
+ * on the display before.
  */
 struct drm_pvg_bypass_region {
 	__u64 size;		/* in: bytes, a multiple of KOSM_HOST_PAGE */
@@ -95,7 +101,7 @@ struct drm_pvg_bypass_region {
 	__u32 region;		/* out: the id, 1..regions_count-1 */
 	__u32 serial;		/* out: as the region slot will have it */
 	__u64 mmap_offset;	/* out: where to mmap it, rw, size bytes */
-	__u32 handle;		/* in: SURFACE: the GEM handle of the surface buffer */
+	__u32 handle;		/* in: the GEM handle of the surface buffer, or 0 */
 	__u32 pad;		/* 0 */
 };
 

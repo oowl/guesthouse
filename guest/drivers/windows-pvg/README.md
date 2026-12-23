@@ -14,13 +14,16 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 - The desktop. Windows composes it on this adapter, not in software, and flips each frame to the screen.
 - Edge on the GPU, with its sandbox on: canvas, compositing, WebGL and video say "Hardware accelerated" on `edge://gpu`. A WebGL scene runs at about 50 frames a second, and a video plays alongside it.
-- Direct3D 11 at feature level 11.0, and 10.0 and 10.1. Draws, render targets, clears, sampling, compute with raw buffers, block-compressed textures (BC1 to BC7), texture arrays, cubes and 3D textures, and multisampling at 4x.
+- Direct3D 11 at feature level 11.1, and 11.0, 10.1 and 10.0. Draws, render targets, clears, sampling, compute with raw buffers, block-compressed textures (BC1 to BC7), texture arrays, cubes and 3D textures, and multisampling at 4x.
 
 ## What doesn't work yet
 
 - No tessellation. Hull and domain shaders are refused when a program makes them.
 - Geometry shaders go through, but nothing has tested one yet.
-- Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Unordered access views in a pixel shader are dropped.
+- Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Pixel shaders can use them too, also rasterizer-ordered ones.
+- Target-independent rasterization, which feature level 11.1 asks for, is drawn at the colour target's own sample count. The driver says that the GPU is tile-based, as Apple's are, and what Direct2D draws has the same edges as at 11.0.
+- B4G4R4A4 textures, which 11.1 also asks for, aren't offered. `CheckFormatSupport` says so.
+- Direct3D 12 stops at feature level 12_1. See [Feature levels](#feature-levels).
 - Multisampling is 4x only. 2x, 8x and 16x aren't offered.
 - The driver offers no video decoder, so video is decoded on the CPU.
 - A process can hold about 1 GiB of GPU memory and 16,384 objects. A program that wants more gets out-of-memory.
@@ -57,8 +60,24 @@ run prints `d3d11tri: counter PASS` and exits with code 0.
 
 ## Legacy Direct3D 11 windows
 
-Some Blt swap chains draw a frame but present to a CPU-readable destination
-with no shareable surface. To try GPU presentation for one such game, set
+Some programs present by a blt whose destination is a surface Windows makes
+itself and reads with the CPU (Unigine Heaven 4.0 in a window). There is no
+shared surface to draw into, so the user-mode driver waits until the frame is
+finished and the kernel driver writes it into that surface during the
+present. Windows then draws it into the window, with or without the focus and
+clipped by the windows above it. A frame of another size than the window is
+stretched to the nearest pixel. Eight and ten bits a channel are supported on
+either side, FP16 is not. The kernel names the destination only during a
+present, so the first present of each buffer is made this way whatever its
+destination turns out to be, and a window that draws only once has its
+picture. `bltwin.exe` checks that for one or more windows. Set `RUXNUMD_BLT_CPU=0` in a program's environment to turn this
+off for it. The registry values `BltCpuFilled` (size of the first such
+surface) and `BltCpuUnfilled` (an error among the first ones) under the
+driver's `Parameters` key tell whether it was used. Flips, and blts into a
+surface on the device, do not take this path.
+
+Two older experiments go other ways to such a window and replace the default
+when set. To try GPU presentation for one such game, set
 `RUXNUMD_GPU_WINDOW=1` in the game's environment before launching it.
 The driver attaches a DirectComposition visual to the foreground window
 of that process. The game draws directly into two alternating BGRA buffers
@@ -76,6 +95,90 @@ Both switches default to off. The readback option takes precedence if
 both are set. An administrator can use `wddmtool.exe pvg` to correlate
 the recent imported surfaces of a game and the desktop compositor by
 process, context, mapping, dimensions and low token bits.
+
+## Feature levels
+
+Direct3D 11 programs get 11.1. The desktop compositor stays at 11.0.
+`RUXNUMD_PIPELINE=110` in a program's environment takes it back to 11.0, and
+`101` to 10.1.
+
+Direct3D 12 programs get 12_1 with conservative rasterization tier 1 when the
+Mac app has mesh stages (Kosmodrom 1.10), and 12_0 on an older one.
+`RUXNUMD_PIPELINE12=120` in a program's environment takes it back to 12_0
+without conservative rasterization. `DEFAULT_LEVEL` in
+`ruxnwddm/umd12_adapter.c` is what a program gets without the switch.
+
+## Conservative rasterization
+
+Metal has none. A Direct3D 12 pipeline that turns it on is drawn on object
+and mesh stages, which need Kosmodrom 1.10 on the Mac. The vertex shader
+runs in the object stage. The mesh stage runs the geometry shader, if there
+is one, and draws in place of each triangle the outline of all pixel centers
+whose pixels touch it, seven corners for a triangle that isn't clipped. The
+outline lies in the triangle's own plane, so depth and interpolated values
+are the triangle's, extrapolated, and the pixel shader stays as it is. With
+multisampling one triangle around the outline is drawn, so that every pixel is
+shaded once with all of its samples, and the pixel shader discards what the
+original doesn't touch.
+
+It is tier 1: pixels up to 1/64 pixel away can be drawn as well, up to 1/4
+where coordinates are very large, and triangles without area are left out.
+These pipelines fail to be made, with the reason in the log: with
+tessellation, with stream output, with a forced sample count other than the
+target's, with a geometry shader that emits lines, points, more than 18
+vertices or more than Metal's 32 KiB a mesh (16 vertices for each triangle),
+and with a pixel shader that reads `SV_Barycentrics` or uses
+`GetAttributeAtVertex`. ExecuteIndirect draws, also with root constants and
+root descriptors per command. Direct3D 11 doesn't offer it.
+
+These draws are left out: strips with adjacency, lists with adjacency when no
+geometry shader takes it, and ExecuteIndirect with vertex or index buffers per
+command. The log says which, at the first, second, fourth and so on, with how
+many there were.
+
+In an indexed triangle strip with cuts (`IBStripCutValue`), which way round a
+triangle is depends on all indices before it. Beyond 1024 indices a compute
+pass goes through them once before the draw. It takes about 5 ms for a million
+indices on an M5, and splits the render pass. ExecuteIndirect has 16 MiB for
+these tables, shared equally by its commands. A command whose strip needs more
+draws nothing, and the log says so when the index buffer is large enough for
+that.
+
+Where a triangle's plane leaves the depth range within a pixel of its edge,
+Metal's depth clamp draws about one pixel in a million twice. With
+multisampling, a triangle whose plane has its horizon nearby is drawn as the
+outline after all. Pixels on that outline's inner edges are then shaded twice,
+and one that the horizon passes through can mix values from both sides.
+
+Every triangle is one mesh threadgroup and five or more triangles, about 60
+ns of GPU time each on an M5: 8 ms for 130,000. Programs that don't use
+conservative rasterization keep their pipelines unchanged. `d3d12conservative.exe`
+checks it, see BUILDING.md.
+
+## Rasterizer-ordered views
+
+Both Direct3D 11 and 12 report rasterizer-ordered views, Direct3D 11 only on a
+device at feature level 11.1, which is Windows' own rule. DXMT's shader
+compiler maps them to Metal's raster order groups. Direct3D 11 binds each view
+by itself, so the view has the group. Direct3D 12 reads views from descriptors,
+where Metal doesn't order buffers. There the shader reads a word that has the
+group before its first and after its last ordered access, with a fence inside
+each read (`transforms/order_rov.cpp`). Shaders without such views don't
+change.
+
+A shader that runs for each sample is ordered by sample, as in Direct3D. One
+that runs for each pixel can't be used on a multisampled target. The host GPU
+runs it for more than one of a pixel's samples, so the pipeline fails to be made
+and the log says `rasterizer ordered views at pixel frequency on a multisampled
+target`. Direct3D 12 programs get `E_OUTOFMEMORY` for it, as for every pipeline
+that can't be made, because Windows removes the device for any other error.
+Direct3D 11 has no pipelines, so ours is only made at the draw, where no error
+can be returned. The draw is left out and the program doesn't learn of it. The
+log has the line above, and `left_out` in the `umd11 stats` lines
+(`RUXNUMD_FRAME_STATS=1`) counts the process's draws without a pipeline.
+
+`dxmt-win/rov/check.sh` tests the shader compiler on the Mac, `rovwin.exe`
+the driver in Windows.
 
 ## How it fits together
 

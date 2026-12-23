@@ -261,6 +261,10 @@ impl GuestMemory for SharedMemory {
         unsafe { libc::munmap(view.host_address as *mut libc::c_void, view.size as usize) };
     }
 
+    fn holds_pages(&self) -> bool {
+        !self.views.is_empty()
+    }
+
     fn file_pages(&self, host_address: u64, size: u64) -> Option<FilePages<'_>> {
         let window = self.window as u64;
         if in_window(&(window..window + self.window_size), host_address, size) {

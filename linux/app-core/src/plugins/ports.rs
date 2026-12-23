@@ -11,6 +11,8 @@
 //!   the machine's own QEMU listens on it, and hands the plugin the connection. QEMU takes one
 //!   connection to a port at a time: one handed out while another is open is taken once that closes.
 //!
+//! `guesthouse-vmm` does the same for both, with its net helper's forwards and its own virtio-serial.
+//!
 //! A start keeps the ports it gave QEMU in the slot's notes, and only those are handed out while the
 //! machine runs: a TCP forward is known by its guest port alone, so a plugin turned on while the
 //! machine runs that declares another's guest port would otherwise be handed the other's.
@@ -21,7 +23,8 @@ use super::machine::{Runnable, runnable};
 use crate::context::Context;
 use crate::guest_end::GuestEnd;
 use crate::machine::Machine;
-use crate::monitor::{Command, connect_at_once};
+use crate::monitor::Command;
+use crate::own_socket::{self, Full};
 use guesthouse_plugins_core::{Capability, GuestPort, PortKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -176,9 +179,9 @@ pub(super) fn open_serial(
         return Err(NEXT_START.to_owned());
     }
     let socket = end.run_folder().join(planned.socket_file());
-    let stream = connect_at_once(&socket).map_err(|error| format!("The port's socket refused: {error}."))?;
-    let listener = rustix::net::sockopt::socket_peercred(&stream).map_err(|error| error.to_string())?.pid;
-    if listener.as_raw_nonzero().get().unsigned_abs() != qemu {
+    let (stream, listener) = own_socket::connect(&socket, Full::Wait)
+        .map_err(|error| format!("The port's socket refused: {error}."))?;
+    if listener != qemu {
         return Err("The port's socket is not the machine's QEMU's.".to_owned());
     }
     Ok(OwnedFd::from(stream))

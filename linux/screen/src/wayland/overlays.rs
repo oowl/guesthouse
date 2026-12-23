@@ -232,6 +232,21 @@ impl OverlayLayers {
         parent_commit
     }
 
+    /// Takes every overlay down, for when the picture's own surface has them painted in from now on.
+    pub fn hide_all(&mut self) {
+        for layer in [
+            &mut self.spinner,
+            &mut self.hud,
+            &mut self.bar,
+            &mut self.toast,
+            &mut self.confirm,
+            &mut self.captured_cursor,
+        ] {
+            layer.hide();
+        }
+        self.cursor_uploaded_gen = None;
+    }
+
     /// Marks the captured cursor's surface as changed, once its parent has taken the new position. A
     /// commit that only moves a subsurface leaves nothing damaged, and the compositor need not draw the
     /// move until the cursor's own surface changes, so over a still picture the cursor stayed put.

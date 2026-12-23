@@ -16,7 +16,6 @@ pub struct Drive {
     pub partitions: Vec<String>,
 }
 
-pub(super) const NOT_A_DRIVE_NAME: &str = "A drive must be one of the names under /dev/disk/by-id.";
 const NOT_A_PARTITION_NAME: &str = "A partition must be one of the names under /dev/disk/by-partuuid.";
 
 impl Drive {
@@ -61,6 +60,11 @@ impl Drive {
         }
         found
     }
+}
+
+/// What is wrong with `id` as the name of a drive of this PC, if anything.
+pub(super) fn drive_name_problem(id: &str) -> Option<String> {
+    (!is_plain_name(id)).then(|| "A drive must be one of the names under /dev/disk/by-id.".to_owned())
 }
 
 /// A name that can be joined to a folder without leading out of it.

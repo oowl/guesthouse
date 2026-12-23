@@ -8,6 +8,10 @@ This folder is under three licences, and each file's SPDX line says which.
   it, and so are driver/kosm_protocol.h and uapi/kosm_drm.h, copies of
   Mesa's. So are
   package/build-mesa.sh, package/vm-mesa.sh and package/drirc/10-pvg.conf.
+- vdec/, the VA-API driver, is under the MIT licence below too. The names,
+  values and structures in vdec/va_compat.h are libva's, Copyright (c) Intel
+  Corporation, also MIT. Its notice is in THIRD-PARTY.md at the top of this
+  repo.
 - Everything else in package/ is under GPL-2.0-or-later, as the rest of this
   repo is. The files there with no SPDX line (package control files, unit
   files, settings) are too.

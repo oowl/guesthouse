@@ -507,3 +507,25 @@ fn a_machine_no_daemon_serves_has_none_parked_or_unparked() {
     go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm)).unwrap();
     assert_eq!(qemu.names(), ["stop", "query-status", "cont", "query-status"]);
 }
+
+#[test]
+fn a_native_vm_is_held_and_let_go_over_its_own_socket() {
+    use crate::vmm_control::{VMM_CONTROL_SOCKET, stand_in::MockVmmServer};
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = running(&scratch, plain, "running", "");
+    let vmm = MockVmmServer::start(context.run_folder(None).join(VMM_CONTROL_SOCKET));
+    let host = RecordingHost::default();
+    pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap();
+    assert!(paused_on_purpose(&context, &vm));
+    assert_eq!(context.run_state(None).as_deref(), Some("paused"));
+    go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm.clone())).unwrap();
+    assert!(!paused_on_purpose(&context, &vm));
+    let ops: Vec<Value> = vmm.recorded().into_iter().map(|asked| asked["op"].clone()).collect();
+    assert_eq!(ops, ["stop", "status", "cont", "status"]);
+
+    vmm.fail_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err();
+    assert_eq!(refused.0, STOP_REFUSED);
+    assert!(!paused_on_purpose(&context, &vm));
+    assert_eq!(qemu.names(), [""; 0]);
+}

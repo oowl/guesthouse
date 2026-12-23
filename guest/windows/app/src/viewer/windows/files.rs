@@ -1,8 +1,7 @@
 //! In place of files.ps1: runs in the user's session while a viewer is open, as only a program there
 //! can start a drag or see one. It takes files dropped on the viewer and starts a real Windows drag
-//! of them under the pointer, and it hands over the files of a drag that leaves the screen. It only
-//! answers the host, on QEMU's private network, once the host has shown it has the key its start
-//! wrote it first, which is new at each start (helper-link.ps1), as helper-proof.cs has it.
+//! of them under the pointer, and it hands over the files of a drag that leaves the screen. No one
+//! but the host is answered, and only with the proof that it has the key of this start.
 //!
 //! The host's end is the Linux app's `guest_files`. It asks one thing a connection, each served on a
 //! thread of its own, as a file can take a while and the host asks how a drag is going meanwhile:
@@ -18,6 +17,8 @@
 //! Names are in Base64. What goes wrong is answered `failed WHY`, and what isn't asked for `unknown`.
 
 use super::{nonce, read_key};
+use crate::viewer::{LONGEST_PROOF, answer_to_caller};
+#[cfg(test)]
 use crate::viewer::{proof, proof_holds};
 use dropped::Dropped;
 use offer::Offer;
@@ -178,61 +179,60 @@ impl<D: Desk> Helper<D> {
         }
     }
 
-    /// helper-proof.cs's Answer: true once the caller has shown it has the key, and has been shown
-    /// this end has it too. Anything after the caller's proof on its line is passed over.
+    /// Whether the caller has the key of this start, by the proof in [`crate::viewer`]. One that hasn't
+    /// gets no answer. Words after its proof are passed over.
     fn confirm_caller(&self, stream: &mut TcpStream) -> bool {
         let Some(mine) = nonce() else { return false };
         if wire::write(stream, &format!("{mine}\n")).is_err() {
             return false;
         }
         let Ok(line) = wire::read_line(stream) else { return false };
-        let words: Vec<&str> = line.split(' ').collect();
-        if words.len() < 2
-            || words[0].encode_utf16().count() != 32
-            || !proof_holds(&self.key, &format!("caller {mine} {}", words[0]), words[1])
-        {
+        if line.len() > LONGEST_PROOF {
             return false;
         }
-        wire::write(stream, &format!("{}\n", proof(&self.key, &format!("helper {} {mine}", words[0]))))
-            .is_ok()
+        let Some((answer, _)) = answer_to_caller(&self.key, &mine, &line) else { return false };
+        wire::write(stream, &format!("{answer}\n")).is_ok()
     }
 
-    /// The answer to a request; None once it has gone out already.
+    /// Does what a line's words ask for. `None` is for an answer that has gone out already. Words past
+    /// those a request needs are passed over.
     fn answer(&self, words: &[&str], stream: &mut TcpStream) -> Result<Option<String>, Failure> {
         let word = |at: usize| words.get(at).copied().ok_or(Failure::from(wire::NO_SUCH_WORD));
-        let answer = match words[0] {
+        let milliseconds = |at: usize| wire::number::<i32>(word(at)?);
+        let said = match words.first().copied().unwrap_or_default() {
             "hello" => VERSION.to_owned(),
             "put" => {
-                let (drop, name, length) =
-                    (word(1)?, wire::unpack(word(2)?)?, wire::number::<i64>(word(3)?)?);
-                self.put(drop, &name, length, stream)?
+                let (drop, name) = (word(1)?, wire::unpack(word(2)?)?);
+                self.put(drop, &name, wire::number(word(3)?)?, stream)?
             }
             "folder" => {
                 fs::create_dir_all(self.dropped.inside(word(1)?, &wire::unpack(word(2)?)?)?)?;
                 "ok".to_owned()
             }
             "drag" => self.start_drag(&self.dropped.folder(word(1)?)?)?,
-            "wait" => self.wait(word(1)?, wire::number::<i32>(word(2)?)?),
+            "wait" => self.wait(word(1)?, milliseconds(2)?),
             "keep" => {
+                let folder = self.dropped.folder(word(1)?)?;
                 self.take_back_pad();
-                self.dropped.move_to_desktop(&self.dropped.folder(word(1)?)?)?;
+                self.dropped.move_to_desktop(&folder)?;
                 DragState::OnDesktop.word().to_owned()
             }
             "cancel" => {
-                // A drag that has started ends when the pointer next moves, and removes its files.
+                let folder = self.dropped.folder(word(1)?)?;
                 if self.desk.state() == DragState::Dragging {
+                    // The drag removes its files itself when it ends.
                     self.desk.abandon();
                 } else {
                     self.take_back_pad();
-                    dropped::remove(&self.dropped.folder(word(1)?)?);
+                    dropped::remove(&folder);
                 }
                 "ok".to_owned()
             }
-            "catch" => self.catch(wire::number::<i32>(word(1)?)?),
+            "catch" => self.catch(milliseconds(1)?),
             "get" => return self.get(&wire::unpack(word(1)?)?, stream),
             _ => "unknown".to_owned(),
         };
-        Ok(Some(answer))
+        Ok(Some(said))
     }
 
     fn take_back_pad(&self) {

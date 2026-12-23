@@ -82,6 +82,8 @@ pub struct Summary {
     /// Whether the step `render cache keying` passed: xe made a render queue keyed by binding
     /// table and ran a batch on it.
     pub cache_keyed: bool,
+    /// Whether `copy` moved the whole buffer into the host pages.
+    pub copy_passed: bool,
     /// Whether the step `compressed copy` passed: xe bound VRAM with PAT 9 and round-tripped
     /// data via `XY_FAST_COPY_BLT`.
     pub compressed_copy: bool,
@@ -108,9 +110,8 @@ impl Summary {
 const ENGINES_WORK_NEEDS: [&str; 3] = ["engine rcs", "engine ccs", "engine bcs"];
 
 /// The other steps the guest's work needs: an address space, buffers, host pages and binds. The
-/// clock reading and the cleanup aren't among them, nor the break steps, nor `copy`: nothing on the
-/// work path sends its hand-written copy instruction (frame copies are the CPU's), so its failure
-/// is a warning only.
+/// clock reading and the cleanup aren't among them, nor the break steps, nor `copy`. First locks
+/// can move the allocation into the guest's pages by the CPU if the copy engine can't.
 /// Nor `render cache keying`: without it the guest's driver is told to flush for itself.
 const STEPS_WORK_NEEDS: [&str; 4] = ["vm", "buffers", "userptr", "binds"];
 
@@ -260,6 +261,17 @@ where
             Ok(detail) => Self::Pass(detail.into()),
             Err(why) => Self::Fail(why),
         }
+    }
+}
+
+/// Test the same page copy as a first lock. DG2 has no `MEM_COPY` instruction.
+fn copy_to_host(device: u16, source: u64) -> Result<[u32; batch::MEM_COPY_DWORDS], &'static str> {
+    let target = HOST_LOW + COPY_OFFSET;
+    if crate::generation::is_dg2(device) {
+        batch::fast_copy_pages(source, target, BUFFER_BYTES).map_err(|e| e.0)
+    } else {
+        batch::copy_bytes(source, target, BUFFER_BYTES, batch::XE2_UNCACHED_MOCS)
+            .map_err(|_| "the copy doesn't fit one instruction")
     }
 }
 
@@ -629,22 +641,14 @@ impl<'a> Run<'a> {
             if !source_buffer.map.write(0, &written) {
                 return Err("the source could not be written".into());
             }
-            let copy =
-                batch::copy_bytes(source, HOST_LOW + COPY_OFFSET, BUFFER_BYTES, batch::XE2_UNCACHED_MOCS)
-                    .map_err(|_| "the copy doesn't fit one instruction")?;
-            let mut dwords = copy.to_vec();
-            dwords.push(batch::BATCH_END);
-            self.write_batch(&dwords)?;
-            let queue = self.run_batch(vm, engine, None)?;
-            if !self.wait_done(RUN_PATIENCE)? {
-                return Err(format!("the copy had not finished after {RUN_PATIENCE:?}"));
-            }
+            let copy = copy_to_host(self.card.pci.device, source)?;
+            self.run_blt(vm, engine, &copy, "copy")?;
             let mut copied = vec![0; written.len()];
             let host = self.host.as_ref().ok_or("no host pages")?.map();
             if !host.read(COPY_OFFSET, &mut copied) || copied != written {
                 return Err("the host pages don't hold what the buffer held".into());
             }
-            self.close_queue(queue);
+            self.summary.copy_passed = true;
             Ok(format!("{} KiB from {source:#x} into the host pages", BUFFER_BYTES >> 10))
         })();
         result.into()

@@ -93,6 +93,9 @@ impl<'a, R: Rm> CardReader<'a, R> {
     fn counted_list(&mut self, control: Control) -> Result<Vec<u32>, RmError> {
         let answer = self.read(control, &[])?;
         let count = word(&answer, 0) as usize;
+        if count > (answer.len() - 4) / 4 {
+            return Err(RmError::System(format!("control {:#x} returned too many entries", control.0)));
+        }
         Ok((0..count).map(|index| word(&answer, 4 + index * 4)).collect())
     }
 

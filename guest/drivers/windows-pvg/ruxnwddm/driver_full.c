@@ -156,9 +156,12 @@ static NTSTATUS present(const HANDLE context, DXGKARG_PRESENT *args)
 		ruxnwddm_record_ulong64(L"BltDstRect", (ULONG64)(args->DstRect.right - args->DstRect.left) << 32 |
 						       (ULONG)(args->DstRect.bottom - args->DstRect.top));
 	}
-	// Where a blt went, for the user-mode driver's copy (blt_present.c).
-	if (src && dst)
+	// Where a blt went, for the user-mode driver's copy, and the copy
+	// into a target only the CPU reads (blt_present.c).
+	if (src && dst) {
 		ruxnwddm_blt_note(a, src, dst, &args->SrcRect, &args->DstRect);
+		ruxnwddm_blt_fill(a, src, dst, args);
+	}
 	if (n <= 4)
 		ruxnwddm_record_ulong(n == 1 ? L"PresentFlags1" : L"PresentFlagsLater", args->Flags.Value);
 	return STATUS_SUCCESS;

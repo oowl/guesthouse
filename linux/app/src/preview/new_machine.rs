@@ -49,6 +49,12 @@ pub const STAGES: &[Stage] = &[
         dialog.recipe_line =
             "Steam and the card's video memory raised, for games. One of Guesthouse's own.".into();
     }),
+    ("new-machine-native", |app| {
+        open(app);
+        let dialog = dialog(app);
+        windows(dialog);
+        dialog.native = true;
+    }),
     ("new-machine-android", |app| {
         open(app);
         android(dialog(app));
@@ -91,6 +97,8 @@ fn facts() -> Facts {
             card(GpuMaker::Amd, "AMD Radeon 610M", "0000:7c:00.0"),
         ],
         default_card: 0,
+        native: true,
+        no_native_ubuntu: None,
         ssh_problem: None,
         no_slot: "2 VMs are running, which is as many as Guesthouse runs at once.".into(),
         place: "With the machine, 1418 GiB free".into(),

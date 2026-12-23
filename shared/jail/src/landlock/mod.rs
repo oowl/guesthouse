@@ -69,25 +69,86 @@ fn network(plan: &Plan, abi: u32) -> (u64, Vec<(u16, u64)>) {
     (handled, ports)
 }
 
-/// Puts this thread, and what it starts from now on, under the plan. Threads that already exist
-/// aren't covered, so call this before there are any: see [`crate::only_thread`].
-pub fn apply(plan: &Plan) -> io::Result<Applied> {
+/// A pre-built Landlock ruleset descriptor ready to enforce without allocating (for `pre_exec`).
+/// The underlying ruleset FD is created `O_CLOEXEC`, so it closes automatically on `execve`.
+pub struct Prepared {
+    ruleset: std::os::fd::OwnedFd,
+    abi: u32,
+}
+
+impl Prepared {
+    /// Landlock ABI version this ruleset was built against.
+    pub const fn abi(&self) -> u32 {
+        self.abi
+    }
+
+    /// Enforces this pre-built ruleset on the current thread (async-signal-safe, no allocations).
+    pub fn restrict_self(&self) -> io::Result<()> {
+        no_new_privileges()?;
+        sys::restrict_self(&self.ruleset)
+    }
+}
+
+/// Builds a Landlock ruleset FD from `plan` without restricting the current thread yet.
+/// Intended for pre-building a child's Landlock ruleset before `fork()` and calling
+/// [`Prepared::restrict_self`] inside `pre_exec`.
+pub fn prepare(plan: &Plan) -> io::Result<Prepared> {
+    prepare_with_scopes(plan, true)
+}
+
+/// Builds a Landlock ruleset FD covering filesystem and network rules from `plan`, omitting
+/// `LANDLOCK_SCOPE_*`. Use ONLY after the process already entered a parent scope domain via
+/// [`isolate_scopes`] before spawning a confined helper child, so the parent retains full
+/// external signal/abstract-socket isolation while still being able to signal and reap its own
+/// child (`pidfd_send_signal` / `PR_SET_PDEATHSIG`).
+pub fn prepare_without_scopes(plan: &Plan) -> io::Result<Prepared> {
+    prepare_with_scopes(plan, false)
+}
+
+fn prepare_with_scopes(plan: &Plan, include_scopes: bool) -> io::Result<Prepared> {
     let abi = abi();
     if abi == 0 {
         return Err(io::Error::new(ErrorKind::Unsupported, "this kernel has no Landlock"));
     }
-    no_new_privileges()?;
     let handled_fs = rights::fs_rights(abi);
     let (handled_net, ports) = network(plan, abi);
-    let ruleset = sys::create_ruleset(handled_fs, handled_net, rights::scopes(abi))?;
+    let scopes = if include_scopes { rights::scopes(abi) } else { 0 };
+    let ruleset = sys::create_ruleset(handled_fs, handled_net, scopes)?;
     for (grant, path) in &plan.paths {
         add_path(&ruleset, *grant, path, handled_fs)?;
     }
     for (port, right) in ports {
         sys::add_port_rule(&ruleset, port, right)?;
     }
+    Ok(Prepared { ruleset, abi })
+}
+
+/// Enters a scope-only Landlock domain (`LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX`)
+/// without restricting filesystem paths yet. Call on a single-threaded parent BEFORE spawning a
+/// confined child so both parent and child share the outer scope boundary (blocking signals to
+/// every external process) while permitting the parent to signal/reap its own child after
+/// narrowing its own filesystem view via [`prepare_without_scopes`].
+pub fn isolate_scopes() -> io::Result<u32> {
+    let abi = abi();
+    if abi == 0 {
+        return Err(io::Error::new(ErrorKind::Unsupported, "this kernel has no Landlock"));
+    }
+    let scopes = rights::scopes(abi);
+    if scopes == 0 {
+        return Ok(abi);
+    }
+    no_new_privileges()?;
+    let ruleset = sys::create_ruleset(0, 0, scopes)?;
     sys::restrict_self(&ruleset)?;
-    Ok(Applied { landlock_abi: abi })
+    Ok(abi)
+}
+
+/// Puts this thread, and what it starts from now on, under the plan. Threads that already exist
+/// aren't covered, so call this before there are any: see [`crate::only_thread`].
+pub fn apply(plan: &Plan) -> io::Result<Applied> {
+    let prepared = prepare(plan)?;
+    prepared.restrict_self()?;
+    Ok(Applied { landlock_abi: prepared.abi })
 }
 
 #[cfg(test)]

@@ -171,6 +171,25 @@ fn only_a_windows_machine_on_the_e1000e_that_never_went_back_is_moved() {
     assert!(rig.guest.asked.lock().unwrap().is_empty());
 }
 
+/// `guesthouse-vmm` has no e1000e to move from or go back to. A machine sent back to it there would not
+/// start again, and stay off the faster card on QEMU for good.
+#[test]
+fn a_start_on_the_native_backend_neither_moves_a_machine_nor_ends_a_trial() {
+    let rig = rig(NEEDS, "staged\r\n", "the virtio card is not there\r\n");
+    let native = Machine { vmm_backend: VmmBackend::Native, ..machine(&rig.context) };
+    let mut task = Task::new(&rig.context, &rig.host, "start", native.clone());
+    assert!(!ready_windows(&mut task).unwrap() && !task.machine.virtio_net);
+
+    let moved = Machine { virtio_net: true, ..native };
+    fs::write(trial_file(&rig.context, &moved), "").unwrap();
+    let mut task = Task::new(&rig.context, &rig.host, "start", moved.clone());
+    assert!(!went_back(&mut task).unwrap() && task.machine.virtio_net);
+    assert!(rig.guest.asked.lock().unwrap().is_empty());
+    assert!(!refused_file(&rig.context, &moved).exists());
+    let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..moved };
+    assert!(on_trial(&rig.context, &on_qemu), "the trial is still due there");
+}
+
 /// The app keeps its own copy of each machine from when it opened, and a setting changed there must not
 /// put a Windows machine's card back. A plain machine's card is the user's own setting.
 #[test]
